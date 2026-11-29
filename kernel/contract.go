@@ -10,6 +10,7 @@ import (
 
 // ArtifactRef identifies an upstream artifact together with its evidence provenance (F07/F08).
 type ArtifactRef struct {
+	PathType   string `json:"path_type,omitempty"` // file (default) | directory; directory is input context only
 	Kind       string `json:"kind,omitempty"`
 	Path       string `json:"path"`
 	Provenance string `json:"provenance"` // target_response | source_code | derived_diff | guess_wordlist | history_log
@@ -28,15 +29,16 @@ type ResourceLock struct {
 // IntentContract holds optional structured execution contract fields persisted in
 // exploration_nodes.payload alongside legacy summary/brief fields.
 type IntentContract struct {
-	Hypothesis     string         `json:"hypothesis,omitempty"`
-	Preconditions  []string       `json:"preconditions,omitempty"`
-	Scope          string         `json:"scope,omitempty"`
-	Inputs         []ArtifactRef  `json:"inputs,omitempty"`
-	Deliverable    string         `json:"deliverable,omitempty"`
-	StopConditions []string       `json:"stop_conditions,omitempty"`
-	MaxToolCalls   int            `json:"max_tool_calls,omitempty"`
-	AfterIntents   []int64        `json:"after_intents,omitempty"`
-	ResourceLocks  []ResourceLock `json:"resource_locks,omitempty"`
+	CoverageCheckIDs []int64        `json:"coverage_check_ids,omitempty"`
+	Hypothesis       string         `json:"hypothesis,omitempty"`
+	Preconditions    []string       `json:"preconditions,omitempty"`
+	Scope            string         `json:"scope,omitempty"`
+	Inputs           []ArtifactRef  `json:"inputs,omitempty"`
+	Deliverable      string         `json:"deliverable,omitempty"`
+	StopConditions   []string       `json:"stop_conditions,omitempty"`
+	MaxToolCalls     int            `json:"max_tool_calls,omitempty"`
+	AfterIntents     []int64        `json:"after_intents,omitempty"`
+	ResourceLocks    []ResourceLock `json:"resource_locks,omitempty"`
 }
 
 var portScopeRange = regexp.MustCompile(`(?i)(?:端口(?:段|范围)?|ports?(?:\s+range)?)\s*[:：]?\s*(\d{1,5})\s*[-–—]\s*(\d{1,5})`)

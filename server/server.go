@@ -914,7 +914,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/task-archives/{id}", s.queueTaskArchiveDelete)
 	mux.HandleFunc("POST /api/task-archives/delete/batch", s.deleteTaskArchivesBatch)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage", s.taskCoverage)
+	mux.HandleFunc("GET /api/tasks/{id}/findings/counts", s.taskFindingCounts)
+	mux.HandleFunc("GET /api/findings/{id}/duplicate-candidates", s.findingDuplicateCandidates)
+	mux.HandleFunc("PUT /api/findings/{id}/duplicate", s.setFindingDuplicate)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage/checks", s.getCoverageLedger)
+	mux.HandleFunc("GET /api/tasks/{id}/coverage/plans", s.listCoveragePlans)
+	mux.HandleFunc("GET /api/tasks/{id}/coverage/checks/{check_id}/attempts", s.listCoverageAttempts)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage/draft", s.getCoverageDraft)
 	mux.HandleFunc("POST /api/tasks/{id}/coverage/plans", s.createCoveragePlan)
 	mux.HandleFunc("POST /api/tasks/{id}/coverage/checks/{check_id}/attempts", s.recordCoverageAttempt)
@@ -1283,29 +1288,17 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		active = t.ID
 	}
 	list := s.m.List()
-	metrics, _ := s.m.PG().TaskListMetricsAll()
+	metrics, err := s.m.PG().TaskListMetricsAll()
+	if err != nil {
+		writeErr(w, 500, "task metrics unavailable")
+		return
+	}
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := s.enrichedTaskDTO(t)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
-		metric := metrics[t.ExpID]
-		dto.Tokens = tokenTotalDTO(metric.Tokens)
-		// prefer the live in-memory heartbeat (fresher) and fall back to the
-		// persisted max activity time (survives restarts) for run-duration display.
-		dto.LastActivity = metric.LastActivity
-		if live := s.engine.LastActivity(t.ID); live > dto.LastActivity {
-			dto.LastActivity = live
-		}
-		dto.GoalsTotal = metric.Goals.Total
-		dto.GoalsMet = metric.Goals.Met
-		dto.InFlight = metric.RunningIntents
-		dto.Findings = FindingSeverityDTO{
-			Critical: metric.Findings.Critical,
-			High:     metric.Findings.High,
-			Medium:   metric.Findings.Medium,
-			Low:      metric.Findings.Low,
-		}
+		s.applyTaskMetrics(&dto, t, metrics[t.ExpID])
 		dtos = append(dtos, dto)
 	}
 	writeJSON(w, 200, map[string]any{"tasks": dtos, "active": active})
@@ -2006,13 +1999,43 @@ func (s *Server) enrichedTaskDTO(t *Task) TaskDTO {
 	return dto
 }
 
+func (s *Server) applyTaskMetrics(dto *TaskDTO, t *Task, metric db.TaskListMetrics) {
+	dto.Tokens = tokenTotalDTO(metric.Tokens)
+	// prefer the live in-memory heartbeat (fresher) and fall back to the
+	// persisted max activity time (survives restarts) for run-duration display.
+	dto.LastActivity = metric.LastActivity
+	if live := s.engine.LastActivity(t.ID); live > dto.LastActivity {
+		dto.LastActivity = live
+	}
+	dto.GoalsTotal = metric.Goals.Total
+	dto.GoalsMet = metric.Goals.Met
+	dto.InFlight = metric.RunningIntents
+	dto.Findings = FindingSeverityDTO{
+		Critical: metric.Findings.Critical,
+		High:     metric.Findings.High,
+		Medium:   metric.Findings.Medium,
+		Low:      metric.Findings.Low,
+	}
+}
+
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
 		return
 	}
+	tid, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		writeErr(w, 500, "invalid task id")
+		return
+	}
+	metrics, err := s.m.PG().TaskMetrics(tid)
+	if err != nil {
+		writeErr(w, 500, "task metrics unavailable")
+		return
+	}
 	dto := s.enrichedTaskDTO(t)
+	s.applyTaskMetrics(&dto, t, metrics[t.ExpID])
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
 	writeJSON(w, 200, dto)
@@ -4295,7 +4318,8 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	md := report.Markdown(report.Input{
-		Title: snapshot.Title, Goal: snapshot.Goal, GeneratedAt: snapshot.AsOf,
+		FindingCounts: &snapshot.FindingCounts,
+		Title:         snapshot.Title, Goal: snapshot.Goal, GeneratedAt: snapshot.AsOf,
 		TaskID: snapshot.TaskID, TaskStatus: snapshot.Status, AssetCounts: snapshot.AssetCounts,
 		Findings: snapshot.Findings, Goals: snapshot.Goals, FindingsTotal: snapshot.FindingsTotal,
 		GoalsTotal: snapshot.GoalsTotal, Limitations: snapshot.Limitations,

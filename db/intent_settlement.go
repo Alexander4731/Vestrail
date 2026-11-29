@@ -21,6 +21,11 @@ func (s *ExplorationStore) SettleIntent(ctx context.Context, id int64, state, re
 		}
 		defer tx.Rollback()
 		exec, query = tx.ExecContext, tx.QueryRowContext
+		if receipts[0].TaskID > 0 {
+			if err := LockTaskEvidenceTx(ctx, tx, receipts[0].TaskID); err != nil {
+				return err
+			}
+		}
 		var locked int64
 		if err := query(ctx, `SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND id=$2 AND kind='intent' FOR UPDATE`, s.expID, id).Scan(&locked); err != nil {
 			return err
@@ -66,7 +71,11 @@ WHERE exploration_id=$1 AND id=$2 AND kind='intent' AND state='running'`, s.expI
 			return fmt.Errorf("%w: intent %d already settled with a different receipt", ErrIntentStateConflict, id)
 		}
 		if !alreadySaved {
-			if _, err := exec(ctx, intentReceiptInsertSQL, receiptArguments(r, raw)...); err != nil {
+			var runSeq int
+			if err := query(ctx, intentReceiptInsertSQL+` RETURNING run_seq`, receiptArguments(r, raw)...).Scan(&runSeq); err != nil {
+				return err
+			}
+			if err := settleCoverageResultsTx(ctx, tx, r, runSeq); err != nil {
 				return err
 			}
 		}

@@ -16,10 +16,17 @@ import (
 //go:embed coverage_ledger.sql
 var coverageLedgerSchema string
 
+const MaxCoverageChecks = 1000
+
+type CoverageLimits struct {
+	MaxChecks int `json:"max_checks"`
+}
+
 var ErrCoverageInput = errors.New("检查计划或结果格式无效")
 var ErrCoverageConflict = errors.New("检查计划、任务范围或请求内容已变化，请刷新后重试")
 
 type CoverageCheckSpec struct {
+	InheritedAttemptID  *int64 `json:"inherited_attempt_id,string,omitempty"`
 	TargetRef           string `json:"target_ref"`
 	PrincipalRef        string `json:"principal_ref"`
 	Category            string `json:"category"`
@@ -52,6 +59,9 @@ type CoverageAttemptInput struct {
 }
 
 type CoverageCheck struct {
+	AttemptID       *int64 `json:"attempt_id,string,omitempty"`
+	LatestAttemptID *int64 `json:"latest_attempt_id,string,omitempty"`
+	LatestOutcome   string `json:"latest_outcome,omitempty"`
 	CoverageCheckSpec
 	ID              int64  `json:"id,string"`
 	State           string `json:"state"`
@@ -63,6 +73,7 @@ type CoverageCheck struct {
 }
 
 type CoverageSummary struct {
+	PlanPct      *float64      `json:"plan_pct"`
 	Availability string        `json:"availability"`
 	Plan         *CoveragePlan `json:"plan,omitempty"`
 	ScopeStale   bool          `json:"scope_stale"`
@@ -76,6 +87,7 @@ type CoverageSummary struct {
 }
 
 type CoverageLedger struct {
+	SnapshotAt time.Time `json:"snapshot_at"`
 	CoverageSummary
 	Items     []CoverageCheck `json:"items"`
 	NextAfter *int64          `json:"next_after,string,omitempty"`
@@ -107,8 +119,8 @@ SELECT CASE WHEN octet_length(body::text)<=524288 THEN body END,n FROM snapshot`
 }
 
 func (d *DB) CreateCoveragePlan(ctx context.Context, taskID int64, actor string, in CoveragePlanInput) (*CoveragePlan, error) {
-	if taskID <= 0 || len(in.Checks) == 0 || len(in.Checks) > 1000 || in.RequestKey == "" || len(in.RequestKey) > 128 || actor == "" || len(actor) > 128 || in.PreviousPlanID < 0 {
-		return nil, ErrCoverageInput
+	if taskID <= 0 || len(in.Checks) == 0 || len(in.Checks) > MaxCoverageChecks || in.RequestKey == "" || len(in.RequestKey) > 128 || actor == "" || len(actor) > 128 || in.PreviousPlanID < 0 {
+		return nil, fmt.Errorf("%w: 检查项应为 1 到 %d 项，并提供有效请求键", ErrCoverageInput, MaxCoverageChecks)
 	}
 	if in.ExpectedScopeRevision != "" {
 		decoded, err := hex.DecodeString(in.ExpectedScopeRevision)
@@ -184,10 +196,15 @@ VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING `+coveragePlanCols, taskID, revision, in.
 	if err != nil {
 		return nil, err
 	}
+	for _, c := range in.Checks {
+		if err = validateCoverageInheritanceTx(ctx, tx, taskID, c); err != nil {
+			return nil, err
+		}
+	}
 	checks, _ := json.Marshal(in.Checks)
-	_, err = tx.ExecContext(ctx, `INSERT INTO coverage_checks(plan_id,target_ref,principal_ref,category,test_id,precondition_version,prerequisites)
-SELECT $1,target_ref,principal_ref,category,test_id,precondition_version,prerequisites FROM jsonb_to_recordset($2::jsonb)
-AS x(target_ref text,principal_ref text,category text,test_id text,precondition_version int,prerequisites text)`, p.ID, checks)
+	_, err = tx.ExecContext(ctx, `INSERT INTO coverage_checks(plan_id,target_ref,principal_ref,category,test_id,precondition_version,prerequisites,inherited_attempt_id)
+SELECT $1,target_ref,principal_ref,category,test_id,precondition_version,prerequisites,inherited_attempt_id FROM jsonb_to_recordset($2::jsonb)
+AS x(target_ref text,principal_ref text,category text,test_id text,precondition_version int,prerequisites text,inherited_attempt_id bigint)`, p.ID, checks)
 	if err != nil {
 		return nil, err
 	}
@@ -247,17 +264,7 @@ func (d *DB) RecordCoverageReport(ctx context.Context, taskID, checkID int64, ac
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	var latest int64
-	if err = tx.QueryRowContext(ctx, `SELECT max(id) FROM coverage_plans WHERE task_id=$1`, taskID).Scan(&latest); err != nil {
-		return err
-	}
-	_, scope, err := coverageScopeTx(ctx, tx, taskID)
-	if err != nil {
-		return err
-	}
-	if latest != planID || scope != scopeRevision {
-		return ErrCoverageConflict
-	}
+
 	var evidence any
 	var evidenceVersion any
 	if in.EvidenceNodeID > 0 {
@@ -282,10 +289,17 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,0),$10,$11)`, checkID, in.RequestKey, d
 	return tx.Commit()
 }
 
+// Preserve accepted observations separately from the latest reported attempt.
 const coverageLatestSQL = ` FROM coverage_checks c
-LEFT JOIN LATERAL(SELECT * FROM coverage_attempts a WHERE a.check_id=c.id ORDER BY id DESC LIMIT 1) a ON true
+LEFT JOIN LATERAL(SELECT * FROM coverage_attempts x WHERE x.check_id=c.id ORDER BY id DESC LIMIT 1) l ON true
+LEFT JOIN LATERAL(SELECT * FROM coverage_attempts x WHERE (x.check_id=c.id OR x.id=c.inherited_attempt_id)
+ AND (x.authority='machine_observed' OR x.authority='human_reported' AND x.state='not_applicable')
+ ORDER BY (x.authority='human_reported' AND x.state='not_applicable') DESC,x.id DESC LIMIT 1) accepted ON true
+LEFT JOIN coverage_attempts a ON a.id=COALESCE(accepted.id,l.id)
 LEFT JOIN exploration_nodes e ON e.id=a.evidence_node_id WHERE c.plan_id=$1`
-const coverageFreshSQL = `(a.evidence_node_id IS NULL OR COALESCE(e.content_version=a.evidence_revision AND e.payload=a.evidence_snapshot,false))`
+const coverageFreshSQL = `((a.evidence_node_id IS NULL OR COALESCE(e.state='confirmed' AND e.content_version=a.evidence_revision AND e.payload=a.evidence_snapshot,false))
+ AND (a.authority<>'machine_observed' OR NOT EXISTS(SELECT 1 FROM coverage_attempts contrary WHERE (contrary.check_id=c.id OR contrary.check_id=a.check_id) AND contrary.id>a.id AND contrary.reported_outcome IN ('reported_no_issue','finding','blocked') AND contrary.reported_outcome<>a.reported_outcome))
+ AND (a.observation_ref IS NULL OR EXISTS(SELECT 1 FROM tool_execution_receipts er WHERE er.approval_id=(a.observation_ref->>'receipt_id')::bigint AND er.version=(a.observation_ref->>'receipt_version')::bigint)))`
 
 func (d *DB) CoverageLedger(ctx context.Context, taskID, planID, after int64) (*CoverageLedger, error) {
 	return d.coverageLedger(ctx, taskID, planID, after, true)
@@ -319,7 +333,7 @@ func (d *DB) coverageLedger(ctx context.Context, taskID, planID, after int64, in
 	if !exists {
 		return nil, sql.ErrNoRows
 	}
-	out := &CoverageLedger{CoverageSummary: CoverageSummary{Availability: "unavailable"}, Items: []CoverageCheck{}}
+	out := &CoverageLedger{SnapshotAt: time.Now(), CoverageSummary: CoverageSummary{Availability: "unavailable"}, Items: []CoverageCheck{}}
 	out.Plan, err = scanCoveragePlan(tx.QueryRowContext(ctx, `SELECT `+coveragePlanCols+` FROM coverage_plans WHERE task_id=$1 AND ($2::bigint=0 OR id=$2) ORDER BY id DESC LIMIT 1`, taskID, planID))
 	if errors.Is(err, sql.ErrNoRows) {
 		out.Plan = nil
@@ -339,30 +353,30 @@ func (d *DB) coverageLedger(ctx context.Context, taskID, planID, after int64, in
 	out.ScopeStale = scope != out.Plan.ScopeRevision
 	err = tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE a.state='not_applicable' AND a.authority='human_reported' AND `+coverageFreshSQL+`),
 count(*) FILTER(WHERE a.state IN ('observed_no_issue','finding') AND a.authority='machine_observed' AND a.evidence_node_id IS NOT NULL AND `+coverageFreshSQL+`),
-count(*) FILTER(WHERE a.authority IN ('human_reported','agent_reported') AND a.reported_outcome IN ('reported_no_issue','finding'))`+coverageLatestSQL, out.Plan.ID).Scan(&out.Total, &out.Excluded, &out.Completed, &out.Reported)
+count(*) FILTER(WHERE l.authority IN ('human_reported','agent_reported') AND l.reported_outcome IN ('reported_no_issue','finding'))`+coverageLatestSQL, out.Plan.ID).Scan(&out.Total, &out.Excluded, &out.Completed, &out.Reported)
 	if err != nil {
 		return nil, err
 	}
 	out.Applicable = out.Total - out.Excluded
-	if out.ScopeStale {
-		out.Completed = 0
-	}
 	out.Gaps = out.Applicable - out.Completed
-	if out.Applicable > 0 && !out.ScopeStale {
+	if out.Applicable > 0 {
 		p := float64(out.Completed) / float64(out.Applicable)
-		out.Pct = &p
+		out.PlanPct = &p
+		if !out.ScopeStale {
+			out.Pct = &p
+		}
 	}
 	if !includeItems {
 		return out, tx.Commit()
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT c.id,c.target_ref,c.principal_ref,c.category,c.test_id,c.precondition_version,c.prerequisites,
+	rows, err := tx.QueryContext(ctx, `SELECT c.id,c.target_ref,c.principal_ref,c.category,c.test_id,c.precondition_version,c.prerequisites,c.inherited_attempt_id,a.id,l.id,COALESCE(l.reported_outcome,''),
 COALESCE(a.state,'not_run'),COALESCE(a.authority,''),COALESCE(a.reported_outcome,''),COALESCE(a.reason,''),a.evidence_node_id,NOT `+coverageFreshSQL+coverageLatestSQL+` AND c.id>$2 ORDER BY c.id LIMIT 101`, out.Plan.ID, after)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var c CoverageCheck
-		if err = rows.Scan(&c.ID, &c.TargetRef, &c.PrincipalRef, &c.Category, &c.TestID, &c.PreconditionVersion, &c.Prerequisites, &c.State, &c.Authority, &c.ReportedOutcome, &c.Reason, &c.EvidenceNodeID, &c.EvidenceStale); err != nil {
+		if err = rows.Scan(&c.ID, &c.TargetRef, &c.PrincipalRef, &c.Category, &c.TestID, &c.PreconditionVersion, &c.Prerequisites, &c.InheritedAttemptID, &c.AttemptID, &c.LatestAttemptID, &c.LatestOutcome, &c.State, &c.Authority, &c.ReportedOutcome, &c.Reason, &c.EvidenceNodeID, &c.EvidenceStale); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -433,17 +447,7 @@ func (d *DB) RecordMachineCoverageObservation(ctx context.Context, taskID, check
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	var latest int64
-	if err = tx.QueryRowContext(ctx, `SELECT max(id) FROM coverage_plans WHERE task_id=$1`, taskID).Scan(&latest); err != nil {
-		return err
-	}
-	_, scope, err := coverageScopeTx(ctx, tx, taskID)
-	if err != nil {
-		return err
-	}
-	if latest != planID || scope != scopeRevision {
-		return ErrCoverageConflict
-	}
+
 	var body []byte
 	var version int64
 	err = tx.QueryRowContext(ctx, `SELECT CASE WHEN octet_length(n.payload::text)<=131072 THEN n.payload END,n.content_version

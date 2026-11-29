@@ -74,11 +74,20 @@ func (d *DB) SaveIntentReceipt(ctx context.Context, r kernel.RunReceipt) error {
 		return err
 	}
 	defer tx.Rollback()
+	if r.TaskID > 0 {
+		if err := LockTaskEvidenceTx(ctx, tx, r.TaskID); err != nil {
+			return err
+		}
+	}
 	var locked int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, r.IntentID, r.ExplorationID).Scan(&locked); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, intentReceiptInsertSQL, receiptArguments(r, raw)...); err != nil {
+	var runSeq int
+	if err := tx.QueryRowContext(ctx, intentReceiptInsertSQL+` RETURNING run_seq`, receiptArguments(r, raw)...).Scan(&runSeq); err != nil {
+		return err
+	}
+	if err := settleCoverageResultsTx(ctx, tx, r, runSeq); err != nil {
 		return err
 	}
 	return tx.Commit()

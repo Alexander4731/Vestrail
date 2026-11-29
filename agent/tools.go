@@ -57,12 +57,13 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // ToolSet exposes the PG-backed dual graph (asset + exploration) to an LLM agent.
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
-	findingRecorder FindingRecorder
-	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs              *db.CompanyStore // company store (optional)
-	ts              *db.ExplorationStore
-	worker          string
-	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	coverageVerifier CoverageVerifier
+	findingRecorder  FindingRecorder
+	as               *db.AssetStore   // asset store (optional; nil = asset tools not available)
+	cs               *db.CompanyStore // company store (optional)
+	ts               *db.ExplorationStore
+	worker           string
+	taskID           int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -163,6 +164,7 @@ type EnrichTrigger interface {
 // findings under "facts" (record_fact → Facts, insert_assets → Assets,
 // report_finding → Findings; each element of a batch counts once).
 type WriteCounts struct {
+	CoverageResults          []kernel.CoverageResult
 	Facts                    int
 	Assets                   int
 	Findings                 int
@@ -196,6 +198,7 @@ func (t *ToolSet) Writes() WriteCounts {
 	defer t.writesMu.Unlock()
 	w := t.writes
 	w.EvidenceIDs = append([]int64(nil), w.EvidenceIDs...)
+	w.CoverageResults = append([]kernel.CoverageResult(nil), w.CoverageResults...)
 	w.ValidBatches = append([]kernel.EvidenceBatch(nil), w.ValidBatches...)
 	w.ConsumedEvidenceVersions = make(map[int64]int, len(t.writes.ConsumedEvidenceVersions))
 	for id, version := range t.writes.ConsumedEvidenceVersions {
@@ -1559,6 +1562,9 @@ func (t *ToolSet) addOneIntentMode(it intentItem, requireContract ...bool) (int6
 	if strings.TrimSpace(it.Scope) != "" {
 		payload["scope"] = strings.TrimSpace(it.Scope)
 	}
+	if len(it.CoverageCheckIDs) > 0 {
+		payload["coverage_check_ids"] = it.CoverageCheckIDs
+	}
 	if len(it.Inputs) > 0 {
 		payload["inputs"] = it.Inputs
 	}
@@ -1617,7 +1623,8 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		"hypothesis":         str("可选：本轮要证实或排除的具体假设"),
 		"scope":              str("必填：明确执行范围边界（如目标地址、端口段 22001-23000、候选集），用于起跑自检防漂移"),
 		"preconditions":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：必须先核验的前置条件"},
-		"inputs":             map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "可选：可直接复用的上游产物 [{path, provenance, valid, note}]"},
+		"coverage_check_ids": map[string]any{"type": "array", "maxItems": db.MaxCoverageChecks, "items": map[string]any{"type": "integer"}, "description": "本意图负责的当前计划检查 ID；完成时逐项提交 coverage_results"},
+		"inputs":             map[string]any{"type": "array", "items": obj(map[string]any{"path": str("文件或目录路径"), "path_type": map[string]any{"type": "string", "enum": []string{"file", "directory"}}, "provenance": str("来源"), "valid": map[string]any{"type": "boolean"}, "note": str("说明")}, "path"), "description": "可直接复用的输入；目录需显式 path_type=directory，仅作为上下文"},
 		"deliverable":        str("必填：本轮最小交付（含有效阴性结论）"),
 		"stop_conditions":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：满足即停止并交回的条件"},
 		"max_tool_calls":     intp("可选：执行层硬探测工具调用上限（写回工具不计入）"),
@@ -2793,4 +2800,9 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.createCoveragePlan(), t.listCoverageChecks(), t.recordCoverageCheck(),
 		t.listCredentialsTool(), t.tacticalPlaybookTool(),
 	}
+}
+
+// CoverageVerifier grants machine authority only to host-owned saved-evidence checks.
+type CoverageVerifier interface {
+	ObserveCoverage(context.Context, int64, int64, kernel.CoverageResult) (*kernel.CoverageObservation, string, error)
 }

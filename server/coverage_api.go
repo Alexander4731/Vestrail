@@ -133,3 +133,53 @@ func (s *Server) recordCoverageAttempt(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]bool{"recorded": true})
 }
+
+func coverageBefore(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	raw := r.URL.Query().Get("before")
+	if raw == "" {
+		return 0, true
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "invalid cursor")
+		return 0, false
+	}
+	return id, true
+}
+func (s *Server) listCoveragePlans(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.coverageTaskID(w, r)
+	if !ok {
+		return
+	}
+	before, ok := coverageBefore(w, r)
+	if !ok {
+		return
+	}
+	out, err := s.m.pg.CoveragePlans(r.Context(), id, before)
+	if err != nil {
+		coverageError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (s *Server) listCoverageAttempts(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.coverageTaskID(w, r)
+	if !ok {
+		return
+	}
+	before, ok := coverageBefore(w, r)
+	if !ok {
+		return
+	}
+	checkID, err := strconv.ParseInt(r.PathValue("check_id"), 10, 64)
+	if err != nil || checkID <= 0 {
+		writeErr(w, 400, "invalid check id")
+		return
+	}
+	out, err := s.m.pg.CoverageAttempts(r.Context(), id, checkID, before)
+	if err != nil {
+		coverageError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}

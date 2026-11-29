@@ -606,6 +606,7 @@ export interface FindingAsset {
 }
 
 export interface Finding {
+  duplicate_of?: string;
   verification?: FindingVerification;
   traffic_count?: number;
   evidence_version?: number;
@@ -639,6 +640,7 @@ export interface FindingVerification {
 }
 
 export interface CoverageCheckSpec {
+  inherited_attempt_id?: string;
   target_ref: string;
   principal_ref: string;
   category: string;
@@ -648,6 +650,9 @@ export interface CoverageCheckSpec {
 }
 
 export interface CoverageCheck extends CoverageCheckSpec {
+  attempt_id?: string;
+  latest_attempt_id?: string;
+  latest_outcome?: string;
   id: string;
   state: "not_run" | "running" | "observed_no_issue" | "finding" | "blocked" | "not_applicable" | "needs_review";
   authority?: string;
@@ -658,6 +663,8 @@ export interface CoverageCheck extends CoverageCheckSpec {
 }
 
 export interface CoverageLedger {
+  snapshot_at: string;
+  plan_pct: number | null;
   availability: "available" | "unavailable";
   plan?: { id: string; task_id: string; revision: number; scope_revision: string; actor: string; created_at: string };
   scope_stale: boolean;
@@ -683,6 +690,7 @@ export interface CoverageScopeEntry {
 }
 
 export interface CoveragePlanDraft {
+  limits?: { max_checks: number };
   plan?: CoverageLedger["plan"];
   scope_revision: string;
   scope_stale: boolean;
@@ -1950,4 +1958,22 @@ export interface InterceptExecution {
   session: string;
   seq: number;
   items: Activity[];
+}
+
+export interface CoverageAttempt {
+  id: string;
+  authority: string;
+  reported_outcome: string;
+  reason: string;
+  actor: string;
+  created_at: string;
+  evidence_node_id?: string;
+}
+export interface CoveragePlanPage {
+  items: NonNullable<CoverageLedger["plan"]>[];
+  next_before?: string;
+}
+export interface CoverageAttemptPage {
+  items: CoverageAttempt[];
+  next_before?: string;
 }

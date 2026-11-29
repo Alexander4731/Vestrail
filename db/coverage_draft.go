@@ -28,6 +28,7 @@ type CoverageScopeChanges struct {
 // CoveragePlanDraft is a read-only editing snapshot, never a newly declared plan.
 // All check specifications are returned, independently of ledger pagination.
 type CoveragePlanDraft struct {
+	Limits        CoverageLimits       `json:"limits"`
 	Plan          *CoveragePlan        `json:"plan,omitempty"`
 	ScopeRevision string               `json:"scope_revision"`
 	ScopeStale    bool                 `json:"scope_stale"`
@@ -92,7 +93,7 @@ func (d *DB) CoverageDraft(ctx context.Context, taskID int64) (*CoveragePlanDraf
 	if err != nil {
 		return nil, err
 	}
-	out := &CoveragePlanDraft{ScopeRevision: revision, Checks: []CoverageCheckSpec{}}
+	out := &CoveragePlanDraft{Limits: CoverageLimits{MaxCoverageChecks}, ScopeRevision: revision, Checks: []CoverageCheckSpec{}}
 	var plan CoveragePlan
 	var previous json.RawMessage
 	err = tx.QueryRowContext(ctx, `SELECT `+coveragePlanCols+`,scope_snapshot FROM coverage_plans WHERE task_id=$1 ORDER BY id DESC LIMIT 1`, taskID).
@@ -110,7 +111,7 @@ func (d *DB) CoverageDraft(ctx context.Context, taskID int64) (*CoveragePlanDraf
 		return nil, err
 	}
 	if out.Plan != nil {
-		rows, err := tx.QueryContext(ctx, `SELECT target_ref,principal_ref,category,test_id,precondition_version,prerequisites FROM coverage_checks WHERE plan_id=$1 ORDER BY id LIMIT 1001`, plan.ID)
+		rows, err := tx.QueryContext(ctx, `SELECT target_ref,principal_ref,category,test_id,precondition_version,prerequisites FROM coverage_checks WHERE plan_id=$1 ORDER BY id LIMIT $2`, plan.ID, MaxCoverageChecks+1)
 		if err != nil {
 			return nil, err
 		}
@@ -127,7 +128,7 @@ func (d *DB) CoverageDraft(ctx context.Context, taskID int64) (*CoveragePlanDraf
 		if err != nil {
 			return nil, err
 		}
-		if len(out.Checks) > 1000 {
+		if len(out.Checks) > MaxCoverageChecks {
 			return nil, fmt.Errorf("%w: 原计划超过 1000 项，无法完整载入修订", ErrCoverageInput)
 		}
 	}

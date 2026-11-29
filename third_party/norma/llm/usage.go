@@ -1,8 +1,13 @@
 package llm
 
 // FoldUsage consumes the adapter's explicit usage semantics. Wire snapshots use
-// per-field maxima; custom providers keep the original incremental contract.
+// explicit normalized snapshots; legacy adapters retain per-field maxima, and
+// custom providers keep the original incremental contract.
 func (ev StreamEvent) FoldUsage(total *Usage) {
+	if ev.UsageSnapshot != nil {
+		*total = *ev.UsageSnapshot
+		return
+	}
 	if !ev.CumulativeUsage {
 		total.Add(ev.Usage)
 		return

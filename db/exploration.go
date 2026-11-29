@@ -1356,6 +1356,15 @@ type TaskListMetrics struct {
 // The lateral lookups use the per-exploration indexes instead of grouping the
 // complete activity history on every poll.
 func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
+	return d.taskListMetrics(0)
+}
+func (d *DB) TaskMetrics(taskID int64) (map[int64]TaskListMetrics, error) {
+	if taskID <= 0 {
+		return nil, fmt.Errorf("invalid task id")
+	}
+	return d.taskListMetrics(taskID)
+}
+func (d *DB) taskListMetrics(taskID int64) (map[int64]TaskListMetrics, error) {
 	rows, err := d.Query(`
 		SELECT task.exploration_id,
 		       COALESCE(token_metrics.input_tokens,0),
@@ -1405,7 +1414,7 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			FROM findings
 			WHERE task_id=task.id
 		) finding_metrics ON true
-		WHERE task.deleted_at IS NULL`)
+		WHERE task.deleted_at IS NULL AND ($1::bigint=0 OR task.id=$1)`, taskID)
 	if err != nil {
 		return nil, err
 	}

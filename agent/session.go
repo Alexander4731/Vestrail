@@ -48,7 +48,7 @@ func completeToolTurn(ctx context.Context, stream iter.Seq2[llm.StreamEvent, err
 			// forwarding any tool input or a successful stop reason to the SDK.
 			for _, ev := range pending {
 				if ev.Type == llm.SEMessageStart || ev.Type == llm.SEMessageDelta {
-					if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, Usage: ev.Usage, CumulativeUsage: ev.CumulativeUsage}, nil) {
+					if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, Usage: ev.Usage, CumulativeUsage: ev.CumulativeUsage, UsageSnapshot: ev.UsageSnapshot}, nil) {
 						return
 					}
 				}

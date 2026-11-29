@@ -300,3 +300,11 @@ func bounded(s string, limit int) (string, bool) {
 	}
 	return s[:end], true
 }
+
+// RunIDFrom identifies the host-owned prompt trace for evidence attribution.
+func RunIDFrom(ctx context.Context) string {
+	if t, _ := ctx.Value(traceKey{}).(*Trace); t != nil {
+		return t.runID
+	}
+	return ""
+}

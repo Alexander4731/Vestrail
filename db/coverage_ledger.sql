@@ -39,3 +39,6 @@ CREATE TABLE IF NOT EXISTS coverage_attempts (
     UNIQUE(check_id,request_key)
 );
 CREATE INDEX IF NOT EXISTS idx_coverage_attempts_history ON coverage_attempts(check_id,id DESC);
+
+ALTER TABLE coverage_attempts ADD COLUMN IF NOT EXISTS observation_ref JSONB;
+ALTER TABLE coverage_checks ADD COLUMN IF NOT EXISTS inherited_attempt_id BIGINT REFERENCES coverage_attempts(id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED;

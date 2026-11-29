@@ -14,6 +14,7 @@ import (
 
 // Input bundles what the report needs.
 type Input struct {
+	FindingCounts *db.FindingCounts
 	Title         string
 	Goal          string
 	GeneratedAt   time.Time
@@ -77,7 +78,11 @@ func Markdown(in Input) string {
 
 	// summary
 	fmt.Fprintf(&b, "## 摘要\n\n")
-	fmt.Fprintf(&b, "- 登记发现：**%d** 个（不等同于机器已验证）\n", len(in.Findings))
+	if in.FindingCounts != nil {
+		fmt.Fprintf(&b, "- 登记发现：**%d**；标记重复：**%d**；未标记重复：**%d**（未标记不代表已确认唯一）\n", in.FindingCounts.Registered, in.FindingCounts.Duplicates, in.FindingCounts.Unmarked)
+	} else {
+		fmt.Fprintf(&b, "- 登记发现：**%d** 个（不等同于机器已验证）\n", len(in.Findings))
+	}
 	if in.TaskID > 0 {
 		fmt.Fprintf(&b, "- **任务**：#%d；状态：%s\n", in.TaskID, in.TaskStatus)
 		fmt.Fprintf(&b, "- 发现导出：%d / %d；目标导出：%d / %d\n", len(in.Findings), in.FindingsTotal, len(in.Goals), in.GoalsTotal)

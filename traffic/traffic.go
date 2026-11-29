@@ -2244,14 +2244,32 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 			var a struct{ ID string }
 			_ = json.Unmarshal(in, &a)
+			event := actool.ExecutionEvent{Kind: "prepared", ToolName: "traffic_get", Input: in, ReadOnly: true}
+			if tc != nil {
+				event.ToolUseID = tc.ToolUseID
+				event.WorkingDir = tc.WorkingDir
+			}
+			if err := actool.ObserveExecution(ctx, event); err != nil {
+				return actool.Errorf("无法登记流量读取回执: " + err.Error()), nil
+			}
 			req, resp, err := t.Get(a.ID)
 			if err != nil {
+				event.Kind, event.Status, event.Output = "returned", "failed", err.Error()
+				if writeErr := actool.ObserveExecution(ctx, event); writeErr != nil {
+					return actool.Errorf(writeErr.Error()), nil
+				}
 				return actool.Errorf(err.Error()), nil
 			}
-			return actool.Text("=== REQUEST ===\n" + clip(req, 2500) + "\n\n=== RESPONSE ===\n" + clip(resp, 4000)), nil
+			output := "=== REQUEST ===\n" + clip(req, 2500) + "\n\n=== RESPONSE ===\n" + clip(resp, 4000)
+			complete := len(req) <= 2500 && len(resp) <= 4000 && !strings.Contains(req, "[truncated]") && !strings.Contains(resp, "[truncated]")
+			event.Kind, event.Status, event.Output, event.OutputComplete = "returned", "succeeded", output, &complete
+			if err := actool.ObserveExecution(ctx, event); err != nil {
+				return actool.Errorf("流量已读取，回执保存失败: " + err.Error()), nil
+			}
+			return actool.Text(output), nil
 		},
 	})
 

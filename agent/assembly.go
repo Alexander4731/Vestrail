@@ -79,6 +79,11 @@ func guardPanic(t actool.CoreTool) actool.CoreTool { return &guardedTool{CoreToo
 
 type guardedTool struct{ actool.CoreTool }
 
+func (g *guardedTool) AcceptsRawInput() bool {
+	raw, ok := g.CoreTool.(interface{ AcceptsRawInput() bool })
+	return ok && raw.AcceptsRawInput()
+}
+
 func (g *guardedTool) ReviewInput(in json.RawMessage) (json.RawMessage, bool, error) {
 	return guard.DescribeInput(g.CoreTool, in)
 }

@@ -209,12 +209,18 @@ func TestFanOutMarksEventsWithNoMatchingChannel(t *testing.T) {
 	_ = pick
 
 	ev := addTestEvent(t, d, notify.EventFindingCreated, 2001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
-	_, deliveries, err := d.FanOutPendingEvents(ctx, 100)
+	_, _, err := d.FanOutPendingEvents(ctx, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Other channels (including the built-in browser channel) may be enabled.
+	// This test owns one filtered channel and must assert only its delivery.
+	var deliveries int
+	if err = d.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2`, ev, pick.ID).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
 	if deliveries != 0 {
-		t.Fatalf("不该产生投递，得到 %d", deliveries)
+		t.Fatalf("不匹配渠道产生投递，得到 %d", deliveries)
 	}
 	var fanned bool
 	if err := d.QueryRowContext(ctx, `SELECT fanned_out FROM notification_events WHERE id=$1`, ev).Scan(&fanned); err != nil {

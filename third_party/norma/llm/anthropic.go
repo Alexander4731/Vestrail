@@ -249,9 +249,15 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			reportAttempt(ctx, attemptUsage, attemptErr)
 		}()
 		scan := newSSEScanner(resp.Body)
+		parser := anthropicStreamParser{}
+		finished := false
 		for {
 			_, data, serr := scan.next()
 			if serr == io.EOF {
+				if !finished {
+					attemptErr = io.ErrUnexpectedEOF
+					yield(StreamEvent{}, attemptErr)
+				}
 				return
 			}
 			if serr != nil {
@@ -262,7 +268,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			if data == "" {
 				continue
 			}
-			ev, ok, perr := parseAnthropicFrame(data)
+			ev, ok, perr := parser.parse(data)
 			if perr != nil {
 				attemptErr = perr
 				yield(StreamEvent{}, perr)
@@ -272,7 +278,17 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 				continue
 			}
 			ev.FoldUsage(&attemptUsage)
+			if ev.StopReason != "" {
+				finished = true
+			}
 			if !yield(ev, nil) {
+				return
+			}
+			if ev.Type == SEMessageStop {
+				if !finished {
+					attemptErr = io.ErrUnexpectedEOF
+					yield(StreamEvent{}, attemptErr)
+				}
 				return
 			}
 		}
@@ -364,6 +380,39 @@ func parseAnthropicResponse(raw []byte) (Message, string, Usage, error) {
 }
 
 func parseAnthropicFrame(data string) (StreamEvent, bool, error) {
+	return (&anthropicStreamParser{}).parse(data)
+}
+
+type anthropicStreamParser struct{ usage anthropicUsage }
+
+type anthropicUsagePatch struct {
+	Input      *int `json:"input_tokens"`
+	Output     *int `json:"output_tokens"`
+	CacheRead  *int `json:"cache_read_input_tokens"`
+	CacheWrite *int `json:"cache_creation_input_tokens"`
+}
+
+func (p *anthropicStreamParser) snapshot(patch *anthropicUsagePatch, start bool) *Usage {
+	if patch == nil {
+		return nil
+	}
+	if patch.Input != nil {
+		p.usage.InputTokens = *patch.Input
+	}
+	if patch.CacheRead != nil {
+		p.usage.CacheReadInputTokens = *patch.CacheRead
+	}
+	if patch.CacheWrite != nil {
+		p.usage.CacheCreationInputTokens = *patch.CacheWrite
+	}
+	if patch.Output != nil && !start {
+		p.usage.OutputTokens = *patch.Output
+	}
+	u := p.usage.norm()
+	return &u
+}
+
+func (p *anthropicStreamParser) parse(data string) (StreamEvent, bool, error) {
 	var f struct {
 		Type         string `json:"type"`
 		ContentBlock struct {
@@ -379,9 +428,9 @@ func parseAnthropicFrame(data string) (StreamEvent, bool, error) {
 			Signature   string `json:"signature"`
 			StopReason  string `json:"stop_reason"`
 		} `json:"delta"`
-		Usage   *anthropicUsage `json:"usage"`
+		Usage   *anthropicUsagePatch `json:"usage"`
 		Message struct {
-			Usage *anthropicUsage `json:"usage"`
+			Usage *anthropicUsagePatch `json:"usage"`
 		} `json:"message"`
 		Error *struct {
 			Message string `json:"message"`
@@ -392,13 +441,11 @@ func parseAnthropicFrame(data string) (StreamEvent, bool, error) {
 	}
 	switch f.Type {
 	case "message_start":
-		if f.Message.Usage != nil {
-			// Usage is cumulative; retain both reports and fold snapshots by field.
-			// Initial output is a placeholder; the final count arrives in deltas.
-			u := f.Message.Usage.norm()
-			u.OutputTokens = 0
-			return StreamEvent{Type: SEMessageStart, Usage: u, CumulativeUsage: true}, true, nil
+		ev := StreamEvent{Type: SEMessageStart, CumulativeUsage: true, UsageSnapshot: p.snapshot(f.Message.Usage, true)}
+		if ev.UsageSnapshot != nil {
+			ev.Usage = *ev.UsageSnapshot
 		}
+		return ev, true, nil
 	case "content_block_start":
 		if f.ContentBlock.Type == "tool_use" {
 			return StreamEvent{Type: SEToolUseStart, ToolID: f.ContentBlock.ID, ToolName: f.ContentBlock.Name}, true, nil
@@ -415,9 +462,9 @@ func parseAnthropicFrame(data string) (StreamEvent, bool, error) {
 			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta.PartialJSON}, true, nil
 		}
 	case "message_delta":
-		ev := StreamEvent{Type: SEMessageDelta, StopReason: f.Delta.StopReason, CumulativeUsage: true}
-		if f.Usage != nil {
-			ev.Usage = f.Usage.norm()
+		ev := StreamEvent{Type: SEMessageDelta, StopReason: f.Delta.StopReason, CumulativeUsage: true, UsageSnapshot: p.snapshot(f.Usage, false)}
+		if ev.UsageSnapshot != nil {
+			ev.Usage = *ev.UsageSnapshot
 		}
 		return ev, true, nil
 	case "message_stop":

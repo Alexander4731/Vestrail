@@ -17,6 +17,7 @@ const (
 )
 
 type TaskReportSnapshot struct {
+	FindingCounts FindingCounts  `json:"finding_counts"`
 	TaskID        int64          `json:"task_id"`
 	Title         string         `json:"title"`
 	Goal          string         `json:"goal"`
@@ -102,6 +103,10 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 	if err = populateFindingMetadata(ctx, tx, snapshot.Findings); err != nil {
 		return nil, err
 	}
+	if err = tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE status='duplicate') FROM findings WHERE task_id=$1`, taskID).Scan(&snapshot.FindingCounts.Registered, &snapshot.FindingCounts.Duplicates); err != nil {
+		return nil, err
+	}
+	snapshot.FindingCounts.Unmarked = snapshot.FindingCounts.Registered - snapshot.FindingCounts.Duplicates
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}

@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/Alexander4731/Vestrail/db"
+	"github.com/Alexander4731/Vestrail/intercept"
 	"github.com/Alexander4731/Vestrail/kernel"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -45,6 +46,9 @@ func seedRunEvidence(ctx context.Context, batches []kernel.EvidenceBatch) {
 }
 
 func VerifyArtifact(ctx context.Context, dir string, ref kernel.ArtifactRef) (kernel.ArtifactRef, []kernel.EvidenceBatch, error) {
+	if ref.PathType != "" && ref.PathType != "file" {
+		return ref, nil, fmt.Errorf("交付产物必须为具体文件；目录仅可作为输入上下文")
+	}
 	path := ref.Path
 	if !filepath.IsAbs(path) {
 		if dir == "" || !filepath.IsLocal(path) {
@@ -204,10 +208,11 @@ func (t *ToolSet) noteEvidenceRead(ctx context.Context, ids []int64) {
 const finishWorkExampleJSON = `{"delivery_status":"partial_checkpoint","summary":"已完成指纹与基础注入探测，剩余鉴权后接口待测","checkpoint":{"completed_scope":"/api/public/*","remaining_scope":"/api/admin/*","next_action":"获取有效会话后重放管理接口","valid_artifacts":[{"path":"cmd-output/probe.txt","provenance":"target_response"}]}}`
 
 type finishWorkInput struct {
-	Status      kernel.DeliveryStatus
-	Summary     string
-	EvidenceIDs []int64
-	Checkpoint  *kernel.Checkpoint
+	CoverageResults []kernel.CoverageResult
+	Status          kernel.DeliveryStatus
+	Summary         string
+	EvidenceIDs     []int64
+	Checkpoint      *kernel.Checkpoint
 }
 
 func decodeFinishWorkRequest(raw json.RawMessage) (finishWorkInput, string) {
@@ -219,6 +224,16 @@ func decodeFinishWorkRequest(raw json.RawMessage) (finishWorkInput, string) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &top); err != nil || top == nil {
 		return out, fmt.Sprintf("finish_work 参数必须是合法 JSON 对象 (%v)；示例: %s", err, finishWorkExampleJSON)
+	}
+	if data, ok := top["coverage_results"]; ok {
+		if err := json.Unmarshal(data, &out.CoverageResults); err != nil {
+			return out, "coverage_results 必须为逐项检查结果数组"
+		}
+		for _, result := range out.CoverageResults {
+			if result.Observation != nil || result.RunID != "" {
+				return out, "机器观察和运行身份由宿主提供"
+			}
+		}
 	}
 	if rawStatus, ok := top["delivery_status"]; ok && !isNullJSON(rawStatus) {
 		var s string
@@ -359,6 +374,8 @@ func (t *ToolSet) finishWork() actool.CoreTool {
 		"summary":      str("本次交付结论及未完成部分的简短说明"),
 		"evidence_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "支撑交付的 fact/finding 节点 ID 整数数组；省略时采用本次写回的证据"},
 		"checkpoint":   finishWorkCheckpointSchema(),
+		"coverage_results": map[string]any{"type": "array", "maxItems": db.MaxCoverageChecks, "items": obj(map[string]any{
+			"check_id": intp("本次绑定的检查 ID"), "outcome": map[string]any{"type": "string", "enum": []string{"reported_no_issue", "finding", "blocked", "needs_review"}}, "reason": str("实际观察与原因"), "evidence_node_id": intp("本任务事实或发现 ID"), "receipt_id": intp("可选：traffic_get 的宿主执行回执 ID，支持 https-hsts-v1")}, "check_id", "outcome", "reason")},
 	}, "delivery_status", "summary"), func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 		req, errMsg := decodeFinishWorkRequest(raw)
 		if errMsg != "" {
@@ -368,6 +385,40 @@ func (t *ToolSet) finishWork() actool.CoreTool {
 		case kernel.DeliveryComplete, kernel.DeliveryPartialCheckpoint, kernel.DeliveryPreconditionBlocked, kernel.DeliveryHandedBack:
 		default:
 			return actool.Errorf(fmt.Sprintf("未知交付状态 %q，可选值: complete | partial_checkpoint | precondition_blocked | handed_back", req.Status)), nil
+		}
+		seenChecks := map[int64]bool{}
+		for i := range req.CoverageResults {
+			result := &req.CoverageResults[i]
+			bound := false
+			for _, id := range t.contract.CoverageCheckIDs {
+				bound = bound || id == result.CheckID
+			}
+			if !bound || seenChecks[result.CheckID] || strings.TrimSpace(result.Reason) == "" || len(result.Reason) > 8192 || result.EvidenceNodeID < 0 || result.ReceiptID < 0 {
+				return actool.Errorf("coverage_results 只能引用本次绑定的检查，并提供唯一检查 ID 与有效理由"), nil
+			}
+			switch result.Outcome {
+			case "reported_no_issue", "finding", "blocked", "needs_review":
+			default:
+				return actool.Errorf("检查结果无效"), nil
+			}
+			if result.EvidenceNodeID > 0 {
+				node, err := t.ts.GetNode(result.EvidenceNodeID)
+				if err != nil || node == nil || (node.Kind != db.KindFact && node.Kind != db.KindFinding) {
+					return actool.Errorf("检查证据必须属于本任务"), nil
+				}
+			}
+			seenChecks[result.CheckID] = true
+			result.RunID = intercept.RunIDFrom(ctx)
+			if result.EvidenceNodeID > 0 && t.coverageVerifier != nil {
+				observation, why, err := t.coverageVerifier.ObserveCoverage(ctx, t.taskID, t.workerIntentID, *result)
+				if err != nil {
+					return actool.Errorf("读取检查证据失败: " + err.Error()), nil
+				}
+				result.Observation = observation
+				if why != "" {
+					result.Reason += "；" + why
+				}
+			}
 		}
 		written := t.Writes()
 		if req.Checkpoint == nil {
@@ -430,6 +481,7 @@ func (t *ToolSet) finishWork() actool.CoreTool {
 			return actool.Errorf("交付已超过执行预算，请保留现有证据后重试"), nil
 		}
 		t.updateWrites(func(w *WriteCounts) {
+			w.CoverageResults = append([]kernel.CoverageResult(nil), req.CoverageResults...)
 			w.DeliveryStatus = req.Status
 			if req.Checkpoint != nil {
 				w.Checkpoint = req.Checkpoint

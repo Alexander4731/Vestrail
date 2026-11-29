@@ -24,26 +24,28 @@ type Checkpoint struct {
 
 // RunReceipt is the authoritative persisted summary of one intent execution.
 type RunReceipt struct {
-	TaskID                int64           `json:"task_id"`
-	ExplorationID         int64           `json:"exploration_id"`
-	IntentID              int64           `json:"intent_id"`
-	TerminationCode       TerminationCode `json:"termination_code"`
-	DeliveryStatus        DeliveryStatus  `json:"delivery_status"`
-	SettledState          string          `json:"settled_state"`
-	ToolCalls             int             `json:"tool_calls"`
-	FactsWritten          int             `json:"facts_written"`
-	AssetsWritten         int             `json:"assets_written"`
-	FindingsWritten       int             `json:"findings_written"`
-	ValidBatches          []EvidenceBatch `json:"valid_batches,omitempty"`
-	Checkpoint            *Checkpoint     `json:"checkpoint,omitempty"`
-	Summary               string          `json:"summary,omitempty"`
-	ResearchGain          *ResearchGain   `json:"research_gain,omitempty"`
-	InputEvidenceVersions map[int64]int   `json:"input_evidence_versions,omitempty"`
-	BudgetDimension       string          `json:"budget_dimension,omitempty"` // tool_calls | turns | run_time | task_time | tokens
-	BudgetLimit           int64           `json:"budget_limit,omitempty"`
-	BudgetUsed            int64           `json:"budget_used,omitempty"`
-	BudgetSource          string          `json:"budget_source,omitempty"` // task_override | role_default | global_default | intent_advisory
-	HasCheckpoint         bool            `json:"has_checkpoint,omitempty"`
+	CoverageCheckIDs      []int64          `json:"coverage_check_ids,omitempty"`
+	CoverageResults       []CoverageResult `json:"coverage_results,omitempty"`
+	TaskID                int64            `json:"task_id"`
+	ExplorationID         int64            `json:"exploration_id"`
+	IntentID              int64            `json:"intent_id"`
+	TerminationCode       TerminationCode  `json:"termination_code"`
+	DeliveryStatus        DeliveryStatus   `json:"delivery_status"`
+	SettledState          string           `json:"settled_state"`
+	ToolCalls             int              `json:"tool_calls"`
+	FactsWritten          int              `json:"facts_written"`
+	AssetsWritten         int              `json:"assets_written"`
+	FindingsWritten       int              `json:"findings_written"`
+	ValidBatches          []EvidenceBatch  `json:"valid_batches,omitempty"`
+	Checkpoint            *Checkpoint      `json:"checkpoint,omitempty"`
+	Summary               string           `json:"summary,omitempty"`
+	ResearchGain          *ResearchGain    `json:"research_gain,omitempty"`
+	InputEvidenceVersions map[int64]int    `json:"input_evidence_versions,omitempty"`
+	BudgetDimension       string           `json:"budget_dimension,omitempty"` // tool_calls | turns | run_time | task_time | tokens
+	BudgetLimit           int64            `json:"budget_limit,omitempty"`
+	BudgetUsed            int64            `json:"budget_used,omitempty"`
+	BudgetSource          string           `json:"budget_source,omitempty"` // task_override | role_default | global_default | intent_advisory
+	HasCheckpoint         bool             `json:"has_checkpoint,omitempty"`
 }
 
 type ResearchGain struct {
@@ -104,4 +106,28 @@ func LooksLikeIncompleteHandback(text string) bool {
 		}
 	}
 	return false
+}
+
+// CoverageResult contains reported observations; Observation is supplied only by host verification.
+type CoverageResult struct {
+	CheckID        int64                `json:"check_id"`
+	Outcome        string               `json:"outcome"`
+	Reason         string               `json:"reason"`
+	EvidenceNodeID int64                `json:"evidence_node_id,omitempty"`
+	ReceiptID      int64                `json:"receipt_id,omitempty"`
+	RunID          string               `json:"run_id,omitempty"`
+	Observation    *CoverageObservation `json:"observation,omitempty"`
+}
+type CoverageObservation struct {
+	ReceiptID      int64  `json:"receipt_id"`
+	ReceiptVersion int64  `json:"receipt_version"`
+	Verifier       string `json:"verifier"`
+	Version        int    `json:"version"`
+	Outcome        string `json:"outcome"`
+	Reason         string `json:"reason"`
+	EvidenceSHA256 string `json:"evidence_sha256"`
+	Target         string `json:"target"`
+	Principal      string `json:"principal"`
+	RequestHead    string `json:"request_head"`
+	ResponseHead   string `json:"response_head"`
 }

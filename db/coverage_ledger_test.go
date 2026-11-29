@@ -93,8 +93,8 @@ func TestCoverageLedgerScopeRevisionAndOwnership(t *testing.T) {
 	if err != nil || !ledger.ScopeStale || ledger.Pct != nil {
 		t.Fatalf("scope stale %+v %v", ledger, err)
 	}
-	if err = d.RecordCoverageReport(t.Context(), task.ID, ledger.Items[0].ID, "human:test", true, CoverageAttemptInput{RequestKey: "stale", Outcome: "blocked", Reason: "old scope"}); !errors.Is(err, ErrCoverageConflict) {
-		t.Fatal("old scope accepted", err)
+	if err = d.RecordCoverageReport(t.Context(), task.ID, ledger.Items[0].ID, "human:test", true, CoverageAttemptInput{RequestKey: "stale", Outcome: "blocked", Reason: "old scope"}); err != nil {
+		t.Fatal("historical observation rejected", err)
 	}
 	input := CoveragePlanInput{RequestKey: "revision", PreviousPlanID: p.ID, Checks: []CoverageCheckSpec{ledger.Items[0].CoverageCheckSpec}}
 	var wg sync.WaitGroup

@@ -58,9 +58,10 @@ func validateArchiveAssessments(s *TaskArchiveSnapshot) error {
 		}
 	}
 	var findings []struct {
-		ID        int64  `json:"id"`
-		TaskID    int64  `json:"task_id"`
-		AttemptID *int64 `json:"verification_attempt_id"`
+		ID          int64  `json:"id"`
+		TaskID      int64  `json:"task_id"`
+		AttemptID   *int64 `json:"verification_attempt_id"`
+		DuplicateOf *int64 `json:"duplicate_of"`
 	}
 	if err := json.Unmarshal(s.Tables["findings"], &findings); err != nil {
 		return err
@@ -77,6 +78,40 @@ func validateArchiveAssessments(s *TaskArchiveSnapshot) error {
 			}
 		}
 	}
+
+	duplicateLinks := map[int64]int64{}
+	for _, f := range findings {
+		if f.DuplicateOf != nil {
+			if !findingIDs[*f.DuplicateOf] || *f.DuplicateOf == f.ID {
+				return fmt.Errorf("archive finding duplicate ownership mismatch")
+			}
+			duplicateLinks[f.ID] = *f.DuplicateOf
+		}
+	}
+	for id := range duplicateLinks {
+		seen := map[int64]bool{}
+		for next := id; next != 0; next = duplicateLinks[next] {
+			if seen[next] {
+				return fmt.Errorf("archive finding duplicate cycle")
+			}
+			seen[next] = true
+		}
+	}
+	var executionRows []struct {
+		ID     int64  `json:"approval_id"`
+		TaskID string `json:"task_id"`
+	}
+	if raw := s.Tables["tool_execution_receipts"]; len(raw) > 0 {
+		if err := json.Unmarshal(raw, &executionRows); err != nil {
+			return err
+		}
+	}
+	executionIDs := map[int64]bool{}
+	for _, r := range executionRows {
+		if r.TaskID == strconv.FormatInt(s.TaskID, 10) {
+			executionIDs[r.ID] = true
+		}
+	}
 	for table, rows := range tables {
 		for _, row := range rows {
 			valid := false
@@ -91,9 +126,16 @@ func validateArchiveAssessments(s *TaskArchiveSnapshot) error {
 			case "coverage_checks":
 				planID, _ := jsonInt64(row["plan_id"])
 				valid = tables["coverage_plans"][planID] != nil
+				if ref, ok := jsonInt64(row["inherited_attempt_id"]); ok && ref > 0 {
+					valid = valid && tables["coverage_attempts"][ref] != nil
+				}
 			case "coverage_attempts":
 				checkID, _ := jsonInt64(row["check_id"])
 				valid = tables["coverage_checks"][checkID] != nil
+				if observation, ok := row["observation_ref"].(map[string]any); ok {
+					rid, _ := jsonInt64(observation["receipt_id"])
+					valid = valid && executionIDs[rid]
+				}
 			case "finding_verification_attempts":
 				fid, _ := jsonInt64(row["finding_id"])
 				valid = findingIDs[fid] && row["task_id"] == strconv.FormatInt(s.TaskID, 10) &&

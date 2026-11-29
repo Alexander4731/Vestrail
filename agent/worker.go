@@ -54,17 +54,18 @@ type WebSearchOpts struct {
 }
 
 type Worker struct {
-	findingRecorder FindingRecorder
-	prov            llm.Provider
-	model           string
-	workDir         string
-	proxyAddr       string
-	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
-	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
-	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
-	window          int               // context window in tokens (for compaction)
-	windowFn        func() int        // optional dynamic task-chain minimum
-	maxTurns        int               // max agent turns per run (0 = unlimited)
+	coverageVerifier CoverageVerifier
+	findingRecorder  FindingRecorder
+	prov             llm.Provider
+	model            string
+	workDir          string
+	proxyAddr        string
+	proxyCACert      string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
+	webSearch        WebSearchOpts     // web_search tool backend selection (off by default)
+	tx               *transcript.Store // raw LLM conversation persistence (nil = off)
+	window           int               // context window in tokens (for compaction)
+	windowFn         func() int        // optional dynamic task-chain minimum
+	maxTurns         int               // max agent turns per run (0 = unlimited)
 	// runTimeout is the wall-clock budget for the main exploration of one intent
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
 	// forced so already-identified facts get written back instead of being lost.
@@ -403,6 +404,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
+	tsx.coverageVerifier = w.coverageVerifier
 	tsx.SetTaskID(taskID)
 	tsx.SetTaskDirectory(ensureRunDir(w.workDir, taskID, 0))
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
@@ -448,6 +450,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	if lane.Context != nil {
 		runDir = lane.Context.Directory
+	}
+	if len(contract.CoverageCheckIDs) > 0 {
+		checks, err := ts.CoverageChecksForIntent(ctx, contract.CoverageCheckIDs, false)
+		if err != nil {
+			return harness.ReasonModelError, WriteCounts{}, err
+		}
+		raw, _ := json.Marshal(checks)
+		message += "\n本次绑定的检查（逐项向 finish_work.coverage_results 回填，未执行需明确写出）：\n" + string(raw)
 	}
 	staticSys := workerStaticSystem(w.proxyAddr, w.proxyCACert, w.workDir)
 	if w.wantConstraints() {
@@ -530,10 +540,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		defer cancel()
 	}
 	for i, input := range contract.Inputs {
-		if !input.Valid {
+		if !input.Valid && input.PathType != "directory" {
 			continue
 		}
-		verified, batches, err := VerifyArtifact(preflightCtx, runDir, input)
+		verified, batches, err := VerifyInputReference(preflightCtx, runDir, input)
 		if err != nil {
 			if preflightCtx.Err() != nil {
 				code := kernel.TermBudgetRun
@@ -831,3 +841,5 @@ func renderUpstreamReceiptHandoff(sourceID int64, rec *kernel.RunReceipt) string
 	}
 	return b.String()
 }
+
+func (w *Worker) SetCoverageVerifier(v CoverageVerifier) { w.coverageVerifier = v }

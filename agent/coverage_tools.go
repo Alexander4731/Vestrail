@@ -39,7 +39,9 @@ func (t *ToolSet) createCoveragePlan() actool.CoreTool {
 		"previous_plan_id": intp("可选：上一版计划 ID（首次创建填 0 或省略；修订已有计划必填当前最新 plan.id）"),
 		"checks": map[string]any{
 			"type":        "array",
-			"description": "检查项列表（1~2000 项）",
+			"description": "检查项列表（1~1000 项）",
+			"minItems":    1,
+			"maxItems":    db.MaxCoverageChecks,
 			"items": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

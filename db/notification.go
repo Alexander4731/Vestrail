@@ -501,7 +501,7 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 		// 产生推送噪音。
 		return from, true, false, false, nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2 WHERE id=$1`, id, status); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2,duplicate_of=CASE WHEN $2='duplicate' THEN duplicate_of END,duplicate_previous_status=CASE WHEN $2='duplicate' THEN duplicate_previous_status END WHERE id=$1`, id, status); err != nil {
 		return from, true, false, false, err
 	}
 	var assets []int64

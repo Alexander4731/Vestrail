@@ -15,6 +15,7 @@ import (
 // DBFinding is a row in the standalone findings table. It persists across task
 // deletion unless the caller explicitly requests related finding cleanup.
 type DBFinding struct {
+	DuplicateOf                 *int64
 	VerificationState           string
 	VerificationAssurance       string
 	VerificationEvidenceVersion int64
@@ -112,13 +113,13 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
- f.verification_state,f.verification_assurance,f.verification_evidence_version,f.verification_attempt_id,f.status_revision,` + verificationStaleSQL
+ f.verification_state,f.verification_assurance,f.verification_evidence_version,f.verification_attempt_id,f.status_revision,f.duplicate_of,` + verificationStaleSQL
 
 func findingScanDest(f *DBFinding, assets *string) []any {
 	return []any{&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, assets, &f.Status, &f.CreatedAt, &f.TaskDescription,
 		&f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.VerificationState,
-		&f.VerificationAssurance, &f.VerificationEvidenceVersion, &f.VerificationAttemptID, &f.StatusRevision, &f.verificationStale}
+		&f.VerificationAssurance, &f.VerificationEvidenceVersion, &f.VerificationAttemptID, &f.StatusRevision, &f.DuplicateOf, &f.verificationStale}
 }
 
 // scanFindings materializes rows selected via findingSelectCols.
@@ -765,6 +766,7 @@ func (d *DB) SetFindingVulnClass(id int64, vulnclass string) (int64, error) {
 // FindingMeta is the standalone-row data (id, triage state, anchored assets) the
 // per-task view grafts onto its exploration-node findings.
 type FindingMeta struct {
+	DuplicateOf           *int64
 	TrafficCount          int
 	EvidenceVersion       int64
 	ReportEvidenceVersion int64
@@ -791,7 +793,7 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		return out, nil
 	}
 	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids, (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), evidence_version,report_evidence_version,
-verification_state,verification_assurance,verification_evidence_version,verification_attempt_id,`+verificationStaleSQL+` FROM findings f
+verification_state,verification_assurance,verification_evidence_version,verification_attempt_id,duplicate_of,`+verificationStaleSQL+` FROM findings f
 		WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err
@@ -802,7 +804,7 @@ verification_state,verification_assurance,verification_evidence_version,verifica
 		var m FindingMeta
 		var aidsJSON string
 		if err := rows.Scan(&nid, &m.ID, &m.Status, &aidsJSON, &m.TrafficCount, &m.EvidenceVersion, &m.ReportEvidenceVersion,
-			&m.Verification.State, &m.Verification.Assurance, &m.Verification.EvidenceVersion, &m.Verification.AttemptID, &m.Verification.Stale); err != nil {
+			&m.Verification.State, &m.Verification.Assurance, &m.Verification.EvidenceVersion, &m.Verification.AttemptID, &m.DuplicateOf, &m.Verification.Stale); err != nil {
 			return out, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &m.AssetIDs)

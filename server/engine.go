@@ -1818,7 +1818,11 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 			budgetDim, budgetLim, budgetUsed, budgetSrc = "turns", int64(eff.WorkerMaxTurns), int64(wrote.Turns), eff.WorkerMaxTurnsSrc
 		}
 	}
+	var coverageContract kernel.IntentContract
+	_ = json.Unmarshal(intent.Payload, &coverageContract)
 	receipt := kernel.RunReceipt{
+		CoverageCheckIDs:      coverageContract.CoverageCheckIDs,
+		CoverageResults:       wrote.CoverageResults,
 		TaskID:                wTaskID,
 		ExplorationID:         t.Store.ID(),
 		IntentID:              intent.ID,

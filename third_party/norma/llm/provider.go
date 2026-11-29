@@ -40,6 +40,9 @@ type StreamEvent struct {
 	ToolIndexSet bool
 	// CumulativeUsage distinguishes protocol snapshots from host-provided deltas.
 	CumulativeUsage bool
+	// UsageSnapshot replaces this attempt's usage, including downward corrections.
+	// Adapters must merge omitted wire fields before publishing an immutable snapshot.
+	UsageSnapshot *Usage
 }
 
 // Format selects the wire protocol of a Provider.

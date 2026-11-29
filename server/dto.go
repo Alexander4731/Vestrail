@@ -34,37 +34,37 @@ func rawString(raw json.RawMessage) string {
 
 // ---- Task (frontend "Task") ---- created_at as RFC3339, plus a derived status.
 type TaskDTO struct {
-	ID                 string             `json:"id"`
-	ExplorationID      int64              `json:"exploration_id"`
-	Name               string             `json:"name"` // 可选任务名称;空=未命名
-	CategoryID         *int64             `json:"category_id,omitempty"`
-	CategoryName       string             `json:"category_name,omitempty"`
-	Pinned             bool               `json:"pinned"`
-	PinnedAt           string             `json:"pinned_at,omitempty"`
-	Description        string             `json:"description"`
-	Goal               string             `json:"goal"`
-	Status             string             `json:"status"` // created | running | paused | done | failed
-	CreatedAt          string             `json:"created_at"`
-	CreatedUnix        int64              `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
-	CompletedAt        string             `json:"completed_at"`       // RFC3339 finish time (done/failed); "" if unfinished
-	CompletedUnix      int64              `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
-	LastActivity        int64              `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
-	Paused              bool               `json:"paused"`
-	PauseReason         string             `json:"pause_reason,omitempty"`
-	PlannerHealth       string             `json:"planner_health,omitempty"`
-	PlannerHealthReason string             `json:"planner_health_reason,omitempty"`
-	PlannerRetryAtUnix  int64              `json:"planner_retry_at_unix,omitempty"`
-	Queued              bool               `json:"queued"`
-	Tokens             TokenTotalDTO      `json:"tokens"` // whole-task token consumption
-	GoalsTotal         int                `json:"goals_total"`
-	GoalsMet           int                `json:"goals_met"`
-	InFlight           int                `json:"in_flight"`                // 运行中 Worker 数（state=running 的意图）
-	Findings           FindingSeverityDTO `json:"findings"`                 // 该任务已登记的漏洞数（findings 表，按严重度分档）
-	LLMProfileID       *int64             `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
-	LLMProfileIDs      []int64            `json:"llm_profile_ids"`
-	ActiveLLMProfileID *int64             `json:"active_llm_profile_id,omitempty"`
-	LLMFailoverState   string             `json:"llm_failover_state"`
-	LLMFailoverReason  string             `json:"llm_failover_reason,omitempty"`
+	ID                  string                     `json:"id"`
+	ExplorationID       int64                      `json:"exploration_id"`
+	Name                string                     `json:"name"` // 可选任务名称;空=未命名
+	CategoryID          *int64                     `json:"category_id,omitempty"`
+	CategoryName        string                     `json:"category_name,omitempty"`
+	Pinned              bool                       `json:"pinned"`
+	PinnedAt            string                     `json:"pinned_at,omitempty"`
+	Description         string                     `json:"description"`
+	Goal                string                     `json:"goal"`
+	Status              string                     `json:"status"` // created | running | paused | done | failed
+	CreatedAt           string                     `json:"created_at"`
+	CreatedUnix         int64                      `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
+	CompletedAt         string                     `json:"completed_at"`       // RFC3339 finish time (done/failed); "" if unfinished
+	CompletedUnix       int64                      `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
+	LastActivity        int64                      `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
+	Paused              bool                       `json:"paused"`
+	PauseReason         string                     `json:"pause_reason,omitempty"`
+	PlannerHealth       string                     `json:"planner_health,omitempty"`
+	PlannerHealthReason string                     `json:"planner_health_reason,omitempty"`
+	PlannerRetryAtUnix  int64                      `json:"planner_retry_at_unix,omitempty"`
+	Queued              bool                       `json:"queued"`
+	Tokens              TokenTotalDTO              `json:"tokens"` // whole-task token consumption
+	GoalsTotal          int                        `json:"goals_total"`
+	GoalsMet            int                        `json:"goals_met"`
+	InFlight            int                        `json:"in_flight"`                // 运行中 Worker 数（state=running 的意图）
+	Findings            FindingSeverityDTO         `json:"findings"`                 // 该任务已登记的漏洞数（findings 表，按严重度分档）
+	LLMProfileID        *int64                     `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
+	LLMProfileIDs       []int64                    `json:"llm_profile_ids"`
+	ActiveLLMProfileID  *int64                     `json:"active_llm_profile_id,omitempty"`
+	LLMFailoverState    string                     `json:"llm_failover_state"`
+	LLMFailoverReason   string                     `json:"llm_failover_reason,omitempty"`
 	SourceTaskIDs       []string                   `json:"source_task_ids"`
 	ArchiveBlockedBy    string                     `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs          []int64                    `json:"company_ids"`
@@ -353,6 +353,7 @@ func coverageAssetRefDTO(ref db.AssetRef) CoverageAssetRefDTO {
 // ---- Finding (frontend "Finding") ----
 
 type FindingDTO struct {
+	DuplicateOf           *int64                     `json:"duplicate_of,string,omitempty"`
 	Verification          db.VerificationSummary     `json:"verification"`
 	TrafficCount          int                        `json:"traffic_count"`
 	EvidenceVersion       int64                      `json:"evidence_version"`
@@ -467,6 +468,7 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 		d.TaskDescription = description
 		if m, ok := meta[n.ID]; ok {
 			d.FindingID = i64s(m.ID)
+			d.DuplicateOf = m.DuplicateOf
 			d.Status = m.Status
 			d.TrafficCount = m.TrafficCount
 			d.EvidenceVersion = m.EvidenceVersion
@@ -501,6 +503,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 	d := FindingDTO{
 		ID:           i64s(f.ID),
 		FindingID:    i64s(f.ID),
+		DuplicateOf:  f.DuplicateOf,
 		Verification: f.Verification(),
 		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
@@ -653,20 +656,20 @@ func agentDTOs(in []*db.Agent) []AgentDTO {
 // ---- LLMProfile (frontend "LLMProfile") — string id ----
 
 type LLMProfileDTO struct {
-	ID              string  `json:"id"`
-	Name            string  `json:"name"`
-	Format          string  `json:"format"`
-	BaseURL         string             `json:"base_url,omitempty"`
-	Proxy           string             `json:"proxy,omitempty"`
-	Model           string             `json:"model"`
-	Models          []db.ChannelModel  `json:"models,omitempty"`
-	APIKeyHint      string             `json:"api_key_hint,omitempty"`
-	RatePerSecond   float64 `json:"rate_per_second"`
-	RatePerMinute   float64 `json:"rate_per_minute"`
-	ContextWindowK  int     `json:"context_window_k"`
-	ThinkingType    string  `json:"thinking_type"`
-	ReasoningEffort string  `json:"reasoning_effort"`
-	IsDefault       bool    `json:"is_default"`
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Format          string            `json:"format"`
+	BaseURL         string            `json:"base_url,omitempty"`
+	Proxy           string            `json:"proxy,omitempty"`
+	Model           string            `json:"model"`
+	Models          []db.ChannelModel `json:"models,omitempty"`
+	APIKeyHint      string            `json:"api_key_hint,omitempty"`
+	RatePerSecond   float64           `json:"rate_per_second"`
+	RatePerMinute   float64           `json:"rate_per_minute"`
+	ContextWindowK  int               `json:"context_window_k"`
+	ThinkingType    string            `json:"thinking_type"`
+	ReasoningEffort string            `json:"reasoning_effort"`
+	IsDefault       bool              `json:"is_default"`
 	// 轮询(故障转移)参数：priority 越大越先被选中(激活配置恒为链首)；
 	// pool_exclude=true 则不作为故障转移目标，但仍可被 agent/任务显式绑定。
 	Priority    int  `json:"priority"`

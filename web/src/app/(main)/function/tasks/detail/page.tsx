@@ -562,7 +562,7 @@ function TaskDetailInner() {
           <InterceptTab taskId={id} />
         </TabsContent>
         <TabsContent value="report" className="mt-0">
-          <ReportTab taskId={id} />
+          <ReportTab taskId={id} revision={JSON.stringify([task?.last_activity, task?.findings, task?.goals_met])} />
         </TabsContent>
       </div>
     </Tabs>

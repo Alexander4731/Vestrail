@@ -47,6 +47,11 @@ func (t *ToolSet) normalizeIntentContract(in *intentItem, assets []int64, requir
 	if in.MaxToolCalls < 0 {
 		return fmt.Errorf("max_tool_calls 必须为非负整数")
 	}
+	for _, input := range in.Inputs {
+		if strings.TrimSpace(input.Path) == "" || (input.PathType != "" && input.PathType != "file" && input.PathType != "directory") {
+			return fmt.Errorf("inputs 必须提供路径，path_type 仅支持 file 或 directory")
+		}
+	}
 	for _, dependency := range in.AfterIntents {
 		node, err := t.ts.GetNode(dependency)
 		if dependency <= 0 || err != nil || node == nil || node.Kind != db.KindIntent || node.State == "deleted" {
@@ -56,6 +61,11 @@ func (t *ToolSet) normalizeIntentContract(in *intentItem, assets []int64, requir
 	for _, lock := range in.ResourceLocks {
 		if strings.TrimSpace(lock.Resource) == "" || (lock.Mode != "shared" && lock.Mode != "exclusive") {
 			return fmt.Errorf("resource_locks 必须提供资源标识与 shared/exclusive 模式")
+		}
+	}
+	if len(in.CoverageCheckIDs) > 0 {
+		if _, err := t.ts.CoverageChecksForIntent(context.Background(), in.CoverageCheckIDs, true); err != nil {
+			return err
 		}
 	}
 	return nil

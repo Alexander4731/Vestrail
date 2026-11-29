@@ -23,11 +23,12 @@ type VerificationReceipt struct {
 	Complete     bool   `json:"complete"`
 }
 
-const verificationReceiptIdentitySQL = `f.task_id::text=er.task_id
-AND er.run_id<>'' AND er.tool_use_id<>'' AND er.input_digest<>''
+const executionReceiptIdentitySQL = `er.run_id<>'' AND er.tool_use_id<>'' AND er.input_digest<>''
 AND ip.task_id=er.task_id AND ip.audit->>'run_id'=er.run_id
 AND ip.audit->>'tool_use_id'=er.tool_use_id AND ip.audit->>'input_digest'=er.input_digest
-AND ip.audit->>'effective_action'='allow'
+AND ip.audit->>'effective_action'='allow'`
+
+const verificationReceiptIdentitySQL = `f.task_id::text=er.task_id AND ` + executionReceiptIdentitySQL + `
 AND EXISTS(SELECT 1 FROM exploration_edges e WHERE e.src_id=er.intent_id AND e.dst_id=f.node_id AND e.rel='yields')`
 
 // Receipt versions can change after a check has completed (late executor output

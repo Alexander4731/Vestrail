@@ -462,11 +462,15 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 		finishActivity()
 		return nil, &llm.LocalRequestError{Err: err}
 	}
+	parent := req.Context()
+	requestCtx, cancelRequest := context.WithCancelCause(parent)
+	req = req.Clone(requestCtx)
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
+		cancelRequest(nil)
 		finishActivity()
 	} else {
-		resp.Body = &activityBody{ReadCloser: resp.Body, finish: finishActivity}
+		resp.Body = &activityBody{ReadCloser: resp.Body, finish: func() { cancelRequest(nil); finishActivity() }}
 	}
 	observeRetryAfter(req.Context(), resp)
 	if err != nil || resp == nil {
@@ -477,7 +481,7 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// capture before being replaced.
 	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
 	if resp.StatusCode == http.StatusOK && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "event-stream") {
-		resp.Body = &idleWatchdogBody{ReadCloser: resp.Body, timeout: 60 * time.Second}
+		resp.Body = newIdleWatchdogBody(resp.Body, parent, cancelRequest, 60*time.Second)
 	}
 
 	if resp.StatusCode != http.StatusTooManyRequests {
@@ -514,35 +518,6 @@ func requestBodySnapshot(req *http.Request) string {
 		return ""
 	}
 	return string(b)
-}
-
-type idleWatchdogBody struct {
-	io.ReadCloser
-	timeout time.Duration
-}
-
-func (w *idleWatchdogBody) Read(p []byte) (int, error) {
-	if w.timeout <= 0 {
-		return w.ReadCloser.Read(p)
-	}
-	type res struct {
-		n   int
-		err error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		n, err := w.ReadCloser.Read(p)
-		ch <- res{n: n, err: err}
-	}()
-	timer := time.NewTimer(w.timeout)
-	defer timer.Stop()
-	select {
-	case r := <-ch:
-		return r.n, r.err
-	case <-timer.C:
-		_ = w.ReadCloser.Close()
-		return 0, fmt.Errorf("llm: SSE stream idle timeout (%s without chunk)", w.timeout)
-	}
 }
 
 func quotaAwareHTTPClient(c Config) (*http.Client, error) {

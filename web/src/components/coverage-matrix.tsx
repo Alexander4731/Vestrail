@@ -9,6 +9,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type {
   CoverageCheck,
+  CoverageAttemptPage,
+  CoveragePlanPage,
   CoverageCheckSpec,
   CoverageLedger,
   CoveragePlanDraft,
@@ -132,7 +134,7 @@ function PlanEditor({
   const [error, setError] = React.useState("");
   const request = React.useRef<{ data: string; key: string } | null>(null);
   const previous = draft.plan?.id ?? "0";
-  function update(index: number, key: keyof CoverageCheckSpec, value: string) {
+  function update(index: number, key: keyof CoverageCheckSpec, value: string | undefined) {
     setChecks((old) => old.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
   }
   async function save() {
@@ -159,7 +161,7 @@ function PlanEditor({
     <div className="flex flex-col gap-3 rounded-lg border p-3">
       <p className="text-sm">
         {draft.plan ? `已载入原计划的全部 ${draft.checks.length} 个检查项。` : "填写本次适用的检查集合。"}
-        请根据范围变化调整检查项。保存后产生新修订，历史证据保留在旧版，新版检查从未运行开始；本表不会执行测试。
+        请根据范围变化调整检查项。保存后产生新修订；未显式沿用有效机器观察的检查从未运行开始。本表不会执行测试。
       </p>
       {(draft.changes.added.length > 0 || draft.changes.removed.length > 0) && (
         <details open className="rounded-md border p-3 text-sm">
@@ -201,6 +203,12 @@ function PlanEditor({
             maxLength={1000}
             onChange={(e) => update(index, "prerequisites", e.target.value)}
           />
+          <Input
+            aria-label={`${index + 1} 沿用观察 ID`}
+            placeholder="可选：沿用历史机器观察 ID（规格与证据须一致）"
+            value={check.inherited_attempt_id ?? ""}
+            onChange={(e) => update(index, "inherited_attempt_id", e.target.value || undefined)}
+          />
           <Button
             variant="ghost"
             disabled={busy || checks.length <= 1}
@@ -213,7 +221,7 @@ function PlanEditor({
       <div className="flex flex-wrap gap-2">
         <Button
           variant="outline"
-          disabled={busy || checks.length >= 1000}
+          disabled={busy || checks.length >= (draft.limits?.max_checks ?? 1000)}
           onClick={() => {
             const localId = nextId.current++;
             setChecks((old) => [...old, { ...emptyCheck(), localId }]);
@@ -241,6 +249,23 @@ function PlanEditor({
 }
 
 export function CoverageMatrix({ taskId }: { taskId: string }) {
+  const [counts, setCounts] = React.useState<{ registered: number; duplicates: number; unmarked: number } | null>(null);
+  const [history, setHistory] = React.useState<CoveragePlanPage>({ items: [] });
+  const [selectedPlan, setSelectedPlan] = React.useState("");
+  const historySeq = React.useRef(0);
+  const loadHistory = React.useCallback(
+    async (before?: string) => {
+      const request = ++historySeq.current;
+      try {
+        const result = await api.coveragePlans(taskId, before);
+        if (request === historySeq.current)
+          setHistory((old) => (before ? { ...result, items: [...old.items, ...result.items] } : result));
+      } catch (e) {
+        if (request === historySeq.current) setError((e as Error).message);
+      }
+    },
+    [taskId],
+  );
   const [ledger, setLedger] = React.useState<CoverageLedger | null>(null);
   const [error, setError] = React.useState("");
   const [draft, setDraft] = React.useState<CoveragePlanDraft | null>(null);
@@ -251,8 +276,12 @@ export function CoverageMatrix({ taskId }: { taskId: string }) {
     async (planId?: string, after?: string) => {
       const request = ++seq.current;
       try {
-        const result = await api.coverageLedger(taskId, planId, after);
+        const [result, findingCounts] = await Promise.all([
+          api.coverageLedger(taskId, planId, after),
+          api.taskFindingCounts(taskId),
+        ]);
         if (request !== seq.current) return;
+        setCounts(findingCounts);
         setLedger((old) =>
           after && old && old.plan?.id === result.plan?.id
             ? { ...result, items: [...old.items, ...result.items] }
@@ -266,15 +295,19 @@ export function CoverageMatrix({ taskId }: { taskId: string }) {
     [taskId],
   );
   React.useEffect(() => {
+    setSelectedPlan("");
+    setHistory({ items: [] });
+    void loadHistory();
     setLedger(null);
     setDraft(null);
     setLoadingDraft(false);
     void load();
     return () => {
+      historySeq.current++;
       seq.current++;
       draftSeq.current++;
     };
-  }, [load]);
+  }, [load, loadHistory]);
   async function startRevision() {
     const request = ++draftSeq.current;
     setLoadingDraft(true);
@@ -298,12 +331,53 @@ export function CoverageMatrix({ taskId }: { taskId: string }) {
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="计划修订"
+            className="rounded-md border bg-background p-2"
+            value={selectedPlan}
+            onChange={(e) => {
+              setSelectedPlan(e.target.value);
+              void load(e.target.value || undefined);
+            }}
+          >
+            <option value="">当前计划</option>
+            {history.items.map((p) => (
+              <option key={p.id} value={p.id}>
+                修订 {p.revision} · {new Date(p.created_at).toLocaleString()}
+              </option>
+            ))}
+          </select>
+          {history.next_before && (
+            <Button variant="ghost" onClick={() => void loadHistory(history.next_before)}>
+              更多历史计划
+            </Button>
+          )}
+          <Button
+            variant="outline"
+            onClick={() => {
+              void load(selectedPlan || undefined);
+              void loadHistory();
+            }}
+          >
+            刷新结果
+          </Button>
+          {ledger?.snapshot_at && (
+            <span className="text-xs text-muted-foreground">快照 {new Date(ledger.snapshot_at).toLocaleString()}</span>
+          )}
+        </div>
         {error && (
           <p role="alert" className="text-destructive text-sm">
             {error}{" "}
-            <Button variant="ghost" onClick={() => void load()}>
+            <Button variant="ghost" onClick={() => void load(selectedPlan || undefined)}>
               重试
             </Button>
+          </p>
+        )}
+        {counts && (
+          <p className="text-sm">
+            登记发现 {counts.registered} · 标记重复 {counts.duplicates} · 未标记重复 {counts.unmarked}
+            （未标记不代表已确认唯一）
           </p>
         )}
         {!ledger && !error && <p>加载检查计划…</p>}
@@ -332,7 +406,13 @@ export function CoverageMatrix({ taskId }: { taskId: string }) {
                 </p>
                 {check.prerequisites && <p className="text-muted-foreground">前提：{check.prerequisites}</p>}
                 {check.reason && <p className="mt-1 whitespace-pre-wrap">{check.reason}</p>}
-                {!ledger.scope_stale && <CheckResultForm taskId={taskId} check={check} onSaved={() => void load()} />}
+                {check.latest_attempt_id && check.latest_attempt_id !== check.attempt_id && (
+                  <p className="text-muted-foreground">
+                    最新尝试：{check.latest_outcome}；当前采用记录 #{check.attempt_id}
+                  </p>
+                )}
+                <CheckHistory taskId={taskId} checkId={check.id} />
+                <CheckResultForm taskId={taskId} check={check} onSaved={() => void load(selectedPlan || undefined)} />
               </div>
             ))}
             {ledger.next_after && (
@@ -342,7 +422,7 @@ export function CoverageMatrix({ taskId }: { taskId: string }) {
             )}
           </>
         )}
-        {ledger && !draft && (
+        {ledger && !draft && !selectedPlan && (
           <Button variant="outline" disabled={loadingDraft} onClick={() => void startRevision()}>
             {loadingDraft ? "正在载入全部检查…" : revisionLabel}
           </Button>
@@ -354,11 +434,68 @@ export function CoverageMatrix({ taskId }: { taskId: string }) {
             onCancel={() => setDraft(null)}
             onSaved={() => {
               setDraft(null);
+              setSelectedPlan("");
+              void loadHistory();
               void load();
             }}
           />
         )}
       </CardContent>
     </Card>
+  );
+}
+
+function CheckHistory({ taskId, checkId }: { taskId: string; checkId: string }) {
+  const [page, setPage] = React.useState<CoverageAttemptPage | null>(null);
+  const [error, setError] = React.useState("");
+  const seq = React.useRef(0);
+  React.useEffect(
+    () => () => {
+      seq.current++;
+    },
+    [taskId, checkId],
+  );
+  async function load(before?: string) {
+    const request = ++seq.current;
+    try {
+      const result = await api.coverageAttempts(taskId, checkId, before);
+      if (request === seq.current) {
+        setPage((old) => (before && old ? { ...result, items: [...old.items, ...result.items] } : result));
+        setError("");
+      }
+    } catch (e) {
+      if (request === seq.current) setError((e as Error).message);
+    }
+  }
+  return (
+    <details
+      onToggle={(e) => {
+        if (e.currentTarget.open && !page) void load();
+      }}
+    >
+      <summary className="cursor-pointer mt-2">观察历史</summary>
+      {error && (
+        <p role="alert">
+          {error}
+          <Button variant="ghost" onClick={() => void load()}>
+            重试
+          </Button>
+        </p>
+      )}
+      {page?.items.map((a) => (
+        <div key={a.id} className="border-l pl-2 my-2">
+          <p>
+            #{a.id} · {a.authority} · {a.reported_outcome} · {new Date(a.created_at).toLocaleString()}
+          </p>
+          <p className="whitespace-pre-wrap">{a.reason}</p>
+        </div>
+      ))}
+      {page?.items.length === 0 && <p>尚无观察记录</p>}
+      {page?.next_before && (
+        <Button variant="ghost" onClick={() => void load(page.next_before)}>
+          更多观察
+        </Button>
+      )}
+    </details>
   );
 }

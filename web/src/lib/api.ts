@@ -32,6 +32,8 @@ import type {
   CoverageCheckSpec,
   CoverageGraphData,
   CoverageLedger,
+  CoveragePlanPage,
+  CoverageAttemptPage,
   CoveragePlanDraft,
   DailyTokenBucket,
   DeleteTaskOptions,
@@ -707,6 +709,24 @@ export const api = {
     if (after) query.set("after", after);
     return get<CoverageLedger>(`/tasks/${encodeURIComponent(taskId)}/coverage/checks?${query}`);
   },
+  coveragePlans: (taskId: string, before?: string) =>
+    get<CoveragePlanPage>(
+      `/tasks/${encodeURIComponent(taskId)}/coverage/plans${before ? `?before=${encodeURIComponent(before)}` : ""}`,
+    ),
+  coverageAttempts: (taskId: string, checkId: string, before?: string) =>
+    get<CoverageAttemptPage>(
+      `/tasks/${encodeURIComponent(taskId)}/coverage/checks/${encodeURIComponent(checkId)}/attempts${before ? `?before=${encodeURIComponent(before)}` : ""}`,
+    ),
+  findingDuplicateCandidates: (id: string) =>
+    get<{ id: string; summary: string; score: number; reason: string }[]>(
+      `/findings/${encodeURIComponent(id)}/duplicate-candidates`,
+    ),
+  setFindingDuplicate: (id: string, target: string) =>
+    put(`/findings/${encodeURIComponent(id)}/duplicate`, { duplicate_of: target }),
+  taskFindingCounts: (id: string) =>
+    get<{ registered: number; duplicates: number; unmarked: number }>(
+      `/tasks/${encodeURIComponent(id)}/findings/counts`,
+    ),
   coverageDraft: (taskId: string) => get<CoveragePlanDraft>(`/tasks/${encodeURIComponent(taskId)}/coverage/draft`),
   createCoveragePlan: (
     taskId: string,

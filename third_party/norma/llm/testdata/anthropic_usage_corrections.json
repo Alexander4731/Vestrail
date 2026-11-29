@@ -1,0 +1,266 @@
+[
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 36302,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 26880,
+          "input_tokens": 1558,
+          "output_tokens": 1488
+        }
+      }
+    ],
+    "final_input_total": 28438,
+    "stored_cache_read": 26880
+  },
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 46574,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 26880,
+          "input_tokens": 502,
+          "output_tokens": 1914
+        }
+      }
+    ],
+    "final_input_total": 27382,
+    "stored_cache_read": 26880
+  },
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 75761,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 20864,
+          "input_tokens": 1659,
+          "output_tokens": 347
+        }
+      }
+    ],
+    "final_input_total": 22523,
+    "stored_cache_read": 20864
+  },
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 50933,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 27264,
+          "input_tokens": 3817,
+          "output_tokens": 1734
+        }
+      }
+    ],
+    "final_input_total": 31081,
+    "stored_cache_read": 27264
+  },
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 38240,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 28416,
+          "input_tokens": 839,
+          "output_tokens": 1923
+        }
+      }
+    ],
+    "final_input_total": 29255,
+    "stored_cache_read": 28416
+  },
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 54125,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 30976,
+          "input_tokens": 1900,
+          "output_tokens": 1585
+        }
+      }
+    ],
+    "final_input_total": 32876,
+    "stored_cache_read": 30976
+  },
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 50472,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 43520,
+          "input_tokens": 2544,
+          "output_tokens": 6982
+        }
+      }
+    ],
+    "final_input_total": 46064,
+    "stored_cache_read": 43520
+  },
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 40522,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 29184,
+          "input_tokens": 1030,
+          "output_tokens": 1314
+        }
+      }
+    ],
+    "final_input_total": 30214,
+    "stored_cache_read": 29184
+  },
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 56694,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 32768,
+          "input_tokens": 2762,
+          "output_tokens": 2407
+        }
+      }
+    ],
+    "final_input_total": 35530,
+    "stored_cache_read": 32768
+  },
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 77966,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 22400,
+          "input_tokens": 1726,
+          "output_tokens": 8183
+        }
+      }
+    ],
+    "final_input_total": 24126,
+    "stored_cache_read": 22400
+  },
+  {
+    "frames": [
+      {
+        "event": "message_start",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 57781,
+          "output_tokens": 0
+        }
+      },
+      {
+        "event": "message_delta",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 45952,
+          "input_tokens": 981,
+          "output_tokens": 5932
+        }
+      }
+    ],
+    "final_input_total": 46933,
+    "stored_cache_read": 45952
+  }
+]
