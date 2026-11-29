@@ -672,6 +672,24 @@ export interface CoverageLedger {
   next_after?: string;
 }
 
+export interface CoverageScopeEntry {
+  kind: string;
+  company_id?: number;
+  collection_id?: number;
+  domain?: string;
+  net?: string;
+  value?: string;
+  asset_ids?: number[];
+}
+
+export interface CoveragePlanDraft {
+  plan?: CoverageLedger["plan"];
+  scope_revision: string;
+  scope_stale: boolean;
+  changes: { added: CoverageScopeEntry[]; removed: CoverageScopeEntry[] };
+  checks: CoverageCheckSpec[];
+}
+
 export interface VerificationAttempt {
   id: string;
   finding_id: string;

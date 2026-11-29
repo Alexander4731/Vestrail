@@ -7,7 +7,13 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { CoverageCheck, CoverageCheckSpec, CoverageLedger } from "@/lib/types";
+import type {
+  CoverageCheck,
+  CoverageCheckSpec,
+  CoverageLedger,
+  CoveragePlanDraft,
+  CoverageScopeEntry,
+} from "@/lib/types";
 
 const states: Record<CoverageCheck["state"], string> = {
   not_run: "未运行",
@@ -97,14 +103,35 @@ function CheckResultForm({ taskId, check, onSaved }: { taskId: string; check: Co
   );
 }
 
-function PlanEditor({ taskId, previous, onSaved }: { taskId: string; previous: string; onSaved: () => void }) {
-  const [checks, setChecks] = React.useState<(CoverageCheckSpec & { localId: number })[]>([
-    { ...emptyCheck(), localId: 0 },
-  ]);
-  const nextId = React.useRef(1);
+function scopeLabel(entry: CoverageScopeEntry): string {
+  for (const value of [entry.domain, entry.net, entry.value]) {
+    if (value) return value;
+  }
+  if (entry.company_id) return `企业 #${entry.company_id}`;
+  if (entry.collection_id) return `资产合集 #${entry.collection_id}`;
+  if (entry.asset_ids?.length) return `资产 ${entry.asset_ids.join("、")}`;
+  return entry.kind;
+}
+
+function PlanEditor({
+  taskId,
+  draft,
+  onSaved,
+  onCancel,
+}: {
+  taskId: string;
+  draft: CoveragePlanDraft;
+  onSaved: () => void;
+  onCancel: () => void;
+}) {
+  const [checks, setChecks] = React.useState<(CoverageCheckSpec & { localId: number })[]>(() =>
+    (draft.checks.length ? draft.checks : [emptyCheck()]).map((check, localId) => ({ ...check, localId })),
+  );
+  const nextId = React.useRef(checks.length);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const request = React.useRef<{ data: string; key: string } | null>(null);
+  const previous = draft.plan?.id ?? "0";
   function update(index: number, key: keyof CoverageCheckSpec, value: string) {
     setChecks((old) => old.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
   }
@@ -119,6 +146,7 @@ function PlanEditor({ taskId, previous, onSaved }: { taskId: string; previous: s
         previous,
         request.current.key,
         checks.map(({ localId: _, ...spec }) => spec),
+        draft.scope_revision,
       );
       onSaved();
     } catch (e) {
@@ -129,7 +157,25 @@ function PlanEditor({ taskId, previous, onSaved }: { taskId: string; previous: s
   }
   return (
     <div className="flex flex-col gap-3 rounded-lg border p-3">
-      <p className="text-sm">填写本次适用的完整检查集合。保存后产生新修订，旧结果保留；本表不会自动执行测试。</p>
+      <p className="text-sm">
+        {draft.plan ? `已载入原计划的全部 ${draft.checks.length} 个检查项。` : "填写本次适用的检查集合。"}
+        请根据范围变化调整检查项。保存后产生新修订，历史证据保留在旧版，新版检查从未运行开始；本表不会执行测试。
+      </p>
+      {(draft.changes.added.length > 0 || draft.changes.removed.length > 0) && (
+        <details open className="rounded-md border p-3 text-sm">
+          <summary>
+            范围变化：新增 {draft.changes.added.length} 项，移除 {draft.changes.removed.length} 项
+          </summary>
+          <ul className="mt-2 max-h-48 overflow-y-auto break-all">
+            {draft.changes.added.map((entry) => (
+              <li key={`added-${JSON.stringify(entry)}`}>新增：{scopeLabel(entry)}</li>
+            ))}
+            {draft.changes.removed.map((entry) => (
+              <li key={`removed-${JSON.stringify(entry)}`}>移除：{scopeLabel(entry)}</li>
+            ))}
+          </ul>
+        </details>
+      )}
       {checks.map((check, index) => (
         <div key={check.localId} className="grid gap-2 rounded-md border p-3 md:grid-cols-2">
           {(
@@ -157,7 +203,7 @@ function PlanEditor({ taskId, previous, onSaved }: { taskId: string; previous: s
           />
           <Button
             variant="ghost"
-            disabled={checks.length <= 1}
+            disabled={busy || checks.length <= 1}
             onClick={() => setChecks((old) => old.filter((_, i) => i !== index))}
           >
             移除该项
@@ -167,7 +213,7 @@ function PlanEditor({ taskId, previous, onSaved }: { taskId: string; previous: s
       <div className="flex flex-wrap gap-2">
         <Button
           variant="outline"
-          disabled={checks.length >= 1000}
+          disabled={busy || checks.length >= 1000}
           onClick={() => {
             const localId = nextId.current++;
             setChecks((old) => [...old, { ...emptyCheck(), localId }]);
@@ -180,6 +226,9 @@ function PlanEditor({ taskId, previous, onSaved }: { taskId: string; previous: s
           onClick={() => void save()}
         >
           保存计划修订
+        </Button>
+        <Button variant="ghost" disabled={busy} onClick={onCancel}>
+          取消修订
         </Button>
       </div>
       {error && (
@@ -194,9 +243,10 @@ function PlanEditor({ taskId, previous, onSaved }: { taskId: string; previous: s
 export function CoverageMatrix({ taskId }: { taskId: string }) {
   const [ledger, setLedger] = React.useState<CoverageLedger | null>(null);
   const [error, setError] = React.useState("");
-  const [editing, setEditing] = React.useState(false);
-  const [historyRevision, setHistoryRevision] = React.useState("");
+  const [draft, setDraft] = React.useState<CoveragePlanDraft | null>(null);
+  const [loadingDraft, setLoadingDraft] = React.useState(false);
   const seq = React.useRef(0);
+  const draftSeq = React.useRef(0);
   const load = React.useCallback(
     async (planId?: string, after?: string) => {
       const request = ++seq.current;
@@ -217,12 +267,28 @@ export function CoverageMatrix({ taskId }: { taskId: string }) {
   );
   React.useEffect(() => {
     setLedger(null);
-    setEditing(false);
+    setDraft(null);
+    setLoadingDraft(false);
     void load();
     return () => {
       seq.current++;
+      draftSeq.current++;
     };
   }, [load]);
+  async function startRevision() {
+    const request = ++draftSeq.current;
+    setLoadingDraft(true);
+    setError("");
+    try {
+      const result = await api.coverageDraft(taskId);
+      if (request === draftSeq.current) setDraft(result);
+    } catch (e) {
+      if (request === draftSeq.current) setError((e as Error).message);
+    } finally {
+      if (request === draftSeq.current) setLoadingDraft(false);
+    }
+  }
+  const revisionLabel = ledger?.plan ? "载入原计划并修订" : "声明新的检查计划";
   return (
     <Card>
       <CardHeader>
@@ -252,7 +318,7 @@ export function CoverageMatrix({ taskId }: { taskId: string }) {
             </p>
             {ledger.scope_stale && (
               <p role="alert" className="text-destructive text-sm">
-                任务范围已变化，请声明新的计划修订。旧计划不代表当前范围。
+                范围已变化，当前覆盖率暂不可用。点击“载入原计划并修订”查看范围差异并调整检查项；任务仍可继续运行。
               </p>
             )}
             {ledger.items.map((check) => (
@@ -276,23 +342,18 @@ export function CoverageMatrix({ taskId }: { taskId: string }) {
             )}
           </>
         )}
-        {ledger && !editing && (
-          <Button
-            variant="outline"
-            onClick={() => {
-              setHistoryRevision(ledger.plan?.id ?? "0");
-              setEditing(true);
-            }}
-          >
-            声明新的检查计划
+        {ledger && !draft && (
+          <Button variant="outline" disabled={loadingDraft} onClick={() => void startRevision()}>
+            {loadingDraft ? "正在载入全部检查…" : revisionLabel}
           </Button>
         )}
-        {editing && (
+        {draft && (
           <PlanEditor
             taskId={taskId}
-            previous={historyRevision}
+            draft={draft}
+            onCancel={() => setDraft(null)}
             onSaved={() => {
-              setEditing(false);
+              setDraft(null);
               void load();
             }}
           />

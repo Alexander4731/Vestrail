@@ -915,6 +915,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/task-archives/delete/batch", s.deleteTaskArchivesBatch)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage", s.taskCoverage)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage/checks", s.getCoverageLedger)
+	mux.HandleFunc("GET /api/tasks/{id}/coverage/draft", s.getCoverageDraft)
 	mux.HandleFunc("POST /api/tasks/{id}/coverage/plans", s.createCoveragePlan)
 	mux.HandleFunc("POST /api/tasks/{id}/coverage/checks/{check_id}/attempts", s.recordCoverageAttempt)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph)

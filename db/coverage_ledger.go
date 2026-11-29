@@ -29,9 +29,10 @@ type CoverageCheckSpec struct {
 }
 
 type CoveragePlanInput struct {
-	RequestKey     string              `json:"request_key"`
-	PreviousPlanID int64               `json:"previous_plan_id,string"`
-	Checks         []CoverageCheckSpec `json:"checks"`
+	RequestKey            string              `json:"request_key"`
+	PreviousPlanID        int64               `json:"previous_plan_id,string"`
+	Checks                []CoverageCheckSpec `json:"checks"`
+	ExpectedScopeRevision string              `json:"expected_scope_revision,omitempty"`
 }
 
 type CoveragePlan struct {
@@ -109,6 +110,12 @@ func (d *DB) CreateCoveragePlan(ctx context.Context, taskID int64, actor string,
 	if taskID <= 0 || len(in.Checks) == 0 || len(in.Checks) > 1000 || in.RequestKey == "" || len(in.RequestKey) > 128 || actor == "" || len(actor) > 128 || in.PreviousPlanID < 0 {
 		return nil, ErrCoverageInput
 	}
+	if in.ExpectedScopeRevision != "" {
+		decoded, err := hex.DecodeString(in.ExpectedScopeRevision)
+		if err != nil || len(decoded) != sha256.Size {
+			return nil, ErrCoverageInput
+		}
+	}
 	in.Checks = append([]CoverageCheckSpec(nil), in.Checks...)
 	seen := map[string]bool{}
 	for i := range in.Checks {
@@ -168,6 +175,9 @@ func (d *DB) CreateCoveragePlan(ctx context.Context, taskID int64, actor string,
 	scope, scopeRevision, err := coverageScopeTx(ctx, tx, taskID)
 	if err != nil {
 		return nil, err
+	}
+	if in.ExpectedScopeRevision != "" && in.ExpectedScopeRevision != scopeRevision {
+		return nil, ErrCoverageConflict
 	}
 	p, err := scanCoveragePlan(tx.QueryRowContext(ctx, `INSERT INTO coverage_plans(task_id,revision,request_key,request_digest,scope_revision,scope_snapshot,actor)
 VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING `+coveragePlanCols, taskID, revision, in.RequestKey, digest, scopeRevision, scope, actor))

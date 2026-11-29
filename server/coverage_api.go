@@ -100,6 +100,19 @@ func (s *Server) createCoveragePlan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, p)
 }
 
+func (s *Server) getCoverageDraft(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.coverageTaskID(w, r)
+	if !ok {
+		return
+	}
+	draft, err := s.m.pg.CoverageDraft(r.Context(), id)
+	if err != nil {
+		coverageError(w, err)
+		return
+	}
+	writeJSON(w, 200, draft)
+}
+
 func (s *Server) recordCoverageAttempt(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.coverageTaskID(w, r)
 	if !ok {

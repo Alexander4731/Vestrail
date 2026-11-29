@@ -32,6 +32,7 @@ import type {
   CoverageCheckSpec,
   CoverageGraphData,
   CoverageLedger,
+  CoveragePlanDraft,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -706,11 +707,19 @@ export const api = {
     if (after) query.set("after", after);
     return get<CoverageLedger>(`/tasks/${encodeURIComponent(taskId)}/coverage/checks?${query}`);
   },
-  createCoveragePlan: (taskId: string, previousPlanId: string, requestKey: string, checks: CoverageCheckSpec[]) =>
+  coverageDraft: (taskId: string) => get<CoveragePlanDraft>(`/tasks/${encodeURIComponent(taskId)}/coverage/draft`),
+  createCoveragePlan: (
+    taskId: string,
+    previousPlanId: string,
+    requestKey: string,
+    checks: CoverageCheckSpec[],
+    expectedScopeRevision?: string,
+  ) =>
     post(`/tasks/${encodeURIComponent(taskId)}/coverage/plans`, {
       previous_plan_id: previousPlanId,
       request_key: requestKey,
       checks,
+      expected_scope_revision: expectedScopeRevision,
     }),
   recordCoverageCheck: (
     taskId: string,
