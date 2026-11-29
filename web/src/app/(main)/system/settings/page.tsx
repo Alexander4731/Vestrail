@@ -2,7 +2,15 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  CpuIcon,
+  FlaskConicalIcon,
+  GaugeIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -38,6 +46,19 @@ export default function SystemSettingsPage() {
   const [pyInterp, setPyInterp] = React.useState("");
   const [workers, setWorkers] = React.useState("3");
   const [savingWorkers, setSavingWorkers] = React.useState(false);
+  // 全局四维预算与内生 OAST
+  const [workerToolCap, setWorkerToolCap] = React.useState("0");
+  const [workerMaxTurns, setWorkerMaxTurns] = React.useState("0");
+  const [workerRunSecs, setWorkerRunSecs] = React.useState("1200");
+  const [workerTokenCap, setWorkerTokenCap] = React.useState("0");
+  const [taskTokenCap, setTaskTokenCap] = React.useState("0");
+  const [plannerMaxTurns, setPlannerMaxTurns] = React.useState("0");
+  const [goalsMaxTurns, setGoalsMaxTurns] = React.useState("12");
+  const [ignoreIntentCap, setIgnoreIntentCap] = React.useState(true);
+  const [savingBudget, setSavingBudget] = React.useState(false);
+  const [oastEnabled, setOastEnabled] = React.useState(true);
+  const [oastServerUrl, setOastServerUrl] = React.useState("");
+  const [savingOast, setSavingOast] = React.useState(false);
   // 操作约束注入范围(默认都开)。
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
@@ -57,6 +78,16 @@ export default function SystemSettingsPage() {
     setGlobalProxyInput(s.global_proxy ?? "");
     setPyInterp(s.python_interpreter ?? "");
     setWorkers(String(s.workers ?? 3));
+    setWorkerToolCap(String(s.worker_max_tool_calls ?? 0));
+    setWorkerMaxTurns(String(s.worker_max_turns ?? 0));
+    setWorkerRunSecs(String(s.worker_run_seconds ?? 1200));
+    setWorkerTokenCap(String(s.worker_token_budget ?? 0));
+    setTaskTokenCap(String(s.task_token_budget ?? 0));
+    setPlannerMaxTurns(String(s.planner_max_turns ?? 0));
+    setGoalsMaxTurns(String(s.goals_max_turns ?? 12));
+    setIgnoreIntentCap(s.ignore_intent_tool_cap !== false);
+    setOastEnabled(s.oast_enabled !== false);
+    setOastServerUrl(s.oast_server_url ?? "");
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
@@ -64,7 +95,7 @@ export default function SystemSettingsPage() {
 
   const saveWorkers = () => {
     const n = Number(workers);
-    if (!Number.isInteger(n) || n <= 0) {
+    if (!Number.isSafeInteger(n) || n <= 0) {
       toast.error("并发数必须是大于 0 的整数");
       return;
     }
@@ -73,10 +104,59 @@ export default function SystemSettingsPage() {
       .setSettings({ workers: n })
       .then((s) => {
         apply(s);
-        toast.success("已保存并发工作 agent 数（对之后启动的任务生效）");
+        toast.success("已保存并发 Work Agent 数（运行中与新建任务均已实时弹性生效）");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingWorkers(false));
+  };
+
+  const saveGlobalBudgets = () => {
+    const drafts = [
+      workerToolCap,
+      workerMaxTurns,
+      workerRunSecs,
+      workerTokenCap,
+      taskTokenCap,
+      plannerMaxTurns,
+      goalsMaxTurns,
+    ];
+    if (drafts.some((value) => value.trim() === "" || !Number.isSafeInteger(Number(value)) || Number(value) < 0)) {
+      toast.error("预算必须填写非负整数，0 表示不限");
+      return;
+    }
+    setSavingBudget(true);
+    api
+      .setSettings({
+        worker_max_tool_calls: Number(workerToolCap),
+        worker_max_turns: Number(workerMaxTurns),
+        worker_run_seconds: Number(workerRunSecs),
+        worker_token_budget: Number(workerTokenCap),
+        task_token_budget: Number(taskTokenCap),
+        planner_max_turns: Number(plannerMaxTurns),
+        goals_max_turns: Number(goalsMaxTurns),
+        ignore_intent_tool_cap: ignoreIntentCap,
+      })
+      .then((s) => {
+        apply(s);
+        toast.success("全局执行与 Token 预算已保存（运行中任务未覆盖项已实时热生效）");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingBudget(false));
+  };
+
+  const saveOastConfig = (nextEnabled?: boolean) => {
+    setSavingOast(true);
+    api
+      .setSettings({
+        oast_enabled: nextEnabled ?? oastEnabled,
+        oast_server_url: oastServerUrl.trim(),
+      })
+      .then((s) => {
+        apply(s);
+        toast.success("已保存原生 OAST 带外验证配置");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingOast(false));
   };
 
   const savePython = () => {
@@ -444,8 +524,8 @@ export default function SystemSettingsPage() {
               记录代理，独立于流量捕获。
               <br />
               来源可选 <b>DuckDuckGo（ddgs）</b>（无需 Key）、<b>Brave（免费版）</b>（需填写 Brave API Key）、{" "}
-              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各
-              Agent 的网络搜索开关不可用。
+              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各 Agent
+              的网络搜索开关不可用。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -655,8 +735,8 @@ export default function SystemSettingsPage() {
               工作并发 · Work Agent 数
             </CardTitle>
             <CardDescription>
-              每个任务并发运行的工作 agent 数量（默认 3）。数值越大并发探测越多、消耗也越高。修改后
-              <b>对之后启动的任务生效</b>，正在运行的任务不受影响。
+              每个任务默认并发运行的 Work Agent 数量（默认 3）。支持<b>弹性热扩缩容</b>：修改保存后对
+              <b>正在运行的任务也会立即增减槽位</b>（缩容时等待在跑意图安全收尾后再回收），同时可在单个任务里独立覆盖。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
@@ -674,6 +754,122 @@ export default function SystemSettingsPage() {
                 保存
               </Button>
             </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <GaugeIcon className="size-4" />
+              全局执行与新鲜 Token 预算
+            </CardTitle>
+            <CardDescription>
+              统一管理执行层探测工具次数、模型轮次、单次探索时长与<b>实际消耗 Token</b>（自动扣除缓存命中读取 Token）。
+              填 <b>0 表示不限制</b>；修改保存后对所有运行中未单独覆盖的任务<b>实时热生效</b>。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-4 rounded-md border p-2.5">
+              <div className="grid gap-0.5">
+                <Label className="text-sm">忽略规划模型自填的意图工具小上限</Label>
+                <p className="text-muted-foreground text-xs">
+                  推荐开启（默认）：彻底消除规划器在意图里自填 max_tool_calls=8
+                  导致过早截断的问题，统一由下方全局或任务级预算管控。
+                </p>
+              </div>
+              <Switch checked={ignoreIntentCap} disabled={!loaded} onCheckedChange={setIgnoreIntentCap} />
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">单意图探测工具上限（0=不限）</Label>
+                <Input type="number" min={0} value={workerToolCap} onChange={(e) => setWorkerToolCap(e.target.value)} />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">单意图最大轮次（0=不限）</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  value={workerMaxTurns}
+                  onChange={(e) => setWorkerMaxTurns(e.target.value)}
+                />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">单意图探索时长秒数（0=不限）</Label>
+                <Input type="number" min={0} value={workerRunSecs} onChange={(e) => setWorkerRunSecs(e.target.value)} />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">单意图新鲜 Token 上限（0=不限）</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  value={workerTokenCap}
+                  onChange={(e) => setWorkerTokenCap(e.target.value)}
+                />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">单任务总新鲜 Token 预算（0=不限）</Label>
+                <Input type="number" min={0} value={taskTokenCap} onChange={(e) => setTaskTokenCap(e.target.value)} />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">规划器单轮最大轮次（0=不限）</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  value={plannerMaxTurns}
+                  onChange={(e) => setPlannerMaxTurns(e.target.value)}
+                />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">目标拆解最大轮次（默认 12）</Label>
+                <Input type="number" min={0} value={goalsMaxTurns} onChange={(e) => setGoalsMaxTurns(e.target.value)} />
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <Button onClick={saveGlobalBudgets} disabled={!loaded || savingBudget}>
+                保存全局预算
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <RadioTowerIcon className="size-4" />
+              原生带外验证 · OAST
+            </CardTitle>
+            <CardDescription>
+              控制是否向 Worker 开放原生带外回连工具（<code>oast_generate</code> / <code>oast_poll</code>），用于无回显
+              SSRF、异步回调验证。可配置自建 OAST 网关地址，留空使用公共域名标识。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-4">
+              <Label className="text-sm font-normal text-muted-foreground">
+                {oastEnabled ? "已开启 · 允许生成与轮询带外标识" : "已关闭 · 禁用原生 OAST 工具"}
+              </Label>
+              <Switch
+                checked={oastEnabled}
+                disabled={!loaded || savingOast}
+                onCheckedChange={(v) => {
+                  setOastEnabled(v);
+                  saveOastConfig(v);
+                }}
+              />
+            </div>
+            {oastEnabled && (
+              <div className="flex items-center gap-2">
+                <Input
+                  placeholder="Interactsh 服务地址（留空使用 https://oast.fun）"
+                  value={oastServerUrl}
+                  disabled={!loaded || savingOast}
+                  onChange={(e) => setOastServerUrl(e.target.value)}
+                />
+                <Button onClick={() => saveOastConfig()} disabled={!loaded || savingOast}>
+                  保存
+                </Button>
+              </div>
+            )}
           </CardContent>
         </Card>
 

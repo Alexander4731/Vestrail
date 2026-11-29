@@ -8,6 +8,7 @@ import (
 
 	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -65,6 +66,10 @@ const goalsScopeTail = `
 - reason 简述依据来自哪句话，便于审计。
 - 若目标/描述中没有任何明确资产范围，则**不要**调用 add_task_scope。
 先用 add_task_scope 登记范围（如有），再调用 set_goals 提交目标。`
+
+// GoalsMaxTurnsOverride resolves the turn cap for round-0 goal decomposition
+// (default 12 when nil or <= 0).
+var GoalsMaxTurnsOverride func() int
 
 // GoalSpec is one decomposed objective.
 type GoalSpec struct {
@@ -150,6 +155,15 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 			emit(r)
 		}
 	}
+	goalsMaxTurns := 12
+	if GoalsMaxTurnsOverride != nil {
+		if n := GoalsMaxTurnsOverride(); n >= 0 {
+			goalsMaxTurns = n
+		}
+	}
+	if live := liveBudgetFrom(ctx); live != nil {
+		goalsMaxTurns = live().MaxTurns
+	}
 	captureRun(ctx, agentcore.Options{
 		Provider:               prov,
 		SystemPrompt:           []string{sys},
@@ -158,8 +172,14 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		PermissionMode:         acperm.ModeBypass,
 		DisableBackgroundTasks: true,
 		MaxToolOutputChars:     defaultToolOutputChars,
-		// 3 步(抽约束 → 登记范围 → 拆目标)各需一次工具调用,给足回合避免收尾前漏调 set_goals。
-		MaxTurns:     8,
+		// 3 步(抽约束 → 登记范围 → 拆目标)各需一次工具调用,默认 12 回合(可在系统设置调整)避免收尾前漏调 set_goals。
+		MaxTurns: goalsMaxTurns,
+		LiveLimitsFunc: func() harness.LiveLimits {
+			if live := liveBudgetFrom(ctx); live != nil {
+				return harness.LiveLimits{MaxTurns: live().MaxTurns}
+			}
+			return harness.LiveLimits{MaxTurns: goalsMaxTurns}
+		},
 		NonStreaming: nonStreaming, // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    maxTokens,
 	}, userMsg, captureEmit)

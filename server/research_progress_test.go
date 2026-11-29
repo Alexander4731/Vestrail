@@ -50,6 +50,10 @@ func TestCompletedDeliveryDuringSettlementKeepsDoneState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+	// The task override is the live authority; constructor defaults are only the
+	// fallback for standalone workers without the server's live budget resolver.
+	turnLimit := 1
+	task.SetBudgetOverrides(kernel.TaskBudgetOverrides{WorkerMaxTurns: &turnLimit})
 	artifact := filepath.Join(t.TempDir(), "proof.txt")
 	if err := os.WriteFile(artifact, []byte("local validated delivery\n"), 0600); err != nil {
 		t.Fatal(err)

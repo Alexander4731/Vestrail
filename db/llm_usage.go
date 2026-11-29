@@ -13,11 +13,13 @@ import (
 // only the dimensions needed to slice token spend (model / profile / task / agent),
 // never any prompt or response content.
 type LLMUsage struct {
-	CallID    string `json:"call_id,omitempty"`
-	AttemptID int    `json:"attempt_id,omitempty"`
-	IntentID  int64  `json:"intent_id,omitempty"`
-	Purpose   string `json:"purpose,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
+	CallID          string `json:"call_id,omitempty"`
+	AttemptID       int    `json:"attempt_id,omitempty"`
+	IntentID        int64  `json:"intent_id,omitempty"`
+	Purpose         string `json:"purpose,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
+	UsageKnown      bool   `json:"-"`
+	UsageIncomplete bool   `json:"-"`
 
 	TaskID        string `json:"task_id"`        // task registry id (matches llm_records.task_id)
 	ExplorationID int64  `json:"exploration_id"` // exploration id parsed from the session (0 = unknown/non-task)
@@ -53,8 +55,12 @@ ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS attempt_id INTEGER;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS intent_id BIGINT;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS purpose TEXT;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS session_id TEXT;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS budget_reserved BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS budget_estimated BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS budget_state TEXT NOT NULL DEFAULT 'reported';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_llm_usage_call_attempt ON llm_usage(call_id,attempt_id) WHERE call_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_llm_usage_intent ON llm_usage(exploration_id,intent_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_task_intent_latest ON llm_usage(task_id,intent_id,id DESC);
 CREATE OR REPLACE VIEW llm_token_usage AS
  SELECT exploration_id, worker, intent_id AS node_id, CASE WHEN session_id ~ '^exp[0-9]+-main-s[0-9]{1,9}$' THEN split_part(session_id,'-s',2)::integer ELSE 0 END AS main_seg, ts AS created_at,
  input_tokens,output_tokens,cache_read AS cache_read_tokens,cache_write AS cache_write_tokens,'result'::text AS kind
@@ -95,9 +101,20 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, call_id,attempt_id,intent_id,purpose,session_id)
 VALUES (NULLIF($1,''),CASE WHEN $1='' OR EXISTS(SELECT 1 FROM tasks WHERE id::text=$1 AND exploration_id=$2) THEN $2::bigint ELSE NULL END,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,NULLIF($12,''),$13,
  (SELECT id FROM exploration_nodes WHERE id=$14 AND exploration_id=$2 AND kind='intent'),NULLIF($15,''),NULLIF($16,''))
- ON CONFLICT (call_id,attempt_id) WHERE call_id IS NOT NULL DO NOTHING`,
+ ON CONFLICT (call_id,attempt_id) WHERE call_id IS NOT NULL DO UPDATE SET
+ input_tokens=EXCLUDED.input_tokens, output_tokens=EXCLUDED.output_tokens,
+ cache_read=EXCLUDED.cache_read, cache_write=EXCLUDED.cache_write,
+ status=EXCLUDED.status, latency_ms=EXCLUDED.latency_ms,
+ budget_estimated=CASE WHEN $17 THEN 0 ELSE GREATEST(0,
+ GREATEST(llm_usage.budget_reserved,llm_usage.budget_estimated +
+ GREATEST(0,llm_usage.input_tokens-LEAST(llm_usage.input_tokens,GREATEST(0,llm_usage.cache_read))) + GREATEST(0,llm_usage.output_tokens)) -
+ (GREATEST(0,EXCLUDED.input_tokens-LEAST(EXCLUDED.input_tokens,GREATEST(0,EXCLUDED.cache_read))) + GREATEST(0,EXCLUDED.output_tokens))) END,
+ budget_reserved=0,
+ budget_state=CASE WHEN $17 THEN 'reported' ELSE 'estimated' END
+ WHERE llm_usage.budget_state='reserved' OR (llm_usage.budget_state='estimated' AND $17)`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status, u.CallID, max(1, u.AttemptID), u.IntentID, u.Purpose, u.SessionID)
+		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status, u.CallID, max(1, u.AttemptID), u.IntentID, u.Purpose, u.SessionID,
+		u.UsageKnown || (!u.UsageIncomplete && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheRead > 0 || u.CacheWrite > 0)))
 	return err
 }
 
@@ -140,6 +157,24 @@ type ProfileUsage struct {
 	OutputTokens     int    `json:"output_tokens"`
 	CacheReadTokens  int    `json:"cache_read_tokens"`
 	CacheWriteTokens int    `json:"cache_write_tokens"`
+}
+
+// TaskFreshTokensUsed returns the persisted cumulative fresh ("实际消耗口径") token
+// spend for a task from llm_usage so restarts never reset a task's consumed budget.
+func (d *DB) TaskFreshTokensUsed(taskID string) (int64, error) {
+	if taskID == "" {
+		return 0, nil
+	}
+	var total int64
+	err := d.QueryRow(`
+SELECT COALESCE(SUM(
+    GREATEST(0, input_tokens - LEAST(input_tokens, GREATEST(0, cache_read)))
+    + GREATEST(0, output_tokens)
+    + budget_estimated
+), 0)
+FROM llm_usage
+WHERE task_id = $1`, taskID).Scan(&total)
+	return total, err
 }
 
 // UsageByProfile returns global token spend grouped by profile name, most-used

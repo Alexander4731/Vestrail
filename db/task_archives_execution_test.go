@@ -29,6 +29,11 @@ func TestTaskArchivePreservesExecutionLedger(t *testing.T) {
 	if err := d.SetPaused(numeric, true); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.Exec(`UPDATE explorations SET planner_trigger_seq=3,planner_ack_seq=2,
+ planner_pending='[{"seq":3,"event":{"kind":"fixture"}}]',planner_input_versions='{"7":2}'
+ WHERE id=(SELECT exploration_id FROM tasks WHERE id=$1)`, numeric); err != nil {
+		t.Fatal(err)
+	}
 	before, err := d.GetExecution(t.Context(), taskID, id)
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +57,10 @@ func TestTaskArchivePreservesExecutionLedger(t *testing.T) {
 	// Simulate restore without depending on policy rows remaining in the hot stub.
 	d.Exec("DELETE FROM task_execution_policies WHERE task_id=$1", numeric)
 	d.Exec("DELETE FROM task_tool_policies WHERE task_id=$1", numeric)
+	if _, err := d.Exec(`UPDATE explorations SET planner_trigger_seq=0,planner_ack_seq=0,planner_pending='[]',planner_input_versions='{}'
+ WHERE id=(SELECT exploration_id FROM tasks WHERE id=$1)`, numeric); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = d.QueueTaskArchiveRestore(archive.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -60,6 +69,12 @@ func TestTaskArchivePreservesExecutionLedger(t *testing.T) {
 	}
 	if _, err = d.RestoreTaskArchive(archive.ID, snapshot, 0); err != nil {
 		t.Fatal(err)
+	}
+	var plannerRestored bool
+	if err = d.QueryRow(`SELECT planner_trigger_seq=3 AND planner_ack_seq=2
+ AND planner_pending='[{"seq":3,"event":{"kind":"fixture"}}]'::jsonb AND planner_input_versions='{"7":2}'::jsonb
+ FROM explorations WHERE id=(SELECT exploration_id FROM tasks WHERE id=$1)`, numeric).Scan(&plannerRestored); err != nil || !plannerRestored {
+		t.Fatalf("planner acknowledgement and pending input not restored: %v %v", plannerRestored, err)
 	}
 	after, err := d.GetExecution(t.Context(), taskID, id)
 	if err != nil {

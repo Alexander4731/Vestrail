@@ -9,6 +9,7 @@ import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CircleAlertIcon, PauseIcon, Play
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import { TaskBudgetControl } from "@/components/task-budget-control";
 import { TaskEditButton } from "@/components/task-edit-button";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { TaskRestartButton } from "@/components/task-restart-button";
@@ -24,6 +25,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -242,6 +244,7 @@ function TaskDetailInner() {
     };
   }, [id]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A route change must clear the previous task before its replacement loads.
   React.useEffect(() => {
     setTask(null);
     setLoaded(false);
@@ -252,6 +255,7 @@ function TaskDetailInner() {
   const [controlling, setControlling] = React.useState(false);
   const [refresh, setRefresh] = React.useState(0);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: The refresh counter intentionally restarts polling after a successful task update.
   React.useEffect(() => {
     let alive = true;
     let request: AbortController | null = null;
@@ -402,7 +406,56 @@ function TaskDetailInner() {
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskEditButton task={task} onUpdated={reloadTask} />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={reloadTask} />
+          <TaskBudgetControl task={task} onUpdated={reloadTask} />
+          {!terminal && task.worker_pool && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge variant="outline" className="hidden cursor-default font-mono text-xs md:inline-flex">
+                  Worker {task.worker_pool.running_workers}/{task.worker_pool.desired_workers}
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs text-xs leading-relaxed">
+                <div>
+                  运行中 {task.worker_pool.running_workers} / 目标并发 {task.worker_pool.desired_workers} · 就绪待领{" "}
+                  {task.worker_pool.claimable_ready}
+                </div>
+                {task.worker_pool.draining_loops > 0 && (
+                  <div>缩容收尾中 {task.worker_pool.draining_loops} 个 Worker，当前工具完成后退出</div>
+                )}
+                {(task.worker_pool.waiting_deps > 0 ||
+                  task.worker_pool.waiting_lane_or_lock > 0 ||
+                  task.worker_pool.approval_paused > 0) && (
+                  <div>
+                    等依赖 {task.worker_pool.waiting_deps} · 等执行线/锁 {task.worker_pool.waiting_lane_or_lock} ·
+                    审批挂起 {task.worker_pool.approval_paused}
+                  </div>
+                )}
+                {task.worker_pool.idle_reason && <div className="mt-1 opacity-90">{task.worker_pool.idle_reason}</div>}
+              </TooltipContent>
+            </Tooltip>
+          )}
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          {!terminal &&
+            !paused &&
+            task.planner_health &&
+            task.planner_health !== "ready" &&
+            task.planner_health !== "planning" && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Badge variant="outline" className="border-amber-500/50 text-amber-600 dark:text-amber-400">
+                    {{
+                      waiting_model: "规划模型退避重试中",
+                      needs_configuration: "规划等待可用模型（Worker 继续运行）",
+                      waiting_budget: "等待调高 Token 预算",
+                      waiting_input: "等待人工补充输入",
+                    }[task.planner_health] ?? task.planner_health}
+                  </Badge>
+                </TooltipTrigger>
+                {task.planner_health_reason && (
+                  <TooltipContent className="max-w-sm text-xs">{task.planner_health_reason}</TooltipContent>
+                )}
+              </Tooltip>
+            )}
           {!terminal && !paused && task.execution_phase && task.execution_phase !== "idle" ? (
             <span className="text-muted-foreground text-xs">
               {
@@ -442,15 +495,26 @@ function TaskDetailInner() {
             </Tooltip>
           )}
           {terminal ? (
-            <TaskRestartButton taskId={task.id} onRestart={() => controlTask("restart")} disabled={controlling || archiving || task.id !== id} />
+            <TaskRestartButton
+              taskId={task.id}
+              onRestart={() => controlTask("restart")}
+              disabled={controlling || archiving || task.id !== id}
+            />
           ) : (
-            <Button size="sm" variant={controlVariant} onClick={() => void controlTask(paused ? "resume" : "pause")} disabled={controlling || archiving || task.id !== id}>
+            <Button
+              size="sm"
+              variant={controlVariant}
+              onClick={() => void controlTask(paused ? "resume" : "pause")}
+              disabled={controlling || archiving || task.id !== id}
+            >
               {controlIcon}
               {controlLabel}
             </Button>
           )}
         </div>
-        <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
+        <p className="truncate text-xs text-muted-foreground">
+          {paused && task.pause_reason ? `暂停原因：${task.pause_reason} · 目标：${task.goal}` : task.goal}
+        </p>
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
           <TabsList variant="default" className="min-w-max">

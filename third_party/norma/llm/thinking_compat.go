@@ -8,6 +8,7 @@ import (
 	"iter"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // HTTPStatusError retains structured rejection data for narrowly scoped fallbacks.
@@ -15,6 +16,7 @@ type HTTPStatusError struct {
 	Provider string
 	Status   int
 	Body     string
+	RetryAt  time.Time
 }
 
 func (e *HTTPStatusError) Error() string {

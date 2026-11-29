@@ -164,6 +164,19 @@ func decideGrowth(d *NudgeDecision, in DecideNudgeInput, tiers map[Tier]tierPend
 	usageFloor := cfg.Nudge.MinContextLimitPct
 	t2CountReady := tiers[2].count >= cfg.Tiers.Tier2Trigger && d.ContextUsage >= usageFloor
 	t3CountReady := tiers[3].count >= cfg.Tiers.Tier3Trigger && d.ContextUsage >= usageFloor
+	// Consolidation must not starve behind an endless supply of raw messages.
+	// A count threshold still requires useful reclaim and its own cadence.
+	if cfg.Tiers.Enabled {
+		for _, tier := range []Tier{3, 2} {
+			ready := (tier == 3 && t3CountReady) || (tier == 2 && t2CountReady)
+			if ready && tiers[tier].pending >= max(1000, cfg.ModelContextLimit/100) && tierCadenceReady(in.State, tier, in.TokenCount, floor) {
+				d.ShouldInject, d.Tier = true, tier
+				d.TierTargetBlocks = tiers[tier].blocks
+				d.Reason = fmt.Sprintf("growth: consolidate tier %d (%d blocks, %d pending)", tier, tiers[tier].count, tiers[tier].pending)
+				return
+			}
+		}
+	}
 
 	if tiers[1].pending >= adaptive {
 		d.ShouldInject = true

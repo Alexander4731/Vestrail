@@ -322,11 +322,11 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				}
 			}
 		}
-		// interactive shell: gated purely by the agent's interactive_shell flag (like
-		// web_search), NOT by tools-table binding. When on, inject the 5 shell_* tools
-		// and COUPLE the Bash description addendum so it points at shell_open — and never
-		// dangles when off. See docs/交互式shell设计.md §14.2.
-		if !actool.InteractiveShellDisabled() {
+		// interactive shell: gated by both the agent's interactive_shell flag AND actual
+		// runtime PTY + background-manager capability. Planner/goals disable background
+		// tasks per session, and Windows lacks ConPTY support; never advertise broken
+		// shell_* tools or append the Bash redirect note when they cannot execute.
+		if actool.InteractiveShellSupported() && agentKey != "planner" && agentKey != "goals" {
 			if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil && a.InteractiveShell {
 				out = append(out, actool.ShellSessionTools()...)
 				for i, t := range out {

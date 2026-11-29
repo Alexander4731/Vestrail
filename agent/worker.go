@@ -404,6 +404,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
+	tsx.SetTaskDirectory(ensureRunDir(w.workDir, taskID, 0))
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
 	if as != nil {
@@ -413,6 +414,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetOwnerNode(intent.ID)         // assets this worker discovers anchor to its intent → visible to the task
 	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
 	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
+	tsx.SetProxyAddr(w.proxyAddr)       // route diagnostic tools (auth_matrix_replay / http_diff_verify) via recording proxy
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -431,6 +433,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// SearchExtraTools / ExecuteExtraTool.
 	def = deferBuiltinTools(tools, def,
 		"search_all_worker_traces", "get_worker_trace", "node_detail", "traffic_blob", "sleep",
+		"record_credential", "list_credentials", "auth_matrix_replay",
+		"oast_generate", "oast_poll", "http_diff_verify", "tactical_playbook",
 	)
 
 	// 静态系统前缀(角色指令 + 约束 + 任务总目标 + 延迟工具索引)置于 DynamicBoundary 之前，
@@ -489,10 +493,34 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if lane.Context != nil && lane.Context.Fingerprint == fingerprint {
 		system, boundary = lane.Context.System, lane.Context.Boundary
 	}
-	// 统一两阶段预算计划(Explore + SettleReserve + HardBuffer)，任务 deadline 夹逼 (F01/F02/F03)。
+	// 统一两阶段预算计划(Explore + SettleReserve + HardBuffer)，任务 deadline 夹逼，支持运行中热更新 (F01/F02/F03)。
+	liveFn := liveBudgetFrom(ctx)
+	runStart := time.Now()
 	tc := taskClockFrom(ctx)
-	plan := resolveBudgetPlanWithPolicy(w.runTimeout, tc, w.budgetPolicy)
-	ctx, cancelRun := runBudgetDeadline(ctx, plan)
+	workerTurns := w.maxTurns
+	workerFreshBudget := int64(0)
+	var plan kernel.BudgetPlan
+	var cancelRun context.CancelFunc
+	if liveFn != nil {
+		computePlan := func() kernel.BudgetPlan {
+			lb := liveFn()
+			pol := w.budgetPolicy
+			if lb.Policy != (kernel.BudgetPolicy{}) {
+				pol = lb.Policy
+			}
+			clock := lb.TaskClock
+			return resolveBudgetPlanWithPolicy(lb.RunTimeout, clock, pol)
+		}
+		lb0 := liveFn()
+		workerTurns = lb0.MaxTurns
+		workerFreshBudget = lb0.MaxFreshTokens
+		tc = lb0.TaskClock
+		plan = computePlan()
+		ctx, cancelRun = runDynamicBudgetDeadline(ctx, computePlan)
+	} else {
+		plan = resolveBudgetPlanWithPolicy(w.runTimeout, tc, w.budgetPolicy)
+		ctx, cancelRun = runBudgetDeadline(ctx, plan)
+	}
 	defer cancelRun()
 	ctx = harness.WithCompletionRequest(ctx)
 	preflightCtx := ctx
@@ -536,7 +564,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("worker", []string{"Bash", "RunScript"}, plan.ClampedByTask)
 	}
-	bashEnv := append(proxyEnv(w.proxyAddr, w.proxyCACert), extraBashEnvFrom(ctx)...)
+	nonInteractiveEnv := []string{
+		"CI=true",
+		"GIT_TERMINAL_PROMPT=0",
+		"PIP_NO_INPUT=1",
+		"NPM_CONFIG_YES=true",
+		"DEBIAN_FRONTEND=noninteractive",
+		"PYTHONUNBUFFERED=1",
+	}
+	bashEnv := append(append(nonInteractiveEnv, proxyEnv(w.proxyAddr, w.proxyCACert)...), extraBashEnvFrom(ctx)...)
 	opts := agentcore.Options{
 		Provider:        w.prov,
 		SystemPrompt:    system,
@@ -563,9 +599,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA，并附带共享通道并发预算 (F21)。
 		BashEnv:    bashEnv,
 		WorkingDir: runDir,
-		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
+		MaxTurns:   workerTurns, // 0 = unlimited (configurable in agent/task budget)
 		// 两阶段预算：MaxDuration=探索窗，SettleDuration=确定性收尾窗 (F03)。
 		MaxDuration:    plan.Explore,
+		MaxFreshTokens: workerFreshBudget,
 		SettleDuration: plan.SettleReserve,
 		// 命中预算(轮次 OR 时长)→ SDK 跑一轮收尾(隐藏 Bash),把已识别的写回,避免烂尾。
 		// clamped(被任务 deadline 夹逼)时用 PromptByReason:因超时=任务到点→任务超时词,
@@ -579,6 +616,23 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		Todos:              actool.NewTodoStore(),                                   // 会话级临时待办（TodoWrite），纯规划用，退出即丢
 		NonStreaming:       w.nonStreaming(),                                        // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:          w.maxTokens(),
+	}
+	if liveFn != nil {
+		opts.LiveLimitsFunc = func() harness.LiveLimits {
+			lb := liveFn()
+			pol := w.budgetPolicy
+			if lb.Policy != (kernel.BudgetPolicy{}) {
+				pol = lb.Policy
+			}
+			clock := lb.TaskClock
+			p := resolveBudgetPlanWithPolicy(lb.RunTimeout, clock, pol)
+			explore, _, _ := p.Deadlines(runStart)
+			return harness.LiveLimits{
+				MaxTurns:       lb.MaxTurns,
+				Deadline:       explore,
+				MaxFreshTokens: lb.MaxFreshTokens,
+			}
+		}
 	}
 	if laneMode {
 		opts.PreserveReasoningHistory = true
@@ -744,6 +798,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		writes.FinalText = outcome.Text
 	}
 	writes.AbortCode = outcome.AbortCode
+	writes.Turns = outcome.Turns
+	writes.FreshTokens = outcome.FreshTokens
 	return outcome.Reason, writes, outcome.Err
 }
 

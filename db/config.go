@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"time"
 
@@ -15,17 +16,30 @@ import (
 
 // ---------- LLM profiles ----------
 
+// ChannelModel configures one model entry inside a multi-model LLM channel profile.
+type ChannelModel struct {
+	Model           string `json:"model"`
+	Enabled         bool   `json:"enabled"`
+	Priority        int    `json:"priority,omitempty"`
+	RoleTier        string `json:"role_tier,omitempty"` // "" | "all" | "reasoning" | "fast"
+	ContextWindowK  int    `json:"context_window_k,omitempty"`
+	MaxTokens       int    `json:"max_tokens,omitempty"`
+	ThinkingType    string `json:"thinking_type,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+}
+
 type LLMProfile struct {
-	ID            int64   `json:"id"`
-	Name          string  `json:"name"`
-	Format        string  `json:"format"`
-	BaseURL       string  `json:"base_url,omitempty"`
-	Proxy         string  `json:"proxy,omitempty"` // LLM 出站代理(http/https/socks5);空=用环境变量
-	Model         string  `json:"model"`
-	APIKey        string  `json:"-"` // never serialized to UI
-	APIKeyHint    string  `json:"api_key_hint,omitempty"`
-	RatePerSecond float64 `json:"rate_per_second"`
-	RatePerMinute float64 `json:"rate_per_minute"`
+	ID            int64          `json:"id"`
+	Name          string         `json:"name"`
+	Format        string         `json:"format"`
+	BaseURL       string         `json:"base_url,omitempty"`
+	Proxy         string         `json:"proxy,omitempty"` // LLM 出站代理(http/https/socks5);空=用环境变量
+	Model         string         `json:"model"`
+	Models        []ChannelModel `json:"models,omitempty"`
+	APIKey        string         `json:"-"` // never serialized to UI
+	APIKeyHint    string         `json:"api_key_hint,omitempty"`
+	RatePerSecond float64        `json:"rate_per_second"`
+	RatePerMinute float64        `json:"rate_per_minute"`
 	// ContextWindowK is the model's context window in K tokens, used to size
 	// compaction thresholds. 0 = use a 200K default; capped at 1000 (1M).
 	ContextWindowK int `json:"context_window_k"`
@@ -80,21 +94,133 @@ type RetryOverride struct {
 	Stream  RetryRule `json:"stream"`
 }
 
+// NormalizeChannelModels deduplicates and normalizes a channel's model list while
+// keeping backward compatibility with the legacy single-model field:
+//   - If models is empty and primary is non-empty, synthesizes a single enabled entry.
+//   - Never auto-enables models the user explicitly disabled.
+//   - Syncs primary to the first enabled model (or first model / existing primary if all disabled).
+func NormalizeChannelModels(primary string, in []ChannelModel) (string, []ChannelModel) {
+	primary = strings.TrimSpace(primary)
+	if len(in) == 0 {
+		if primary == "" {
+			return "", []ChannelModel{}
+		}
+		return primary, []ChannelModel{{Model: primary, Enabled: true}}
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]ChannelModel, 0, len(in))
+	for _, raw := range in {
+		id := strings.TrimSpace(raw.Model)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		tier := strings.ToLower(strings.TrimSpace(raw.RoleTier))
+		switch tier {
+		case "reasoning", "fast", "all":
+		default:
+			tier = ""
+		}
+		if raw.ContextWindowK < 0 {
+			raw.ContextWindowK = 0
+		}
+		if raw.MaxTokens < 0 {
+			raw.MaxTokens = 0
+		}
+		out = append(out, ChannelModel{
+			Model:           id,
+			Enabled:         raw.Enabled,
+			Priority:        raw.Priority,
+			RoleTier:        tier,
+			ContextWindowK:  raw.ContextWindowK,
+			MaxTokens:       raw.MaxTokens,
+			ThinkingType:    strings.TrimSpace(raw.ThinkingType),
+			ReasoningEffort: strings.TrimSpace(raw.ReasoningEffort),
+		})
+	}
+	if len(out) == 0 {
+		if primary == "" {
+			return "", []ChannelModel{}
+		}
+		return primary, []ChannelModel{{Model: primary, Enabled: true}}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Priority > out[j].Priority
+	})
+	firstEnabled := ""
+	for _, m := range out {
+		if m.Enabled {
+			firstEnabled = m.Model
+			break
+		}
+	}
+	if firstEnabled != "" {
+		primary = firstEnabled
+	} else if primary == "" {
+		primary = out[0].Model
+	}
+	return primary, out
+}
+
+// EnabledModels returns the ordered list of enabled models for this profile,
+// preferring models whose RoleTier matches roleKey ("planner"/"goals" -> reasoning;
+// "worker"/"judge"/"compactor" -> fast) while keeping all other enabled models in
+// the fallback tail. Disabled models are NEVER returned.
+func (p *LLMProfile) EnabledModels(roleKey string) []ChannelModel {
+	if p == nil {
+		return nil
+	}
+	_, normalized := NormalizeChannelModels(p.Model, p.Models)
+	wantTier := ""
+	switch strings.ToLower(strings.TrimSpace(roleKey)) {
+	case "planner", "goals", "mainagent":
+		wantTier = "reasoning"
+	case "worker", "judge", "compactor":
+		wantTier = "fast"
+	}
+	var preferred, rest []ChannelModel
+	for _, m := range normalized {
+		if !m.Enabled {
+			continue
+		}
+		if wantTier != "" && m.RoleTier == wantTier {
+			preferred = append(preferred, m)
+		} else {
+			rest = append(rest, m)
+		}
+	}
+	return append(preferred, rest...)
+}
+
 // profileCols is the read column list (hint variant, no api key) shared by the
 // list query; profileColsKey is the same with api_key for the single-row loads.
 const profileRetryCols = `COALESCE(retry_connect_attempts,0),COALESCE(retry_connect_interval_ms,0),COALESCE(retry_empty_attempts,0),COALESCE(retry_empty_interval_ms,0),COALESCE(retry_stream_attempts,0),COALESCE(retry_stream_interval_ms,0)`
-const profileCols = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(client_compat,false),COALESCE(omit_thought_signatures,false)`
-const profileColsKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(client_compat,false),COALESCE(omit_thought_signatures,false)`
+const profileCols = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(client_compat,false),COALESCE(omit_thought_signatures,false),COALESCE(models,'[]'::jsonb)`
+const profileColsKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(client_compat,false),COALESCE(omit_thought_signatures,false),COALESCE(models,'[]'::jsonb)`
 
 // scanProfile reads one row in the profileCols / profileColsKey column order. The
 // 7th column lands in APIKeyHint or APIKey depending on which list the caller used.
 func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile) error {
-	return sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, into,
+	var rawModels []byte
+	err := sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, into,
 		&p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault, &p.Priority, &p.PoolExclude, &p.ThinkingType, &p.Streaming,
 		&p.MaxTokens, &p.MaxTokensField, &p.SessionHeaderKey,
 		&p.Retry.Connect.Attempts, &p.Retry.Connect.IntervalMS,
 		&p.Retry.Empty.Attempts, &p.Retry.Empty.IntervalMS,
-		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS, &p.ClientCompat, &p.OmitThoughtSignatures)
+		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS, &p.ClientCompat, &p.OmitThoughtSignatures, &rawModels)
+	if err != nil {
+		return err
+	}
+	if len(rawModels) > 0 {
+		_ = json.Unmarshal(rawModels, &p.Models)
+	}
+	// Older clients update only the legacy model column. A single-slot profile
+	// must reflect that edit too; multi-slot profiles retain their explicit list.
+	if len(p.Models) == 1 && p.Model != "" && p.Models[0].Model != p.Model {
+		p.Models[0].Model = p.Model
+	}
+	p.Model, p.Models = NormalizeChannelModels(p.Model, p.Models)
+	return nil
 }
 
 func (d *DB) ListProfiles() ([]*LLMProfile, error) {
@@ -166,6 +292,11 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 		return 0, validationErr
 	}
 	p.Format = format
+	p.Model, p.Models = NormalizeChannelModels(p.Model, p.Models)
+	modelsJSON, err := json.Marshal(p.Models)
+	if err != nil {
+		return 0, err
+	}
 	hint := p.APIKeyHint
 	if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
@@ -173,21 +304,21 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	r := p.Retry.Clamped()
 	if p.ID == 0 {
 		var id int64
-		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,client_compat,omit_thought_signatures)
-VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26) RETURNING id`,
+		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,client_compat,omit_thought_signatures,models)
+VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27) RETURNING id`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ClientCompat, p.OmitThoughtSignatures).Scan(&id)
+			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ClientCompat, p.OmitThoughtSignatures, modelsJSON).Scan(&id)
 		return id, err
 	}
 	if p.APIKey == "" {
-		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,client_compat=$23,omit_thought_signatures=$24 WHERE id=$25`,
+		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,client_compat=$23,omit_thought_signatures=$24,models=$25 WHERE id=$26`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ClientCompat, p.OmitThoughtSignatures, p.ID)
+			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ClientCompat, p.OmitThoughtSignatures, modelsJSON, p.ID)
 		return p.ID, err
 	}
-	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,client_compat=$25,omit_thought_signatures=$26 WHERE id=$27`,
+	_, err = d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,client_compat=$25,omit_thought_signatures=$26,models=$27 WHERE id=$28`,
 		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ClientCompat, p.OmitThoughtSignatures, p.ID)
+		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ClientCompat, p.OmitThoughtSignatures, modelsJSON, p.ID)
 	return p.ID, err
 }
 

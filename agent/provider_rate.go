@@ -15,6 +15,14 @@ type requestPacer struct {
 	next     time.Time
 }
 
+// RequestPacer paces actual HTTP attempts across models sharing a channel profile.
+type RequestPacer = requestPacer
+
+// NewSharedPacer builds a channel-level request pacer shared across all models of one profile.
+func NewSharedPacer(perSecond, perMinute float64) *RequestPacer {
+	return newRequestPacer(perSecond, perMinute)
+}
+
 func newRequestPacer(perSecond, perMinute float64) *requestPacer {
 	var seconds float64
 	if perSecond > 0 {

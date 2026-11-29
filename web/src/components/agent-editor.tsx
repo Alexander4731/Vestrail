@@ -381,13 +381,16 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                 <div className="flex items-center gap-3 border-t pt-3">
                   <Switch
                     id="interactive-shell"
-                    checked={interactiveShell}
+                    checked={detail?.agent?.interactive_shell_supported === false ? false : interactiveShell}
+                    disabled={detail?.agent?.interactive_shell_supported === false}
                     onCheckedChange={setInteractiveShell}
                   />
                   <div className="grid gap-0.5">
                     <Label htmlFor="interactive-shell" className="text-sm">交互式 Shell</Label>
                     <span className="text-muted-foreground text-xs">
-                      为该 Agent 开启后（点上方保存生效），可用持久 PTY 会话工具（shell_open/send/read/close/list）驱动 msfconsole/ssh/REPL 等交互程序
+                      {detail?.agent?.interactive_shell_supported === false
+                        ? (detail.agent.interactive_shell_unavailable_reason || "当前平台或角色不支持持久 PTY 交互会话，已自动隐藏相关工具")
+                        : "为该 Agent 开启后（点上方保存生效），可用持久 PTY 会话工具（shell_open/send/read/close/list）驱动 msfconsole/ssh/REPL 等交互程序"}
                     </span>
                   </div>
                 </div>

@@ -230,6 +230,7 @@ func (e *entry) handleConnect(res http.ResponseWriter, req *http.Request) {
 	f.Request = newRequest(req)
 	f.ConnContext = req.Context().Value(connContextKey).(*ConnContext)
 	f.ConnContext.Intercept = shouldIntercept
+	f.ConnContext.ConnectAuthority = req.Host
 	defer f.finish()
 
 	// trigger addon event Requestheaders

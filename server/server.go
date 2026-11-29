@@ -41,10 +41,10 @@ var BuildVersion = "dev"
 // Server exposes the Vestrail backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	stop         context.CancelCauseFunc
-	backgroundMu sync.Mutex
-	backgroundWG sync.WaitGroup
-	stopping     bool
+	stop          context.CancelCauseFunc
+	backgroundMu  sync.Mutex
+	backgroundWG  sync.WaitGroup
+	stopping      bool
 	m             *Manager
 	engine        *Engine
 	ctx           context.Context
@@ -108,9 +108,11 @@ type Server struct {
 	// limiter. applyLLM also resolves the persisted global-active profile through this
 	// cache, so global fallback and task chains do not accidentally double the
 	// configured request rate. Cleared on profile edits, then repopulated by active reapply.
-	provCacheMu   sync.Mutex
-	provByProfile map[int64]*provEntry
-	provCacheGen  uint64
+	provCacheMu    sync.Mutex
+	provByProfile  map[int64]*provEntry
+	provBySlot     map[provSlotKey]*provEntry
+	pacerByProfile map[int64]*agent.RequestPacer
+	provCacheGen   uint64
 
 	// llmHealth is the process-wide circuit-breaker state for LLM failover (轮询).
 	// It deliberately lives OUTSIDE the provider caches: rebuilding the chain
@@ -137,6 +139,12 @@ type provEntry struct {
 	cfg  agent.Config
 }
 
+type provSlotKey struct {
+	profileID int64
+	model     string
+	fastFail  bool
+}
+
 // triggeredRun is one queued P3 trigger fire awaiting its turn for an agent.
 // taskID + mergeable let the drainer coalesce several event triggers (finding/goal)
 // from the SAME task into one conversation before it starts (interval fires don't merge).
@@ -157,14 +165,31 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, stop: stop, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
+	s := &Server{m: m, engine: newEngine(m, ctx), ctx: ctx, stop: stop, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
-		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
+		provByProfile:  map[int64]*provEntry{}, provBySlot: map[provSlotKey]*provEntry{},
+		pacerByProfile: map[int64]*agent.RequestPacer{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
 	s.engine.recoverExecution = s.recoverTaskExecutions
+	llmrec.SetUsageObserver(func(u db.LLMUsage) {
+		s.engine.OnLLMUsageRecorded(u)
+	})
+	llmrec.SetAttemptAdmitter(s.engine.AdmitLLMAttempt)
+	agent.GoalsMaxTurnsOverride = func() int {
+		if s.m != nil {
+			return s.m.GoalsMaxTurns()
+		}
+		return defaultGoalsMaxTurns
+	}
+	agent.OASTConfigResolver = func() agent.OASTConfig {
+		if s.m != nil {
+			return agent.OASTConfig{Enabled: s.m.OASTEnabled(), ServerURL: s.m.OASTServerURL()}
+		}
+		return agent.OASTConfig{Enabled: true}
+	}
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
@@ -432,6 +457,9 @@ func (s *Server) reapplyActiveProfile() {
 		log.Printf("[engine] reapply active profile failed: %v", err)
 		return
 	}
+	if s.engine != nil {
+		s.engine.NotifyLLMRecovered()
+	}
 	log.Printf("[engine] LLM reapplied from active profile: %s / %s", cfg.Provider(), cfg.Model)
 }
 
@@ -532,17 +560,64 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	if err != nil || p == nil {
 		return agent.Config{}, false
 	}
-	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	var slot *db.ChannelModel
+	if enabled := p.EnabledModels(""); len(enabled) > 0 {
+		slot = &enabled[0]
+	}
+	return s.buildProfileSlotConfig(p, slot, false)
+}
+
+func (s *Server) buildProfileSlotConfig(p *db.LLMProfile, slot *db.ChannelModel, fastFail bool) (agent.Config, bool) {
+	if p == nil {
+		return agent.Config{}, false
+	}
+	model := p.Model
+	windowK := p.ContextWindowK
+	maxTok := p.MaxTokens
+	thinkType := p.ThinkingType
+	effort := p.ReasoningEffort
+	if slot != nil {
+		if strings.TrimSpace(slot.Model) != "" {
+			model = strings.TrimSpace(slot.Model)
+		}
+		if slot.ContextWindowK > 0 {
+			windowK = slot.ContextWindowK
+		}
+		if slot.MaxTokens > 0 {
+			maxTok = slot.MaxTokens
+		}
+		if slot.ThinkingType != "" {
+			thinkType = slot.ThinkingType
+		}
+		if slot.ReasoningEffort != "" {
+			effort = slot.ReasoningEffort
+		}
+	}
+	cfg := agent.ConfigFrom(p.Format, model, p.BaseURL, p.APIKey, p.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
-	cfg.ContextWindowK = p.ContextWindowK
-	cfg.ThinkingType = p.ThinkingType
-	cfg.ReasoningEffort = p.ReasoningEffort
+	cfg.ContextWindowK = windowK
+	cfg.ThinkingType = thinkType
+	cfg.ReasoningEffort = effort
 	cfg.Stream = p.Streaming
-	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
+	cfg.MaxTokens, cfg.MaxTokensField = maxTok, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.ClientCompat = p.ClientCompat
 	cfg.OmitThoughtSignatures = p.OmitThoughtSignatures
 	s.applyProfileRetry(&cfg, p)
+	// When a multi-slot pool has healthy fallback models ready, do NOT stall on
+	// Model A across 5 internal SDK retries before failing over to Model B unless
+	// the user explicitly set a positive per-profile override.
+	if fastFail {
+		if p.Retry.Connect.Attempts <= 0 {
+			cfg.Retry.ConnectAttempts = -1
+		}
+		if p.Retry.Empty.Attempts <= 0 {
+			cfg.Retry.EmptyAttempts = -1
+		}
+		if p.Retry.Stream.Attempts <= 0 {
+			cfg.Retry.StreamAttempts = -1
+		}
+	}
 	if cfg.APIKey == "" {
 		return cfg, false
 	}
@@ -594,9 +669,114 @@ func (s *Server) chatUnavailableReason() string {
 	return "LLM 未就绪，无法对话：请检查 系统 → LLM 配置是否有可用且已激活的配置"
 }
 
+func (s *Server) sharedPacerForProfileLocked(id int64, rps, rpm float64) *agent.RequestPacer {
+	if s.pacerByProfile == nil {
+		s.pacerByProfile = map[int64]*agent.RequestPacer{}
+	}
+	if p, ok := s.pacerByProfile[id]; ok {
+		return p
+	}
+	p := agent.NewSharedPacer(rps, rpm)
+	s.pacerByProfile[id] = p
+	return p
+}
+
+func (s *Server) providerForProfileSlot(p *db.LLMProfile, slot *db.ChannelModel, fastFail bool) (llm.Provider, agent.Config, bool) {
+	if p == nil {
+		return nil, agent.Config{}, false
+	}
+	cfg, ok := s.buildProfileSlotConfig(p, slot, fastFail)
+	if !ok {
+		return nil, agent.Config{}, false
+	}
+	key := provSlotKey{profileID: p.ID, model: cfg.Model, fastFail: fastFail}
+	s.provCacheMu.Lock()
+	if s.provBySlot == nil {
+		s.provBySlot = map[provSlotKey]*provEntry{}
+	}
+	if e := s.provBySlot[key]; e != nil {
+		s.provCacheMu.Unlock()
+		return e.prov, e.cfg, true
+	}
+	cfg.SharedPacer = s.sharedPacerForProfileLocked(p.ID, cfg.RatePerSecond, cfg.RatePerMinute)
+	generation := s.provCacheGen
+	s.provCacheMu.Unlock()
+
+	prov, err := cfg.NewProvider()
+	if err != nil {
+		log.Printf("[engine] build provider for LLM profile %d (%s) failed: %v", p.ID, cfg.Model, err)
+		return nil, agent.Config{}, false
+	}
+	prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+	prov = bindSideProvider(prov, cfg, p.ID, p.Name)
+
+	s.provCacheMu.Lock()
+	if generation != s.provCacheGen {
+		s.provCacheMu.Unlock()
+		return s.providerForProfileSlot(p, slot, fastFail)
+	}
+	if e := s.provBySlot[key]; e != nil {
+		prov, cfg = e.prov, e.cfg
+	} else {
+		s.provBySlot[key] = &provEntry{prov: prov, cfg: cfg}
+		log.Printf("[engine] built slot provider for LLM profile %d (%s / %s, fastFail=%v)", p.ID, cfg.Provider(), cfg.Model, fastFail)
+	}
+	s.provCacheMu.Unlock()
+	return prov, cfg, true
+}
+
+// providerForProfileRole resolves a profile for a specific role ("planner"/"worker"/...),
+// automatically wrapping multiple enabled models of that channel into an intra-channel
+// failover Pool (Model A -> Model B) sharing one channel rate limiter.
+func (s *Server) providerForProfileRole(id int64, roleKey string) (llm.Provider, agent.Config, bool) {
+	p, err := s.m.pg.ProfileByID(id)
+	if err != nil || p == nil {
+		return nil, agent.Config{}, false
+	}
+	enabled := p.EnabledModels(roleKey)
+	if len(enabled) == 0 {
+		// All models explicitly disabled -> channel has no enabled candidates.
+		return nil, agent.Config{}, false
+	}
+	if len(enabled) == 1 {
+		return s.providerForProfileSlot(p, &enabled[0], false)
+	}
+	members := make([]*llmpool.Member, 0, len(enabled))
+	var headCfg agent.Config
+	for idx := range enabled {
+		slot := enabled[idx]
+		prov, cfg, ok := s.providerForProfileSlot(p, &slot, true)
+		if !ok {
+			continue
+		}
+		if len(members) == 0 {
+			headCfg = cfg
+		}
+		members = append(members, &llmpool.Member{
+			ID:                    p.ID,
+			Name:                  p.Name,
+			Model:                 cfg.Model,
+			Format:                p.Format,
+			Priority:              p.Priority,
+			Active:                p.IsDefault,
+			Rank:                  llmpool.RankActive - idx,
+			WindowTokens:          cfg.CompactionWindow(),
+			OmitThoughtSignatures: p.OmitThoughtSignatures,
+			Prov:                  prov,
+		})
+	}
+	if len(members) == 0 {
+		return nil, agent.Config{}, false
+	}
+	if len(members) == 1 {
+		return members[0].Prov, headCfg, true
+	}
+	return llmpool.New(members, s.llmHealth), headCfg, true
+}
+
 // providerForProfile returns a cached provider+cfg for a profile id, so every agent
-// bound/pinned to the same profile shares one provider instance (one rate limiter).
-// ok=false when the profile is missing/invalid → caller falls back to the global pair.
+// bound/pinned to the same profile shares one provider instance (one rate limiter)
+// and automatically gets intra-channel failover when >1 model is enabled.
 func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool) {
 	s.provCacheMu.Lock()
 	if e := s.provByProfile[id]; e != nil {
@@ -605,30 +785,20 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	generation := s.provCacheGen
 	s.provCacheMu.Unlock()
-	cfg, ok := s.loadProfileConfig(id)
+
+	prov, cfg, ok := s.providerForProfileRole(id, "")
 	if !ok {
 		return nil, agent.Config{}, false
-	}
-	prov, err := cfg.NewProvider()
-	if err != nil {
-		log.Printf("[engine] build provider for LLM profile %d failed: %v", id, err)
-		return nil, agent.Config{}, false
-	}
-	// Wrap with recorder, tagged with this profile's name.
-	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
-		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen {
 		s.provCacheMu.Unlock()
 		return s.providerForProfile(id)
 	}
-	if e := s.provByProfile[id]; e != nil { // lost the race → keep the winner
+	if e := s.provByProfile[id]; e != nil {
 		prov, cfg = e.prov, e.cfg
 	} else {
 		s.provByProfile[id] = &provEntry{prov: prov, cfg: cfg}
-		log.Printf("[engine] built provider for LLM profile %d (%s / %s)", id, cfg.Provider(), cfg.Model)
 	}
 	s.provCacheMu.Unlock()
 	return prov, cfg, true
@@ -675,6 +845,8 @@ func (s *Server) invalidateProfileAgents() {
 	s.provCacheMu.Lock()
 	s.provCacheGen++
 	s.provByProfile = map[int64]*provEntry{}
+	s.provBySlot = map[provSlotKey]*provEntry{}
+	s.pacerByProfile = map[int64]*agent.RequestPacer{}
 	s.provCacheMu.Unlock()
 	s.invalidateTaskAgents()
 }
@@ -721,6 +893,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/task-templates/{id}", s.pgUpdateTaskTemplate)
 	mux.HandleFunc("DELETE /api/task-templates/{id}", s.pgDeleteTaskTemplate)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
+	mux.HandleFunc("GET /api/tasks/{id}/budget", s.getTaskBudget)
+	mux.HandleFunc("PATCH /api/tasks/{id}/budget", s.patchTaskBudget)
 	mux.HandleFunc("GET /api/tasks/{id}/usage-audit", s.taskUsageAudit)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
@@ -1011,7 +1185,7 @@ func (s *Server) Handler() http.Handler {
 // --- handlers ---
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "vestrail", "version": BuildVersion})
+	writeJSON(w, 200, map[string]any{"ok": true, "service": "vestrail", "version": BuildVersion, "build": RuntimeBuildIdentity()})
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
@@ -1112,7 +1286,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
-		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		dto := s.enrichedTaskDTO(t)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric := metrics[t.ExpID]
 		dto.Tokens = tokenTotalDTO(metric.Tokens)
@@ -1520,19 +1694,20 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
-	Name                 string   `json:"name,omitempty"` // 可选任务名称;省略/空=未命名
-	CategoryID           *int64   `json:"category_id,omitempty"`
-	Description          string   `json:"description"`
-	Goal                 string   `json:"goal"`
-	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`    // 指定运行本任务的 LLM 配置;省略/null=用激活配置
-	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"`   // 有序任务级配置链;第一项初始生效
-	SourceTaskIDs        []string `json:"source_task_ids,omitempty"`   // 仅直接、只读继承的来源任务
-	CompanyIDs           []int64  `json:"company_ids,omitempty"`       // 关联企业范围并快照关联当前企业资产;不复制资产或强制生成意图
-	CollectionIDs        []int64  `json:"collection_ids,omitempty"`    // 关联资产合集(FOFA 等收集的显式资产集合)作为任务目标
-	TimeoutSeconds       int      `json:"timeout_seconds"`             // 任务级超时(秒);0/省略=不限时
-	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
-	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
-	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	Name                 string                     `json:"name,omitempty"` // 可选任务名称;省略/空=未命名
+	CategoryID           *int64                     `json:"category_id,omitempty"`
+	Description          string                     `json:"description"`
+	Goal                 string                     `json:"goal"`
+	LLMProfileID         *int64                     `json:"llm_profile_id,omitempty"`    // 指定运行本任务的 LLM 配置;省略/null=用激活配置
+	LLMProfileIDs        []int64                    `json:"llm_profile_ids,omitempty"`   // 有序任务级配置链;第一项初始生效
+	SourceTaskIDs        []string                   `json:"source_task_ids,omitempty"`   // 仅直接、只读继承的来源任务
+	CompanyIDs           []int64                    `json:"company_ids,omitempty"`       // 关联企业范围并快照关联当前企业资产;不复制资产或强制生成意图
+	CollectionIDs        []int64                    `json:"collection_ids,omitempty"`    // 关联资产合集(FOFA 等收集的显式资产集合)作为任务目标
+	TimeoutSeconds       int                        `json:"timeout_seconds"`             // 任务级超时(秒);0/省略=不限时
+	PlanHeartbeatSeconds int                        `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
+	SeedFirstIntent      *bool                      `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
+	CoverageEnabled      *bool                      `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	BudgetOverrides      kernel.TaskBudgetOverrides `json:"budget_overrides,omitempty"`
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 }
@@ -1597,6 +1772,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, CollectionIDs: req.CollectionIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled: req.CoverageEnabled,
+		BudgetOverrides: req.BudgetOverrides,
 		InterceptRules:  interceptRules,
 	})
 	if err != nil {
@@ -1814,13 +1990,28 @@ func (s *Server) seedFirstIntent(t *Task) {
 	log.Printf("[seed] task %s: 已下发种子意图 #%d", t.ID, id)
 }
 
+func (s *Server) enrichedTaskDTO(t *Task) TaskDTO {
+	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	if s.engine != nil && t != nil {
+		ph := s.engine.PlannerHealth(t.ID)
+		dto.PlannerHealth = ph.State
+		dto.PlannerHealthReason = ph.Reason
+		dto.PlannerRetryAtUnix = ph.RetryAtUnix
+		eff := s.engine.ResolveTaskBudget(t)
+		dto.EffectiveBudget = &eff
+		wp := s.engine.WorkerPoolStatus(t)
+		dto.WorkerPool = &wp
+	}
+	return dto
+}
+
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	dto := s.enrichedTaskDTO(t)
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
 	writeJSON(w, 200, dto)
@@ -3415,6 +3606,18 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		// 全局执行与实际消耗 Token 预算 + 内生 OAST 开关
+		"worker_max_turns":       s.agentMaxTurns("worker"),
+		"worker_run_seconds":     s.agentRunSeconds("worker"),
+		"worker_max_tool_calls":  s.m.WorkerMaxToolCalls(),
+		"worker_token_budget":    s.m.WorkerTokenBudget(),
+		"planner_max_turns":      s.agentMaxTurns("planner"),
+		"planner_run_seconds":    s.agentRunSeconds("planner"),
+		"task_token_budget":      s.m.TaskTokenBudget(),
+		"goals_max_turns":        s.m.GoalsMaxTurns(),
+		"ignore_intent_tool_cap": s.m.IgnoreIntentToolCap(),
+		"oast_enabled":           s.m.OASTEnabled(),
+		"oast_server_url":        s.m.OASTServerURL(),
 	}
 }
 
@@ -3488,6 +3691,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled    *bool   `json:"notify_enabled"`
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		// 全局执行预算与 OAST 配置（支持热更新即时生效）
+		WorkerMaxTurns      *int    `json:"worker_max_turns"`
+		WorkerRunSeconds    *int    `json:"worker_run_seconds"`
+		WorkerMaxToolCalls  *int    `json:"worker_max_tool_calls"`
+		WorkerTokenBudget   *int64  `json:"worker_token_budget"`
+		PlannerMaxTurns     *int    `json:"planner_max_turns"`
+		PlannerRunSeconds   *int    `json:"planner_run_seconds"`
+		TaskTokenBudget     *int64  `json:"task_token_budget"`
+		GoalsMaxTurns       *int    `json:"goals_max_turns"`
+		IgnoreIntentToolCap *bool   `json:"ignore_intent_tool_cap"`
+		OASTEnabled         *bool   `json:"oast_enabled"`
+		OASTServerURL       *string `json:"oast_server_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3559,6 +3774,102 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, err.Error())
 			return
 		}
+		s.engine.OnGlobalBudgetUpdated()
+	}
+	budgetChanged := false
+	if req.WorkerMaxTurns != nil {
+		if *req.WorkerMaxTurns < 0 {
+			writeErr(w, 400, "worker_max_turns 不能为负数")
+			return
+		}
+		if err := s.m.pg.SetAgentMaxTurns("worker", *req.WorkerMaxTurns); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		budgetChanged = true
+	}
+	if req.WorkerRunSeconds != nil {
+		if *req.WorkerRunSeconds < 0 {
+			writeErr(w, 400, "worker_run_seconds 不能为负数")
+			return
+		}
+		if err := s.m.pg.SetAgentRunBudget("worker", req.WorkerRunSeconds, nil); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		budgetChanged = true
+	}
+	if req.PlannerMaxTurns != nil {
+		if *req.PlannerMaxTurns < 0 {
+			writeErr(w, 400, "planner_max_turns 不能为负数")
+			return
+		}
+		if err := s.m.pg.SetAgentMaxTurns("planner", *req.PlannerMaxTurns); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		budgetChanged = true
+	}
+	if req.PlannerRunSeconds != nil {
+		if *req.PlannerRunSeconds < 0 {
+			writeErr(w, 400, "planner_run_seconds 不能为负数")
+			return
+		}
+		if err := s.m.pg.SetAgentRunBudget("planner", req.PlannerRunSeconds, nil); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		budgetChanged = true
+	}
+	if req.WorkerMaxToolCalls != nil {
+		if err := s.m.SetWorkerMaxToolCalls(*req.WorkerMaxToolCalls); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		budgetChanged = true
+	}
+	if req.WorkerTokenBudget != nil {
+		if err := s.m.SetWorkerTokenBudget(*req.WorkerTokenBudget); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		budgetChanged = true
+	}
+	if req.TaskTokenBudget != nil {
+		if err := s.m.SetTaskTokenBudget(*req.TaskTokenBudget); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		budgetChanged = true
+	}
+	if req.GoalsMaxTurns != nil {
+		if err := s.m.SetGoalsMaxTurns(*req.GoalsMaxTurns); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if req.IgnoreIntentToolCap != nil {
+		if err := s.m.SetIgnoreIntentToolCap(*req.IgnoreIntentToolCap); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		budgetChanged = true
+	}
+	if req.OASTEnabled != nil {
+		if err := s.m.SetOASTEnabled(*req.OASTEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.OASTServerURL != nil {
+		if err := s.m.SetOASTServerURL(*req.OASTServerURL); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if budgetChanged {
+		s.invalidateTaskAgents()
+		s.engine.OnGlobalBudgetUpdated()
 	}
 	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
 		// 部分 PUT:未给的字段用当前值兜底,避免只改一个把另一个重置。

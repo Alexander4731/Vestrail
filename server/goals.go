@@ -11,6 +11,7 @@ import (
 
 	"github.com/Alexander4731/Vestrail/agent"
 	"github.com/Alexander4731/Vestrail/db"
+	"github.com/Autumn-27/norma/harness"
 )
 
 type goalSpec struct {
@@ -50,23 +51,53 @@ func (s *Server) startTaskEngine(t *Task) {
 		s.engine.Run(s.ctx, t)
 		return
 	}
-	ctx := s.engine.execContextFor(s.ctx, t.ID)
-	ctx, cancelBootstrap := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancelBootstrap()
-	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
+	execCtx := s.engine.execContextFor(s.ctx, t.ID)
+	if execCtx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
+	started := time.Now()
+	live := func() agent.LiveBudgetConfig {
+		config := s.engine.globalBudgetConfig()
+		turns, _ := resolveIntOverride(t.BudgetOverridesSnapshot().GoalsMaxTurns, config.goalsTurns)
+		return agent.LiveBudgetConfig{MaxTurns: turns, RunTimeout: time.Duration(config.goalsSecs) * time.Second}
+	}
+	execCtx = agent.WithLiveBudget(execCtx, live)
+	bootCtx, cancelBootstrap := harness.WithLiveDeadline(execCtx, func() time.Time {
+		var deadline time.Time
+		if duration := live().RunTimeout; duration > 0 {
+			deadline = started.Add(duration)
+		}
+		if taskDeadline := s.engine.taskDeadline(t); taskDeadline > 0 {
+			at := time.Unix(taskDeadline, 0)
+			if deadline.IsZero() || at.Before(deadline) {
+				deadline = at
+			}
+		}
+		return deadline
+	})
+	defer cancelBootstrap()
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: "第 0 轮目标拆解"})
-	goals := s.createGoals(ctx, t, func(r db.Activity) {
+	goals := s.createGoals(bootCtx, t, func(r db.Activity) {
 		s.engine.emitActivity(t, r)
 	})
-	if ready, err := t.Store.BootstrapReady(); err != nil || !ready {
-		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true, Summary: "初始化未完成，请恢复任务以重试"})
-		s.engine.pauseForInput(t, "初始化未完成，请恢复任务以重试")
+	ready, readyErr := t.Store.BootstrapReady()
+	if (readyErr != nil || !ready) && execCtx.Err() == nil && !s.engine.IsDeleting(t.ID) {
+		if rawGoal := strings.TrimSpace(t.lifecycleSnapshot().Goal); rawGoal != "" {
+			if _, fbErr := t.Store.CompleteBootstrap([]map[string]any{{"text": rawGoal}}); fbErr == nil {
+				ready, readyErr = true, nil
+				goals = []goalSpec{{Text: rawGoal}}
+				s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+					Summary: "目标拆解模型响应超时或不可用，已使用任务原始目标先行启动引擎"})
+			}
+		}
+	}
+	if readyErr != nil || !ready {
+		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true, Summary: "初始化未完成，请补充有效任务目标后重试"})
+		s.engine.pauseForInput(t, "初始化未完成，请补充有效任务目标后重试")
 		return
 	}
-	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
+	if execCtx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
 	for _, g := range goals {
@@ -76,7 +107,7 @@ func (s *Server) startTaskEngine(t *Task) {
 		}
 		s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text", Summary: summary})
 	}
-	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
+	if execCtx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
 	s.engine.Run(s.ctx, t)

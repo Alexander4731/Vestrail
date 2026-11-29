@@ -217,17 +217,14 @@ func TestCompressFailsWhenArchiveDirIsUnwritable(t *testing.T) {
 	}
 	sess.View(msgs)
 
-	// Make the session directory read-only so the archive write fails.
-	dir := filepath.Join(base, "ro")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// A regular file where the tier directory must be is unwritable on every
+	// platform, including Windows where chmod does not enforce directory ACLs.
+	dir := filepath.Join(base, "ro", "tier1")
+	if err := os.MkdirAll(filepath.Dir(dir), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Skipf("cannot make the directory read-only here: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	if os.Geteuid() == 0 {
-		t.Skip("running as root; a read-only directory is not enforced")
+	if err := os.WriteFile(dir, []byte("blocked archive fixture"), 0600); err != nil {
+		t.Fatal(err)
 	}
 
 	args, _ := json.Marshal(map[string]any{

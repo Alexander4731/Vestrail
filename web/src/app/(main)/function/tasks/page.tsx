@@ -134,6 +134,7 @@ import type {
   Task,
   TaskArchive,
   TaskArchiveState,
+  TaskBudgetOverrides,
   TaskCategory,
   TaskStatus,
 } from "@/lib/types";
@@ -3191,6 +3192,10 @@ function CreateTaskSheet({
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
+  const [customWorkers, setCustomWorkers] = React.useState("");
+  const [customTaskTokens, setCustomTaskTokens] = React.useState("");
+  const [customWorkerTools, setCustomWorkerTools] = React.useState("");
+  const [customWorkerTurns, setCustomWorkerTurns] = React.useState("");
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
@@ -3252,6 +3257,11 @@ function CreateTaskSheet({
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
+      const budgetOverrides: TaskBudgetOverrides = {};
+      if (customWorkers.trim() !== "") budgetOverrides.max_workers = Math.max(1, Math.floor(Number(customWorkers) || 1));
+      if (customTaskTokens.trim() !== "") budgetOverrides.task_token_budget = Math.max(0, Math.floor(Number(customTaskTokens) || 0));
+      if (customWorkerTools.trim() !== "") budgetOverrides.worker_max_tool_calls = Math.max(0, Math.floor(Number(customWorkerTools) || 0));
+      if (customWorkerTurns.trim() !== "") budgetOverrides.worker_max_turns = Math.max(0, Math.floor(Number(customWorkerTurns) || 0));
       // 可选凭证合并进描述末尾后一起提交；createTask 的字段与后端逻辑保持不变。
       const finalDescription = mergeCredentials(description.trim(), credentials);
       await api.createTask({
@@ -3267,6 +3277,7 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        ...(Object.keys(budgetOverrides).length > 0 ? { budgetOverrides } : {}),
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3284,6 +3295,10 @@ function CreateTaskSheet({
       setLLMProfileIDs([]);
       setTimeoutMin("");
       setHeartbeatMin("10");
+      setCustomWorkers("");
+      setCustomTaskTokens("");
+      setCustomWorkerTools("");
+      setCustomWorkerTurns("");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setInterceptRules([]);
@@ -3509,6 +3524,51 @@ function CreateTaskSheet({
                     距上轮规划结束/任务开始满该时长且期间无触发，自动触发一轮规划（兜底卡死 + 唤醒去监督在跑的
                     worker）。下限 10 分钟。
                   </p>
+                </div>
+                <div className="grid gap-3 rounded-lg border p-3">
+                  <Label className="text-sm">本任务独立并发与预算覆盖（可选，运行中也可随时热修改）</Label>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="grid gap-1">
+                      <Label className="text-xs text-muted-foreground">并发 Work Agent 数</Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        placeholder="留空 = 继承全局"
+                        value={customWorkers}
+                        onChange={(e) => setCustomWorkers(e.target.value)}
+                      />
+                    </div>
+                    <div className="grid gap-1">
+                      <Label className="text-xs text-muted-foreground">任务总新鲜 Token 预算</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        placeholder="留空=继承 · 0=不限"
+                        value={customTaskTokens}
+                        onChange={(e) => setCustomTaskTokens(e.target.value)}
+                      />
+                    </div>
+                    <div className="grid gap-1">
+                      <Label className="text-xs text-muted-foreground">单意图探测工具上限</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        placeholder="留空=继承 · 0=不限"
+                        value={customWorkerTools}
+                        onChange={(e) => setCustomWorkerTools(e.target.value)}
+                      />
+                    </div>
+                    <div className="grid gap-1">
+                      <Label className="text-xs text-muted-foreground">单意图最大轮次</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        placeholder="留空=继承 · 0=不限"
+                        value={customWorkerTurns}
+                        onChange={(e) => setCustomWorkerTurns(e.target.value)}
+                      />
+                    </div>
+                  </div>
                 </div>
                 <div className="grid gap-2">
                   <label htmlFor="seed-first-intent" className="flex items-center gap-2 text-sm">

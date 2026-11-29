@@ -44,6 +44,28 @@ func InteractiveShellDisabled() bool {
 	return false
 }
 
+// InteractiveShellSupported reports whether persistent PTY interactive shell
+// sessions can actually execute in the current process environment (requires
+// platform PTY support and an enabled background task manager).
+func InteractiveShellSupported() bool {
+	return !InteractiveShellDisabled() && !BackgroundTasksDisabled() && ptySupported()
+}
+
+// InteractiveShellUnavailableReason explains why InteractiveShellSupported is
+// false, or returns "" when interactive PTY sessions are available.
+func InteractiveShellUnavailableReason() string {
+	if InteractiveShellDisabled() {
+		return "已通过环境变量 AGENT_CORE_DISABLE_INTERACTIVE_SHELL 停用交互式 shell"
+	}
+	if BackgroundTasksDisabled() {
+		return "已通过环境变量 AGENT_CORE_DISABLE_BACKGROUND_TASKS 停用后台会话管理器"
+	}
+	if !ptySupported() {
+		return "当前运行平台不支持 PTY 伪终端（Windows 环境自动回退为非交互 Bash）"
+	}
+	return ""
+}
+
 // ptySession is one live interactive PTY.
 type ptySession struct {
 	id      string

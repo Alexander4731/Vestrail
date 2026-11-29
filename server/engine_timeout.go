@@ -171,7 +171,7 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 // Called from Run() and from the restart reload path, so non-active timeout tasks
 // still get settled after their deadline even without live planner/worker loops.
 func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
-	if t == nil || t.TimeoutSeconds <= 0 {
+	if t == nil || (t.TimeoutSeconds <= 0 && e.resolveTaskBudgetConfig(t).TimeoutSeconds <= 0) {
 		return
 	}
 	e.deleteMu.RLock()
@@ -322,7 +322,15 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: fmt.Sprintf("任务超时收尾·终局判定(第 %d 轮)", e.nextPlannerRound(t.ID))})
 	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.lifecycleSnapshot().Goal, t.drainTriggers(), emit)
+	triggers, cursor, snapshotErr := t.readTriggerSnapshot()
+	if snapshotErr != nil {
+		log.Printf("[deadline] trigger snapshot: %v", snapshotErr)
+		return false
+	}
+	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.lifecycleSnapshot().Goal, triggers, emit)
+	if err == nil {
+		t.ackTriggers(cursor)
+	}
 	if err != nil {
 		log.Printf("[deadline] task %s 终局规划出错: %v", t.ID, err)
 	} else if met {

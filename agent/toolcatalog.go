@@ -162,6 +162,13 @@ func (o *overriddenTool) InputSchema() map[string]any {
 	return schema
 }
 
+func (o *overriddenTool) AcceptsRawInput() bool {
+	if r, ok := o.CoreTool.(interface{ AcceptsRawInput() bool }); ok {
+		return r.AcceptsRawInput()
+	}
+	return false
+}
+
 func (o *overriddenTool) ReviewInput(in json.RawMessage) (json.RawMessage, bool, error) {
 	return guard.DescribeInput(o.CoreTool, injectDefaults(in, o.schema))
 }

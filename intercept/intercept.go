@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -127,8 +128,10 @@ type Reviewer func(ctx context.Context, profileID int64, prompt string, input Re
 type Interceptor struct {
 	db              *db.DB
 	mu              sync.RWMutex
-	cached          []compiledRule  // sorted by priority DESC; nil means not loaded yet
-	enabledTools    map[string]bool // nil means not loaded yet
+	cached          []compiledRule          // sorted by priority DESC; nil means not loaded yet
+	enabledTools    map[string]bool         // nil means not loaded yet
+	assetBlockRules []db.AssetInterceptRule // cached global asset block rules; nil means not loaded yet
+	assetRulesReady bool
 	pending         *pendingManager
 	reviewer        Reviewer            // nil = LLM fallback judge not wired
 	pendingObserver func(PendingNotice) // optional callback on new pending approval
@@ -154,7 +157,8 @@ func (i *Interceptor) SetPendingObserver(fn func(PendingNotice)) {
 // rule system when no intercept_enabled_tools setting has been saved.
 var defaultEnabledTools = []string{
 	"external:*",
-	"Bash", "WebFetch", "web_search",
+	"Bash", "RunScript", "WebFetch", "web_search",
+	"auth_matrix_replay", "http_diff_verify",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
 }
@@ -172,6 +176,8 @@ func (i *Interceptor) Invalidate() {
 	i.mu.Lock()
 	i.cached = nil
 	i.enabledTools = nil
+	i.assetBlockRules = nil
+	i.assetRulesReady = false
 	i.mu.Unlock()
 }
 
@@ -352,7 +358,7 @@ const (
 // Prompt is always non-empty (falls back to DefaultJudgePrompt).
 type JudgeConfig struct {
 	Enabled           bool   `json:"enabled"`
-	Mode              string `json:"mode"` // "off" | "risk_only" | "all"
+	Mode              string `json:"mode"`       // "off" | "risk_only" | "all"
 	ProfileID         int64  `json:"profile_id"` // 0 = follow active/default
 	Prompt            string `json:"prompt"`
 	TimeoutSeconds    int    `json:"timeout_seconds"`
@@ -678,11 +684,93 @@ func ruleMatchesNormalized(r compiledRule, toolName, sanitized, normalized strin
 	}
 }
 
+func (i *Interceptor) cachedAssetBlockRules() []db.AssetInterceptRule {
+	if i.db == nil {
+		return nil
+	}
+	i.mu.RLock()
+	if i.assetRulesReady {
+		out := i.assetBlockRules
+		i.mu.RUnlock()
+		return out
+	}
+	i.mu.RUnlock()
+	rules, err := i.db.ListAssetInterceptRules()
+	if err != nil {
+		return nil
+	}
+	i.mu.Lock()
+	if !i.assetRulesReady {
+		i.assetBlockRules = rules
+		i.assetRulesReady = true
+	} else {
+		rules = i.assetBlockRules
+	}
+	i.mu.Unlock()
+	return rules
+}
+
+func (i *Interceptor) checkProxyAssetIntercept(ctx context.Context, rawURL string, resolvedIPs ...string) (allowed bool, reason string) {
+	if i.db == nil {
+		return true, ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return true, ""
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return true, ""
+	}
+	var domains, ips []string
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []string{ip.String()}
+	} else {
+		domains = []string{host}
+	}
+	urls := []string{rawURL}
+	ips = append(ips, resolvedIPs...)
+	for _, ip := range resolvedIPs {
+		pinned := *u
+		pinned.Host = ip
+		if strings.Contains(ip, ":") {
+			pinned.Host = "[" + ip + "]"
+		}
+		if u.Port() != "" {
+			pinned.Host = net.JoinHostPort(ip, u.Port())
+		}
+		urls = append(urls, pinned.String())
+	}
+	blockRules := i.cachedAssetBlockRules()
+	var allowRules []db.AssetInterceptRule
+	if taskIDStr, _ := taskInfoFromCtx(ctx); taskIDStr != "" {
+		if tid, parseErr := strconv.ParseInt(taskIDStr, 10, 64); parseErr == nil && tid > 0 {
+			if tb, ta, splitErr := i.db.Assets().TaskInterceptRulesSplit(tid); splitErr == nil {
+				merged := make([]db.AssetInterceptRule, 0, len(blockRules)+len(tb))
+				merged = append(merged, blockRules...)
+				merged = append(merged, tb...)
+				blockRules = merged
+				allowRules = ta
+			}
+		}
+	}
+	dec := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, urls)
+	return dec.Allowed, dec.Reason
+}
+
 // EvaluateHTTPRequest enforces the outbound HTTP proxy risk gate (Layer 4).
 // It inspects live HTTP requests before they leave the proxy so dynamically
 // constructed URLs or scripts that read endpoints from files cannot bypass
 // static tool-input checks.
-func (i *Interceptor) EvaluateHTTPRequest(ctx context.Context, method, rawURL string) (allowed bool, statusCode int, reason string) {
+func (i *Interceptor) EvaluateHTTPRequest(ctx context.Context, method, rawURL string, resolvedIPs ...string) (allowed bool, statusCode int, reason string) {
+	// Scope/blacklist enforcement always runs before outbound proxy forwarding,
+	// regardless of whether LLM risk-judge HTTP gate is toggled.
+	if ok, blockReason := i.checkProxyAssetIntercept(ctx, rawURL, resolvedIPs...); !ok {
+		payload, _ := json.Marshal(map[string]any{"method": method, "url": rawURL})
+		msg := "[资产禁测边界拦截] " + blockReason
+		i.Log(ctx, 0, Decision{Action: "deny", RuleName: "asset_intercept", Message: msg}, "http_proxy", payload, "denied")
+		return false, 403, msg
+	}
 	cfg, cfgErr := i.LoadJudgeConfig()
 	if cfgErr == nil && !cfg.HTTPGateEnabled {
 		return true, 0, ""

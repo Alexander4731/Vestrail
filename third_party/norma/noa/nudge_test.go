@@ -27,7 +27,7 @@ func nudgeAt(t *testing.T, tokenCount, t1Tokens int, mutate func(*CompressionSta
 
 func TestResolveAdaptiveGrowth(t *testing.T) {
 	n := DefaultConfig(200000).Nudge
-	// min(50000, max(50000, round(200000*0.05)=10000)) = 50000
+	// Large windows retain the existing cadence; smaller windows scale the floor.
 	if got := resolveAdaptiveGrowth(200000, n); got != 50000 {
 		t.Fatalf("adaptive growth for a 200k window = %d, want 50000", got)
 	}
@@ -47,11 +47,11 @@ func TestGrowthFloor(t *testing.T) {
 // Below the cadence gate the nudge stays quiet, however much is compressible.
 func TestNudgeHoldsBelowCadence(t *testing.T) {
 	d := nudgeAt(t, 100000, 60000, func(st *CompressionState, _ *Config) {
-		st.Nudge.LastNudgeShownTokens = 95000 // grew only 5000
-		st.Nudge.LastPerMessageNudgeTokens = 95000
+		st.Nudge.LastNudgeShownTokens = 99000 // grew only 1000
+		st.Nudge.LastPerMessageNudgeTokens = 99000
 	})
 	if d.ShouldInject {
-		t.Fatalf("injected despite growing only 5000 of 22500: %s", d.Reason)
+		t.Fatalf("injected despite growing only 1000 of 4500: %s", d.Reason)
 	}
 	if !strings.Contains(d.Reason, "below cadence") {
 		t.Fatalf("reason = %q, want it to name the cadence gate", d.Reason)

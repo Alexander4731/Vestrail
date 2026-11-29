@@ -35,7 +35,7 @@ func TestHTTPGateBlocksHighRiskBeforeUpstreamDial(t *testing.T) {
 	}
 	defer tr.Close()
 
-	tr.SetHTTPGate(func(ctx context.Context, method, rawURL string) (bool, int, string) {
+	tr.SetHTTPGate(func(ctx context.Context, method, rawURL string, resolvedIPs ...string) (bool, int, string) {
 		if strings.Contains(rawURL, "restoreFactorySettings") {
 			return false, http.StatusForbidden, "blocked factory reset"
 		}

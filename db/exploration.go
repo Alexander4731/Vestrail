@@ -1811,7 +1811,7 @@ func scanTrace(rows *sql.Rows) ([]Activity, error) {
 	return out, rows.Err()
 }
 
-const traceCols = `id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), is_error, COALESCE(summary,'')`
+const traceCols = `id, node_id, COALESCE(worker,'') AS worker, COALESCE(kind,'') AS kind, COALESCE(tool,'') AS tool, is_error, COALESCE(summary,'') AS summary`
 
 // ActivityTrace lists one work's steps (by intent/node id) for the trace tools:
 // summaries only (detail is lazy — fetch via ActivityByIDs). thinking/usage rows

@@ -40,6 +40,8 @@ type QueryInput struct {
 	// cancelling ctx, which cuts an in-flight stream/tool (0 = off).
 	MaxTurns       int
 	MaxDuration    time.Duration
+	MaxFreshTokens int64 // 0 = off; bounds cumulative fresh token spend for this run
+	LiveLimitsFunc func() LiveLimits
 	SettleDuration time.Duration // bounded wall-clock window for settlement after MaxDuration/MaxTurns (0 = inherit ctx)
 	MaxConcurrency int
 	// NonStreaming makes each model call a single non-streaming request (via
@@ -107,6 +109,21 @@ type QueryInput struct {
 	// findings instead of ending abruptly. The run still finishes with the budget's
 	// reason (ReasonMaxTurns/ReasonTimeout), never ReasonCompleted. Nil = off.
 	Settlement *Settlement
+}
+
+// LiveLimits allows hosts to hot-update turn, duration, and token caps mid-run
+// without restarting in-flight sessions. Checked at every turn boundary.
+type LiveLimits struct {
+	MaxTurns       int
+	MaxDuration    time.Duration
+	Deadline       time.Time // absolute exploration deadline; zero = no absolute cap
+	MaxFreshTokens int64
+}
+
+func freshUsageTokens(u llm.Usage) int64 {
+	in := max(0, u.InputTokens)
+	cr := min(in, max(0, u.CacheReadTokens))
+	return int64(in-cr) + int64(max(0, u.OutputTokens))
 }
 
 // Settlement configures the wrap-up phase that runs when a budget is hit.
@@ -232,14 +249,16 @@ type loop struct {
 	// stays on ctx — streams are never cut mid-flight). Derived from ctx, so a parent
 	// cancellation (pause/kill/shutdown) still cancels it. Swapped to ctx once the
 	// wrap-up phase begins, so settlement tools run live, bounded only by settleMaxTurns.
-	toolCtx    context.Context
-	exploreCtx context.Context
-	settleCtx  context.Context
-	stopSettle context.CancelFunc
-	in         QueryInput
-	deps       QueryDeps
-	yield      func(Event, error) bool
-	sem        chan struct{} // bounds concurrent tool execution
+	toolCtx         context.Context
+	exploreCtx      context.Context
+	stopExplore     context.CancelFunc
+	exploreDeadline time.Time
+	settleCtx       context.Context
+	stopSettle      context.CancelFunc
+	in              QueryInput
+	deps            QueryDeps
+	yield           func(Event, error) bool
+	sem             chan struct{} // bounds concurrent tool execution
 
 	messages        []llm.Message
 	usage           llm.Usage
@@ -405,8 +424,53 @@ func (l *loop) initSettleCtx() {
 	l.toolCtx = l.settleCtx
 }
 
+func (l *loop) refreshExploreCtx() {
+	if l.settling {
+		return
+	}
+	lim := l.effectiveLimits()
+	if l.in.LiveLimitsFunc != nil {
+		if l.exploreCtx == nil {
+			l.exploreCtx, l.stopExplore = WithLiveDeadline(l.ctx, func() time.Time {
+				return l.in.LiveLimitsFunc().explorationDeadline(l.startTime)
+			})
+		}
+		l.toolCtx = l.exploreCtx
+		return
+	}
+	deadline := lim.explorationDeadline(l.startTime)
+	if deadline.IsZero() {
+		if l.stopExplore != nil {
+			l.stopExplore()
+			l.stopExplore = nil
+		}
+		l.exploreCtx = nil
+		l.exploreDeadline = time.Time{}
+		l.toolCtx = l.ctx
+		return
+	}
+	if l.in.LiveLimitsFunc == nil {
+		if phases, ok := l.ctx.Value(phaseDeadlinesKey{}).(phaseDeadlines); ok && !phases.explore.IsZero() && phases.explore.Before(deadline) {
+			deadline = phases.explore
+		}
+	}
+	if !l.exploreDeadline.IsZero() && deadline.Equal(l.exploreDeadline) {
+		return
+	}
+	if l.stopExplore != nil {
+		l.stopExplore()
+		l.stopExplore = nil
+	}
+	l.exploreDeadline = deadline
+	l.exploreCtx, l.stopExplore = context.WithDeadline(l.ctx, deadline)
+	l.toolCtx = l.exploreCtx
+}
+
 func (l *loop) run() {
 	defer func() {
+		if l.stopExplore != nil {
+			l.stopExplore()
+		}
 		if l.stopSettle != nil {
 			l.stopSettle()
 		}
@@ -425,21 +489,15 @@ func (l *loop) run() {
 	l.startTime = time.Now() // wall-clock baseline for MaxDuration
 	// exploreCtx carries the MaxDuration deadline for both in-flight tools AND
 	// exploration model calls so a slow model stream cannot overrun the soft budget
-	// and starve the settlement phase. On interrupt the loop switches to a live
-	// settleCtx (bounded by SettleDuration) to checkpoint findings cleanly.
+	// and starve the settlement phase. Re-evaluated via refreshExploreCtx at each
+	// turn boundary so LiveLimitsFunc duration edits take effect dynamically.
 	l.toolCtx = l.ctx
-	if l.in.MaxDuration > 0 {
-		var stopExplore context.CancelFunc
-		deadline := l.startTime.Add(l.in.MaxDuration)
-		if phases, ok := l.ctx.Value(phaseDeadlinesKey{}).(phaseDeadlines); ok && !phases.explore.IsZero() && phases.explore.Before(deadline) {
-			deadline = phases.explore
-		}
-		l.exploreCtx, stopExplore = context.WithDeadline(l.ctx, deadline)
-		defer stopExplore()
-		l.toolCtx = l.exploreCtx
-	}
+	l.refreshExploreCtx()
 	iterations := 0
 	for {
+		if !l.settling {
+			l.refreshExploreCtx()
+		}
 		if l.ctx.Err() != nil {
 			l.finish(ReasonAbortedStreaming, l.ctx.Err(), "")
 			return
@@ -680,13 +738,20 @@ func (l *loop) run() {
 		}
 		// Primary budgets are checked HERE, at the turn boundary — never mid-stream —
 		// so a turn is not aborted in flight (that would surface as an abort/error).
-		// On hit, optionally run the wrap-up phase before finishing.
+		// LiveLimitsFunc is queried dynamically so mid-run operator edits take effect
+		// on the very next turn boundary without restarting the session.
+		lim := l.effectiveLimits()
 		nextTurn := l.turnCount + 1
-		hitTurns := l.in.MaxTurns > 0 && nextTurn > l.in.MaxTurns
-		hitTime := l.in.MaxDuration > 0 && time.Since(l.startTime) >= l.in.MaxDuration
-		if hitTurns || hitTime {
+		hitTurns := lim.MaxTurns > 0 && nextTurn > lim.MaxTurns
+		deadline := lim.explorationDeadline(l.startTime)
+		hitTime := !deadline.IsZero() && !time.Now().Before(deadline)
+		hitTokens := lim.MaxFreshTokens > 0 && freshUsageTokens(l.usage) >= lim.MaxFreshTokens
+		if hitTurns || hitTime || hitTokens {
 			reason := ReasonMaxTurns
-			if hitTime && !hitTurns {
+			switch {
+			case hitTokens && !hitTurns && !hitTime:
+				reason = ReasonTokenBudget
+			case hitTime && !hitTurns:
 				reason = ReasonTimeout
 			}
 			if l.beginSettlement(reason, &schemas) {
@@ -699,6 +764,17 @@ func (l *loop) run() {
 		}
 		l.turnCount = nextTurn
 		l.lastContinue = ContinueNextTurn
+	}
+}
+
+func (l *loop) effectiveLimits() LiveLimits {
+	if l.in.LiveLimitsFunc != nil {
+		return l.in.LiveLimitsFunc()
+	}
+	return LiveLimits{
+		MaxTurns:       l.in.MaxTurns,
+		MaxDuration:    l.in.MaxDuration,
+		MaxFreshTokens: l.in.MaxFreshTokens,
 	}
 }
 

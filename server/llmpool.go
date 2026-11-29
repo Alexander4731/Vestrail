@@ -39,6 +39,23 @@ func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
 		go func() { _ = pg.ClearLLMHealth(id) }()
 	}
 	reg := llmpool.NewRegistry(persist, forget)
+	reg.SetSlotPersistence(func(key llmpool.SlotKey, st llmpool.State) {
+		h := db.LLMSlotHealth{
+			ProfileID: key.ProfileID, Model: key.Model,
+			Fails: st.Fails, Trips: st.Trips, LastError: st.LastError,
+		}
+		if !st.OpenUntil.IsZero() {
+			t := st.OpenUntil
+			h.OpenUntil = &t
+		}
+		go func() {
+			if err := pg.SaveLLMSlotHealth(h); err != nil {
+				log.Printf("[llmpool] 槽位熔断状态落库失败: %v", err)
+			}
+		}()
+	}, func(key llmpool.SlotKey) {
+		go func() { _ = pg.ClearLLMSlotHealth(key.ProfileID, key.Model) }()
+	})
 	// Restore only windows that haven't expired (LoadLLMHealth filters), so a
 	// profile that finished cooling while we were down comes back healthy.
 	if rows, err := pg.LoadLLMHealth(); err == nil {
@@ -51,40 +68,71 @@ func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
 			log.Printf("[llmpool] 恢复熔断状态: 配置 #%d 冷却至 %s", h.ProfileID, st.OpenUntil.Format(time.RFC3339))
 		}
 	}
+	if slotRows, err := pg.LoadLLMSlotHealth(); err == nil {
+		for _, h := range slotRows {
+			st := llmpool.State{Fails: h.Fails, Trips: h.Trips, LastError: h.LastError, LastAt: h.LastAt}
+			if h.OpenUntil != nil {
+				st.OpenUntil = *h.OpenUntil
+			}
+			reg.RestoreSlot(llmpool.SlotKey{ProfileID: h.ProfileID, Model: h.Model}, st)
+		}
+	}
 	return reg
 }
 
-// poolMember builds one chain member from a profile, reusing the per-profile
-// provider cache so every agent pointing at the same profile shares one provider
-// (hence one rate limiter). Returns nil when the profile can't be built.
-func (s *Server) poolMember(p *db.LLMProfile, rank int) *llmpool.Member {
-	prov, cfg, ok := s.providerForProfile(p.ID)
-	if !ok {
+// poolMembers builds all enabled model-slot members for a profile, reusing the
+// per-slot provider cache so every slot in the same channel shares one rate limiter.
+func (s *Server) poolMembers(p *db.LLMProfile, baseRank int, roleKey string, fastFail bool) []*llmpool.Member {
+	if p == nil {
 		return nil
 	}
-	return &llmpool.Member{
-		ID: p.ID, Name: p.Name, Model: p.Model, Format: p.Format,
-		Priority: p.Priority, Active: p.IsDefault, Rank: rank,
-		WindowTokens: cfg.CompactionWindow(), Prov: prov,
+	enabled := p.EnabledModels(roleKey)
+	if len(enabled) == 0 {
+		return nil
 	}
+	out := make([]*llmpool.Member, 0, len(enabled))
+	for i := range enabled {
+		slot := enabled[i]
+		prov, cfg, ok := s.providerForProfileSlot(p, &slot, fastFail)
+		if !ok {
+			continue
+		}
+		// Keep intra-channel model order deterministic while preserving equal-rank
+		// rotation across distinct duplicate-priority profiles when len(enabled)==1.
+		rank := baseRank
+		if baseRank == llmpool.RankActive {
+			rank = llmpool.RankActive - i
+		}
+		out = append(out, &llmpool.Member{
+			ID: p.ID, Name: p.Name, Model: cfg.Model, Format: p.Format,
+			Priority: p.Priority, Active: p.IsDefault, Rank: rank,
+			WindowTokens: cfg.CompactionWindow(), OmitThoughtSignatures: p.OmitThoughtSignatures,
+			Prov: prov,
+		})
+	}
+	return out
 }
 
-// poolChain reads the failover chain from the DB. headID/headProv/headCfg describe
-// the member that must lead the chain — the globally active profile on the normal
-// path, or an explicitly bound one when bound-profile fallback is on. The head is
-// passed in (rather than resolved through the cache) so applyLLM's already-built
-// provider is reused instead of duplicated.
-//
-// Returns nil when failover is off or the chain has fewer than two usable members
-// — callers then use the bare provider, which is byte-for-byte the old behavior.
+// poolChain reads the failover chain from the DB. Even when cross-profile LLMPoolEnabled
+// is false, if headID itself has 2+ enabled models in its channel, an intra-channel
+// Pool over those enabled models is returned so Model A -> Model B works out of the box.
 func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Config) *llmpool.Pool {
-	if s.m == nil || s.m.pg == nil || !s.m.LLMPoolEnabled() {
+	return s.poolChainForRole(headID, "", headProv, headCfg)
+}
+
+func (s *Server) poolChainForRole(headID int64, roleKey string, _ llm.Provider, _ agent.Config) *llmpool.Pool {
+	if s.m == nil || s.m.pg == nil {
 		return nil
 	}
-	profs, err := s.m.pg.PoolProfiles()
-	if err != nil {
-		log.Printf("[llmpool] 读取轮询链失败: %v", err)
-		return nil
+	crossProfile := s.m.LLMPoolEnabled()
+	var profs []*db.LLMProfile
+	if crossProfile {
+		var err error
+		profs, err = s.m.pg.PoolProfiles()
+		if err != nil {
+			log.Printf("[llmpool] 读取轮询链失败: %v", err)
+			return nil
+		}
 	}
 	var head *db.LLMProfile
 	for _, p := range profs {
@@ -93,34 +141,40 @@ func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Co
 			break
 		}
 	}
-	if head == nil { // head excluded from the chain (bound + pool_exclude) — still leads
+	if head == nil {
 		if p, err := s.m.pg.ProfileByID(headID); err == nil && p != nil {
 			head = p
 		} else {
 			return nil
 		}
 	}
-	members := []*llmpool.Member{{
-		ID: head.ID, Name: head.Name, Model: head.Model, Format: head.Format,
-		Priority: head.Priority, Active: head.IsDefault, Rank: llmpool.RankActive,
-		WindowTokens: headCfg.CompactionWindow(), Prov: headProv,
-	}}
-	for _, p := range profs {
-		if p.ID == headID {
-			continue
+	totalCandidates := len(head.EnabledModels(roleKey))
+	if crossProfile {
+		for _, p := range profs {
+			if p.ID != headID {
+				totalCandidates += len(p.EnabledModels(roleKey))
+			}
 		}
-		// The globally active profile outranks the others when it isn't the head
-		// (bound-fallback chains), so it stays the first fallback tried.
-		rank := p.Priority
-		if p.IsDefault {
-			rank = llmpool.RankActive - 1
-		}
-		if m := s.poolMember(p, rank); m != nil {
-			members = append(members, m)
+	}
+	if totalCandidates < 2 {
+		return nil
+	}
+	members := s.poolMembers(head, llmpool.RankActive, roleKey, true)
+	if crossProfile {
+		for _, p := range profs {
+			if p.ID == headID {
+				continue
+			}
+			// Keep headroom below head's intra-channel slots (up to 64 models).
+			rank := p.Priority
+			if p.IsDefault {
+				rank = llmpool.RankActive - 100
+			}
+			members = append(members, s.poolMembers(p, rank, roleKey, true)...)
 		}
 	}
 	if len(members) < 2 {
-		return nil // nothing to fail over to
+		return nil
 	}
 	return llmpool.New(members, s.llmHealth)
 }
@@ -154,6 +208,19 @@ func (s *Server) poolForBinding(id int64, prov llm.Provider, cfg agent.Config) l
 	return prov
 }
 
+// LLMSlotStatus reports per-model slot health inside a channel profile.
+type LLMSlotStatus struct {
+	Model        string `json:"model"`
+	Enabled      bool   `json:"enabled"`
+	RoleTier     string `json:"role_tier,omitempty"`
+	State        string `json:"state"` // "ok" | "degraded" | "tripped" | "disabled"
+	Fails        int    `json:"fails"`
+	Trips        int    `json:"trips"`
+	CooldownSecs int    `json:"cooldown_secs"`
+	LastError    string `json:"last_error,omitempty"`
+	LastAt       string `json:"last_at,omitempty"`
+}
+
 // LLMPoolMemberStatus is one chain entry as shown in the UI.
 type LLMPoolMemberStatus struct {
 	ProfileID string `json:"profile_id"`
@@ -164,17 +231,17 @@ type LLMPoolMemberStatus struct {
 	Active    bool   `json:"active"`   // is the globally-activated profile
 	Excluded  bool   `json:"excluded"` // pool_exclude — not a failover target
 	// Health: state is "ok" | "degraded" (failing but not tripped) | "tripped".
-	State        string `json:"state"`
-	Fails        int    `json:"fails"`
-	Trips        int    `json:"trips"`
-	CooldownSecs int    `json:"cooldown_secs"` // remaining cooling-off seconds; 0 = none
-	LastError    string `json:"last_error,omitempty"`
-	LastAt       string `json:"last_at,omitempty"`
+	State        string          `json:"state"`
+	Fails        int             `json:"fails"`
+	Trips        int             `json:"trips"`
+	CooldownSecs int             `json:"cooldown_secs"` // remaining cooling-off seconds; 0 = none
+	LastError    string          `json:"last_error,omitempty"`
+	LastAt       string          `json:"last_at,omitempty"`
+	Slots        []LLMSlotStatus `json:"slots,omitempty"`
 }
 
 // llmPoolStatus reports the whole picture for the LLM page: whether failover is
-// on, the resolved chain order, and each profile's breaker state. Excluded
-// profiles are listed too (flagged), so the user can see why one isn't in line.
+// on, the resolved chain order, and each profile + model slot's breaker state.
 func (s *Server) llmPoolStatus() map[string]any {
 	out := map[string]any{
 		"enabled":       false,
@@ -191,13 +258,11 @@ func (s *Server) llmPoolStatus() map[string]any {
 	if err != nil {
 		return out
 	}
-	health := s.llmHealth.Snapshot()
+	slotHealth := s.llmHealth.SlotSnapshot()
 	now := time.Now()
-	// Chain order: active first, then priority DESC / id ASC — the same ordering
-	// PoolProfiles applies, recomputed here so excluded ones can be shown in place.
 	chain := make([]LLMPoolMemberStatus, 0, len(all))
 	for _, p := range all {
-		st := health[p.ID]
+		st := slotHealth[llmpool.SlotKey{ProfileID: p.ID}]
 		m := LLMPoolMemberStatus{
 			ProfileID: i64s(p.ID), Name: p.Name, Model: p.Model, Format: p.Format,
 			Priority: p.Priority, Active: p.IsDefault, Excluded: p.PoolExclude,
@@ -212,6 +277,29 @@ func (s *Server) llmPoolStatus() map[string]any {
 		}
 		if !st.LastAt.IsZero() {
 			m.LastAt = st.LastAt.Format(time.RFC3339)
+		}
+		_, models := db.NormalizeChannelModels(p.Model, p.Models)
+		for _, cm := range models {
+			sst := slotHealth[llmpool.SlotKey{ProfileID: p.ID, Model: cm.Model}]
+			ss := LLMSlotStatus{
+				Model: cm.Model, Enabled: cm.Enabled, RoleTier: cm.RoleTier,
+				State: "ok", Fails: sst.Fails, Trips: sst.Trips, LastError: sst.LastError,
+			}
+			if !cm.Enabled {
+				ss.State = "disabled"
+			} else if m.State == "tripped" {
+				ss.State = "tripped"
+				ss.CooldownSecs = m.CooldownSecs
+			} else if sst.Open() {
+				ss.State = "tripped"
+				ss.CooldownSecs = int(sst.OpenUntil.Sub(now).Seconds()) + 1
+			} else if sst.Fails > 0 {
+				ss.State = "degraded"
+			}
+			if !sst.LastAt.IsZero() {
+				ss.LastAt = sst.LastAt.Format(time.RFC3339)
+			}
+			m.Slots = append(m.Slots, ss)
 		}
 		chain = append(chain, m)
 	}

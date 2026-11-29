@@ -30,6 +30,7 @@ const (
 // BudgetPlan splits a run's wall-clock budget into an exploration window,
 // a bounded settlement window, and a final hard backstop buffer.
 type BudgetPlan struct {
+	ComputedAt    time.Time     // origin for task-clamped durations
 	Total         time.Duration // 0 = unlimited
 	Explore       time.Duration // soft explore deadline; 0 = unlimited
 	SettleReserve time.Duration // bounded wrap-up window after explore ends
@@ -41,6 +42,75 @@ type BudgetPlan struct {
 type BudgetPolicy struct {
 	SettleSeconds     int  `json:"settle_seconds"`
 	HardBufferSeconds *int `json:"hard_buffer_seconds"`
+}
+
+// FreshTokens computes actual non-cached ("实际消耗口径") token spend:
+//
+//	max(0, input - min(input, max(0, cacheRead))) + max(0, output)
+//
+// Normalized provider InputTokens already includes both cache reads and cache
+// creation. Cache creation is therefore counted once without adding it again.
+func FreshTokens(input, output, cacheRead, cacheWrite int) int64 {
+	in := max(0, input)
+	cr := min(in, max(0, cacheRead))
+	freshIn := in - cr
+	return int64(freshIn) + int64(max(0, output))
+}
+
+// TaskBudgetOverrides stores per-task budget overrides persisted in tasks.budget_overrides.
+// Pointer semantics:
+//   - nil   = inherit from role/global default
+//   - 0     = explicitly unlimited (where 0 means unlimited)
+//   - > 0   = explicit hard cap
+type TaskBudgetOverrides struct {
+	MaxWorkers          *int   `json:"max_workers,omitempty"`
+	TaskTokenBudget     *int64 `json:"task_token_budget,omitempty"`
+	WorkerTokenBudget   *int64 `json:"worker_token_budget,omitempty"`
+	WorkerMaxTurns      *int   `json:"worker_max_turns,omitempty"`
+	WorkerMaxToolCalls  *int   `json:"worker_max_tool_calls,omitempty"`
+	WorkerRunSeconds    *int   `json:"worker_run_seconds,omitempty"`
+	PlannerMaxTurns     *int   `json:"planner_max_turns,omitempty"`
+	PlannerRunSeconds   *int   `json:"planner_run_seconds,omitempty"`
+	GoalsMaxTurns       *int   `json:"goals_max_turns,omitempty"`
+	TimeoutSeconds      *int   `json:"timeout_seconds,omitempty"`
+	IgnoreIntentToolCap *bool  `json:"ignore_intent_tool_cap,omitempty"`
+}
+
+func (o TaskBudgetOverrides) Clone() TaskBudgetOverrides {
+	cpInt := func(p *int) *int {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	cpInt64 := func(p *int64) *int64 {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	cpBool := func(p *bool) *bool {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	return TaskBudgetOverrides{
+		MaxWorkers:          cpInt(o.MaxWorkers),
+		TaskTokenBudget:     cpInt64(o.TaskTokenBudget),
+		WorkerTokenBudget:   cpInt64(o.WorkerTokenBudget),
+		WorkerMaxTurns:      cpInt(o.WorkerMaxTurns),
+		WorkerMaxToolCalls:  cpInt(o.WorkerMaxToolCalls),
+		WorkerRunSeconds:    cpInt(o.WorkerRunSeconds),
+		PlannerMaxTurns:     cpInt(o.PlannerMaxTurns),
+		PlannerRunSeconds:   cpInt(o.PlannerRunSeconds),
+		GoalsMaxTurns:       cpInt(o.GoalsMaxTurns),
+		TimeoutSeconds:      cpInt(o.TimeoutSeconds),
+		IgnoreIntentToolCap: cpBool(o.IgnoreIntentToolCap),
+	}
 }
 
 // ComputeBudgetPlan derives a unified two-phase budget for Worker, Planner,
@@ -107,12 +177,29 @@ func ComputeBudgetPlanWithPolicy(ownSeconds int, taskDeadlineUnix int64, now tim
 		}
 	}
 	return BudgetPlan{
+		ComputedAt:    now,
 		Total:         total,
 		Explore:       total - reserve,
 		SettleReserve: reserve,
 		HardBuffer:    hard,
 		ClampedByTask: clamped,
 	}
+}
+
+// Deadlines preserves the origin of each duration: role budgets start with the
+// run, whereas task-clamped durations are measured from the snapshot's time.
+func (p BudgetPlan) Deadlines(runStart time.Time) (explore, settle, hard time.Time) {
+	if p.TaskExpired {
+		return runStart, runStart, runStart
+	}
+	if p.Total <= 0 {
+		return
+	}
+	origin := runStart
+	if p.ClampedByTask && !p.ComputedAt.IsZero() {
+		origin = p.ComputedAt
+	}
+	return origin.Add(p.Explore), origin.Add(p.Total), origin.Add(p.HardDuration())
 }
 
 // HardDuration returns the total duration until the hard backstop fires.

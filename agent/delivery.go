@@ -201,26 +201,173 @@ func (t *ToolSet) noteEvidenceRead(ctx context.Context, ids []int64) {
 	})
 }
 
-func (t *ToolSet) finishWork() actool.CoreTool {
-	return t.writeExpTool("finish_work", "提交本意图的明确交付回执。完成用 complete；已有部分结果用 partial_checkpoint；前提不成立用 precondition_blocked；尚未完成交回用 handed_back。checkpoint 允许零新事实；引用有效证据、已登记资产或核验后的产物。", obj(map[string]any{
-		"delivery_status": str("complete | partial_checkpoint | precondition_blocked | handed_back"),
-		"summary":         str("本次交付及未完成部分的简短说明"),
-		"evidence_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "支撑交付的 fact/finding 节点；省略时采用本次写回的证据"},
-		"checkpoint":      map[string]any{"type": "object", "description": "{completed_scope,remaining_scope,next_action,valid_artifacts,invalid_artifacts}"},
-	}, "delivery_status", "summary"), func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
-		var req struct {
-			Status      kernel.DeliveryStatus `json:"delivery_status"`
-			Summary     string                `json:"summary"`
-			EvidenceIDs []int64               `json:"evidence_ids"`
-			Checkpoint  *kernel.Checkpoint    `json:"checkpoint"`
+const finishWorkExampleJSON = `{"delivery_status":"partial_checkpoint","summary":"已完成指纹与基础注入探测，剩余鉴权后接口待测","checkpoint":{"completed_scope":"/api/public/*","remaining_scope":"/api/admin/*","next_action":"获取有效会话后重放管理接口","valid_artifacts":[{"path":"cmd-output/probe.txt","provenance":"target_response"}]}}`
+
+type finishWorkInput struct {
+	Status      kernel.DeliveryStatus
+	Summary     string
+	EvidenceIDs []int64
+	Checkpoint  *kernel.Checkpoint
+}
+
+func decodeFinishWorkRequest(raw json.RawMessage) (finishWorkInput, string) {
+	var out finishWorkInput
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return out, "必须提供交付状态(delivery_status)和简短说明(summary)；示例: " + finishWorkExampleJSON
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil || top == nil {
+		return out, fmt.Sprintf("finish_work 参数必须是合法 JSON 对象 (%v)；示例: %s", err, finishWorkExampleJSON)
+	}
+	if rawStatus, ok := top["delivery_status"]; ok && !isNullJSON(rawStatus) {
+		var s string
+		if err := json.Unmarshal(rawStatus, &s); err != nil {
+			return out, fmt.Sprintf("delivery_status: 期望字符串 (complete | partial_checkpoint | precondition_blocked | handed_back)，收到 %s", previewJSONToken(rawStatus))
 		}
-		if err := json.Unmarshal(raw, &req); err != nil || strings.TrimSpace(req.Summary) == "" {
-			return actool.Errorf("必须提供交付状态和简短说明"), nil
+		out.Status = kernel.DeliveryStatus(strings.TrimSpace(s))
+	}
+	if rawSummary, ok := top["summary"]; ok && !isNullJSON(rawSummary) {
+		if err := json.Unmarshal(rawSummary, &out.Summary); err != nil {
+			return out, fmt.Sprintf("summary: 期望字符串，收到 %s", previewJSONToken(rawSummary))
+		}
+	}
+	if strings.TrimSpace(string(out.Status)) == "" || strings.TrimSpace(out.Summary) == "" {
+		return out, "必须提供非空的 delivery_status 和 summary"
+	}
+	if rawEv, ok := top["evidence_ids"]; ok && !isNullJSON(rawEv) {
+		var items []json.RawMessage
+		if err := json.Unmarshal(rawEv, &items); err != nil {
+			return out, fmt.Sprintf("evidence_ids: 期望整数数组(如 [12, 15])，收到 %s", previewJSONToken(rawEv))
+		}
+		out.EvidenceIDs = make([]int64, 0, len(items))
+		for i, item := range items {
+			id := pid(item)
+			if id <= 0 {
+				return out, fmt.Sprintf("evidence_ids[%d]: 期望正整数节点 ID，收到 %s", i, previewJSONToken(item))
+			}
+			out.EvidenceIDs = append(out.EvidenceIDs, id)
+		}
+	}
+	if rawCP, ok := top["checkpoint"]; ok && !isNullJSON(rawCP) {
+		var cpMap map[string]json.RawMessage
+		if err := json.Unmarshal(rawCP, &cpMap); err != nil || cpMap == nil {
+			return out, fmt.Sprintf("checkpoint: 期望 JSON 对象 {completed_scope, remaining_scope, next_action, valid_artifacts, invalid_artifacts}，收到 %s；示例: %s", previewJSONToken(rawCP), finishWorkExampleJSON)
+		}
+		cp := &kernel.Checkpoint{}
+		for _, field := range []struct {
+			name string
+			dst  *string
+		}{
+			{"completed_scope", &cp.CompletedScope},
+			{"remaining_scope", &cp.RemainingScope},
+			{"next_action", &cp.NextAction},
+		} {
+			if rawVal, exists := cpMap[field.name]; exists && !isNullJSON(rawVal) {
+				if err := json.Unmarshal(rawVal, field.dst); err != nil {
+					return out, fmt.Sprintf("checkpoint.%s: 期望字符串，收到 %s（请将列表合并为一段简要字符串说明）", field.name, previewJSONToken(rawVal))
+				}
+			}
+		}
+		if rawValid, exists := cpMap["valid_artifacts"]; exists && !isNullJSON(rawValid) {
+			var items []json.RawMessage
+			if err := json.Unmarshal(rawValid, &items); err != nil {
+				return out, fmt.Sprintf("checkpoint.valid_artifacts: 期望数组 [{\"path\":\"...\"}]，收到 %s；示例: %s", previewJSONToken(rawValid), finishWorkExampleJSON)
+			}
+			cp.ValidArtifacts = make([]kernel.ArtifactRef, 0, len(items))
+			for i, item := range items {
+				var pathStr string
+				if err := json.Unmarshal(item, &pathStr); err == nil {
+					pathStr = strings.TrimSpace(pathStr)
+					if pathStr == "" {
+						return out, fmt.Sprintf("checkpoint.valid_artifacts[%d]: 路径字符串不能为空", i)
+					}
+					cp.ValidArtifacts = append(cp.ValidArtifacts, kernel.ArtifactRef{Path: pathStr})
+					continue
+				}
+				var ref kernel.ArtifactRef
+				if err := json.Unmarshal(item, &ref); err != nil {
+					return out, fmt.Sprintf("checkpoint.valid_artifacts[%d]: 期望对象 {\"path\":\"...\",\"provenance\":\"...\"}，解析失败 (%v)；示例: %s", i, err, finishWorkExampleJSON)
+				}
+				if strings.TrimSpace(ref.Path) == "" {
+					return out, fmt.Sprintf("checkpoint.valid_artifacts[%d].path: 必填文件路径不能为空", i)
+				}
+				cp.ValidArtifacts = append(cp.ValidArtifacts, ref)
+			}
+		}
+		if rawInvalid, exists := cpMap["invalid_artifacts"]; exists && !isNullJSON(rawInvalid) {
+			if err := json.Unmarshal(rawInvalid, &cp.InvalidArtifacts); err != nil {
+				return out, fmt.Sprintf("checkpoint.invalid_artifacts: 期望字符串路径数组 [\"...\"]，收到 %s", previewJSONToken(rawInvalid))
+			}
+		}
+		out.Checkpoint = cp
+	}
+	return out, ""
+}
+
+func isNullJSON(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	return len(t) == 0 || bytes.Equal(t, []byte("null"))
+}
+
+func previewJSONToken(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) > 80 {
+		return s[:80] + "…"
+	}
+	return s
+}
+
+func finishWorkCheckpointSchema() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "结构化断点交接对象（所有子字段可选，但 partial_checkpoint / handed_back 建议填写已完成与剩余范围及下一步）",
+		"properties": map[string]any{
+			"completed_scope": str("本轮已实际完成验证的范围说明（单字符串）"),
+			"remaining_scope": str("尚未完成、留待后续继续的范围说明（单字符串）"),
+			"next_action":     str("建议下一轮直接执行的最小具体动作（单字符串）"),
+			"valid_artifacts": map[string]any{
+				"type":        "array",
+				"description": "本轮产出的有效本地文件产物列表：推荐传含 path 的对象，解码层兼容旧版路径字符串",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path":       str("产物文件路径（相对于工作目录或绝对路径，必填）"),
+						"kind":       str("可选：产物类别，如 batch_log / script_output / capture"),
+						"provenance": str("可选：来源类别，如 target_response / source_code / tool_output"),
+						"digest":     str("可选：SHA256 摘要"),
+					},
+					"required": []string{"path"},
+				},
+			},
+			"invalid_artifacts": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "本轮作废或损坏的产物路径列表",
+			},
+		},
+	}
+}
+
+func (t *ToolSet) finishWork() actool.CoreTool {
+	return t.writeRawExpTool("finish_work", "提交本意图的明确交付回执。完成用 complete；已有部分结果用 partial_checkpoint；前提不成立用 precondition_blocked；尚未完成交回用 handed_back。checkpoint 允许零新事实；引用有效证据、已登记资产或核验后的产物。", obj(map[string]any{
+		"delivery_status": map[string]any{
+			"type":        "string",
+			"enum":        []string{"complete", "partial_checkpoint", "precondition_blocked", "handed_back"},
+			"description": "交付状态：complete(完成并有证据/产物) | partial_checkpoint(阶段性断点) | precondition_blocked(前提不满足) | handed_back(未完成交回)",
+		},
+		"summary":      str("本次交付结论及未完成部分的简短说明"),
+		"evidence_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "支撑交付的 fact/finding 节点 ID 整数数组；省略时采用本次写回的证据"},
+		"checkpoint":   finishWorkCheckpointSchema(),
+	}, "delivery_status", "summary"), func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
+		req, errMsg := decodeFinishWorkRequest(raw)
+		if errMsg != "" {
+			return actool.Errorf(errMsg), nil
 		}
 		switch req.Status {
 		case kernel.DeliveryComplete, kernel.DeliveryPartialCheckpoint, kernel.DeliveryPreconditionBlocked, kernel.DeliveryHandedBack:
 		default:
-			return actool.Errorf("未知交付状态"), nil
+			return actool.Errorf(fmt.Sprintf("未知交付状态 %q，可选值: complete | partial_checkpoint | precondition_blocked | handed_back", req.Status)), nil
 		}
 		written := t.Writes()
 		if req.Checkpoint == nil {

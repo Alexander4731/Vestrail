@@ -11,6 +11,7 @@ import (
 	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Alexander4731/Vestrail/kernel"
 	"github.com/Alexander4731/Vestrail/traffic"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // DTO/serialization layer: each handler emits EXACTLY the frontend's spec shapes
@@ -47,9 +48,13 @@ type TaskDTO struct {
 	CreatedUnix        int64              `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
 	CompletedAt        string             `json:"completed_at"`       // RFC3339 finish time (done/failed); "" if unfinished
 	CompletedUnix      int64              `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
-	LastActivity       int64              `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
-	Paused             bool               `json:"paused"`
-	Queued             bool               `json:"queued"`
+	LastActivity        int64              `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
+	Paused              bool               `json:"paused"`
+	PauseReason         string             `json:"pause_reason,omitempty"`
+	PlannerHealth       string             `json:"planner_health,omitempty"`
+	PlannerHealthReason string             `json:"planner_health_reason,omitempty"`
+	PlannerRetryAtUnix  int64              `json:"planner_retry_at_unix,omitempty"`
+	Queued              bool               `json:"queued"`
 	Tokens             TokenTotalDTO      `json:"tokens"` // whole-task token consumption
 	GoalsTotal         int                `json:"goals_total"`
 	GoalsMet           int                `json:"goals_met"`
@@ -60,10 +65,14 @@ type TaskDTO struct {
 	ActiveLLMProfileID *int64             `json:"active_llm_profile_id,omitempty"`
 	LLMFailoverState   string             `json:"llm_failover_state"`
 	LLMFailoverReason  string             `json:"llm_failover_reason,omitempty"`
-	SourceTaskIDs      []string           `json:"source_task_ids"`
-	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
-	CompanyIDs         []int64            `json:"company_ids"`
-	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
+	SourceTaskIDs       []string                   `json:"source_task_ids"`
+	ArchiveBlockedBy    string                     `json:"archive_blocked_by_task_id,omitempty"`
+	CompanyIDs          []int64                    `json:"company_ids"`
+	CoverageEnabled     bool                       `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
+	TimeoutSeconds      int                        `json:"timeout_seconds"`
+	BudgetOverrides     kernel.TaskBudgetOverrides `json:"budget_overrides,omitempty"`
+	EffectiveBudget     *EffectiveTaskBudgetDTO    `json:"effective_budget,omitempty"`
+	WorkerPool          *WorkerPoolStatusDTO       `json:"worker_pool,omitempty"`
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -128,6 +137,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		CompletedAt:        completedRFC(lifecycle.CompletedAt),
 		CompletedUnix:      lifecycle.CompletedAt,
 		Paused:             lifecycle.Paused,
+		PauseReason:        lifecycle.PauseReason,
 		Queued:             lifecycle.Queued,
 		LLMProfileID:       llmState.ProfileID,
 		LLMProfileIDs:      profileIDs,
@@ -137,6 +147,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:      sourceIDs,
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
+		TimeoutSeconds:     t.TimeoutSeconds,
+		BudgetOverrides:    t.BudgetOverridesSnapshot(),
 	}
 }
 
@@ -183,13 +195,30 @@ type IntentReceiptSummaryDTO struct {
 	RunSeq          int                    `json:"run_seq"`
 	DeliveryStatus  kernel.DeliveryStatus  `json:"delivery_status"`
 	TerminationCode kernel.TerminationCode `json:"termination_code"`
+	BudgetDimension string                 `json:"budget_dimension,omitempty"`
+	BudgetLimit     int64                  `json:"budget_limit,omitempty"`
+	BudgetUsed      int64                  `json:"budget_used,omitempty"`
+	BudgetSource    string                 `json:"budget_source,omitempty"`
+	HasCheckpoint   bool                   `json:"has_checkpoint,omitempty"`
 	HasNetGain      bool                   `json:"has_net_gain"`
 	ResearchGain    *kernel.ResearchGain   `json:"research_gain,omitempty"`
 	Checkpoint      *kernel.Checkpoint     `json:"checkpoint,omitempty"`
 }
 
 func intentReceiptSummaryDTO(record db.IntentRunReceipt) IntentReceiptSummaryDTO {
-	return IntentReceiptSummaryDTO{RunSeq: record.RunSeq, DeliveryStatus: record.Receipt.DeliveryStatus, TerminationCode: record.Receipt.TerminationCode, HasNetGain: record.HasNetGain, ResearchGain: record.Receipt.ResearchGain, Checkpoint: record.Receipt.Checkpoint}
+	return IntentReceiptSummaryDTO{
+		RunSeq:          record.RunSeq,
+		DeliveryStatus:  record.Receipt.DeliveryStatus,
+		TerminationCode: record.Receipt.TerminationCode,
+		BudgetDimension: record.Receipt.BudgetDimension,
+		BudgetLimit:     record.Receipt.BudgetLimit,
+		BudgetUsed:      record.Receipt.BudgetUsed,
+		BudgetSource:    record.Receipt.BudgetSource,
+		HasCheckpoint:   record.Receipt.HasCheckpoint || record.Receipt.Checkpoint != nil,
+		HasNetGain:      record.HasNetGain,
+		ResearchGain:    record.Receipt.ResearchGain,
+		Checkpoint:      record.Receipt.Checkpoint,
+	}
 }
 
 type TaskNodeDTO struct {
@@ -570,9 +599,11 @@ type AgentDTO struct {
 	MaxTurns    int    `json:"max_turns"`
 	RunSecs     int    `json:"run_seconds"`
 	kernel.BudgetPolicy
-	WebSearch        bool   `json:"web_search"`
-	InteractiveShell bool   `json:"interactive_shell"`
-	LLMProfileID     *int64 `json:"llm_profile_id"` // 绑定的 LLM 配置;null=跟随任务/全局
+	WebSearch                         bool   `json:"web_search"`
+	InteractiveShell                  bool   `json:"interactive_shell"`
+	InteractiveShellSupported         bool   `json:"interactive_shell_supported"`
+	InteractiveShellUnavailableReason string `json:"interactive_shell_unavailable_reason,omitempty"`
+	LLMProfileID                      *int64 `json:"llm_profile_id"` // 绑定的 LLM 配置;null=跟随任务/全局
 	// P3 触发后处理策略(仅自定义 agent 有意义)。
 	TriggerRunMode     string `json:"trigger_run_mode"`
 	TriggerMergeMode   string `json:"trigger_merge_mode"`
@@ -584,23 +615,30 @@ type AgentDTO struct {
 }
 
 func agentDTO(a *db.Agent) AgentDTO {
+	shellSupported := actool.InteractiveShellSupported() && a.Key != "planner" && a.Key != "goals"
+	shellReason := actool.InteractiveShellUnavailableReason()
+	if shellReason == "" && (a.Key == "planner" || a.Key == "goals") {
+		shellReason = "该编排角色不启用后台持久终端会话"
+	}
 	return AgentDTO{
-		ID:                 i64s(a.ID),
-		Key:                a.Key,
-		Name:               a.Name,
-		Description:        a.Description,
-		Role:               a.Role,
-		Builtin:            a.Builtin,
-		Enabled:            a.Enabled,
-		MaxTurns:           a.MaxTurns,
-		RunSecs:            a.RunSecs,
-		BudgetPolicy:       a.BudgetPolicy,
-		WebSearch:          a.WebSearch,
-		InteractiveShell:   a.InteractiveShell,
-		LLMProfileID:       a.LLMProfileID,
-		TriggerRunMode:     a.TriggerRunMode,
-		TriggerMergeMode:   a.TriggerMergeMode,
-		TriggerMaxParallel: a.TriggerMaxParallel,
+		ID:                                i64s(a.ID),
+		Key:                               a.Key,
+		Name:                              a.Name,
+		Description:                       a.Description,
+		Role:                              a.Role,
+		Builtin:                           a.Builtin,
+		Enabled:                           a.Enabled,
+		MaxTurns:                          a.MaxTurns,
+		RunSecs:                           a.RunSecs,
+		BudgetPolicy:                      a.BudgetPolicy,
+		WebSearch:                         a.WebSearch,
+		InteractiveShell:                  a.InteractiveShell,
+		InteractiveShellSupported:         shellSupported,
+		InteractiveShellUnavailableReason: shellReason,
+		LLMProfileID:                      a.LLMProfileID,
+		TriggerRunMode:                    a.TriggerRunMode,
+		TriggerMergeMode:                  a.TriggerMergeMode,
+		TriggerMaxParallel:                a.TriggerMaxParallel,
 	}
 }
 
@@ -618,10 +656,11 @@ type LLMProfileDTO struct {
 	ID              string  `json:"id"`
 	Name            string  `json:"name"`
 	Format          string  `json:"format"`
-	BaseURL         string  `json:"base_url,omitempty"`
-	Proxy           string  `json:"proxy,omitempty"`
-	Model           string  `json:"model"`
-	APIKeyHint      string  `json:"api_key_hint,omitempty"`
+	BaseURL         string             `json:"base_url,omitempty"`
+	Proxy           string             `json:"proxy,omitempty"`
+	Model           string             `json:"model"`
+	Models          []db.ChannelModel  `json:"models,omitempty"`
+	APIKeyHint      string             `json:"api_key_hint,omitempty"`
 	RatePerSecond   float64 `json:"rate_per_second"`
 	RatePerMinute   float64 `json:"rate_per_minute"`
 	ContextWindowK  int     `json:"context_window_k"`
@@ -658,6 +697,7 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		BaseURL:               p.BaseURL,
 		Proxy:                 p.Proxy,
 		Model:                 p.Model,
+		Models:                p.Models,
 		APIKeyHint:            p.APIKeyHint,
 		RatePerSecond:         p.RatePerSecond,
 		RatePerMinute:         p.RatePerMinute,

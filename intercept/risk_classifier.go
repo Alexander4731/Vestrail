@@ -122,7 +122,7 @@ func ClassifyRisk(toolName string, input []byte) RiskAssessment {
 
 	// R6: privileged batch write / state-mutating HTTP requests or system changes.
 	isHTTPWrite := reHTTPMutation.MatchString(sanitized)
-	if toolName == "http_proxy" {
+	if toolName == "http_proxy" || toolName == "auth_matrix_replay" || toolName == "http_diff_verify" {
 		var req struct {
 			Method string `json:"method"`
 		}

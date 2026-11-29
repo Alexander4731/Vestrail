@@ -135,6 +135,9 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS
           generate_release_notes: true
+          draft: false
+          prerelease: false
+          make_latest: true
 
   # ④ 多架构镜像 → 推 Docker Hub（复用 binaries 编好的 Linux 二进制，
   #    镜像里只装工具 + 放二进制；arm64 仅需模拟 apt 层，构建快很多）

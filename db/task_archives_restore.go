@@ -127,13 +127,13 @@ AND NOT EXISTS (
 			return err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE explorations SET description='',goal='',status='open' WHERE id=$1`, expID); err != nil {
+	if _, err := tx.Exec(`UPDATE explorations SET description='',goal='',status='open',planner_trigger_seq=0,planner_ack_seq=0,planner_pending='[]'::jsonb,planner_input_versions='{}'::jsonb WHERE id=$1`, expID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE tasks SET
  name='',category_id=NULL,description='',goal='',paused=true,queued=false,queued_at=NULL,queue_mode='',
  llm_profile_id=NULL,active_llm_profile_id=NULL,llm_chain_revision=llm_chain_revision+1,
- company_id=NULL,parent_ref=NULL,timeout_seconds=0,coverage_enabled=true,pinned_at=NULL,
+ company_id=NULL,parent_ref=NULL,timeout_seconds=0,coverage_enabled=true,budget_overrides='{}'::jsonb,pinned_at=NULL,
  first_run_at=NULL,deadline_at=NULL,archived_at=now(),deleted_at=now()
 WHERE id=$1`, taskID); err != nil {
 		return err
@@ -328,6 +328,10 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 func restoreExplorationStub(tx *sql.Tx, raw json.RawMessage, expID int64) error {
 	_, err := tx.Exec(`UPDATE explorations current SET
  description=archived.description,goal=archived.goal,status=archived.status,
+ planner_trigger_seq=COALESCE(archived.planner_trigger_seq,0),
+ planner_ack_seq=COALESCE(archived.planner_ack_seq,0),
+ planner_pending=COALESCE(archived.planner_pending,'[]'::jsonb),
+ planner_input_versions=COALESCE(archived.planner_input_versions,'{}'::jsonb),
  created_at=archived.created_at,updated_at=archived.updated_at
 FROM json_populate_record(NULL::explorations,$2::json) archived
 WHERE current.id=$1 AND archived.id=$1`, expID, string(firstArchiveRow(raw)))
@@ -345,7 +349,8 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
  llm_profile_id=archived.llm_profile_id,active_llm_profile_id=archived.active_llm_profile_id,
  llm_chain_revision=archived.llm_chain_revision,company_id=archived.company_id,parent_ref=archived.parent_ref,
  timeout_seconds=archived.timeout_seconds,plan_heartbeat_seconds=archived.plan_heartbeat_seconds,
- coverage_enabled=archived.coverage_enabled,pinned_at=archived.pinned_at,first_run_at=archived.first_run_at,
+ coverage_enabled=archived.coverage_enabled,budget_overrides=COALESCE(archived.budget_overrides,'{}'::jsonb),
+ pinned_at=archived.pinned_at,first_run_at=archived.first_run_at,
  deadline_at=CASE WHEN archived.paused AND $3>0 THEN now()+make_interval(secs=>$3::double precision)
                   ELSE archived.deadline_at END,
  deleted_at=NULL,archived_at=NULL,completed_at=archived.completed_at,
@@ -420,6 +425,28 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		for _, row := range rows {
 			if len(row[field]) == 0 || string(row[field]) == "null" {
 				row[field] = json.RawMessage(`{}`)
+			}
+		}
+		var err error
+		raw, err = json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+	}
+	if table == "llm_usage" && len(raw) > 0 {
+		var rows []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if len(row["budget_reserved"]) == 0 || string(bytes.TrimSpace(row["budget_reserved"])) == "null" {
+				row["budget_reserved"] = json.RawMessage(`0`)
+			}
+			if len(row["budget_estimated"]) == 0 || string(bytes.TrimSpace(row["budget_estimated"])) == "null" {
+				row["budget_estimated"] = json.RawMessage(`0`)
+			}
+			if len(row["budget_state"]) == 0 || string(bytes.TrimSpace(row["budget_state"])) == "null" || string(bytes.TrimSpace(row["budget_state"])) == `""` {
+				row["budget_state"] = json.RawMessage(`"reported"`)
 			}
 		}
 		var err error

@@ -19,6 +19,7 @@ import type {
   Audit,
   BatchCategoryItem,
   BatchControlItem,
+  ChannelModel,
   ChatAttachment,
   Collection,
   CommandRecord,
@@ -35,6 +36,7 @@ import type {
   DeleteTaskOptions,
   DeleteTaskResult,
   Edge,
+  EffectiveTaskBudget,
   EvidenceBodyPreview,
   ExplorationNodePage,
   ExplorationNodeQuery,
@@ -89,6 +91,7 @@ import type {
   TaskArchivePage,
   TaskAssetMutation,
   TaskAssetScopeMutation,
+  TaskBudgetOverrides,
   TaskCategory,
   TaskConstraint,
   TaskGoal,
@@ -256,6 +259,9 @@ export const api = {
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string, signal?: AbortSignal) => http<Task>(`/tasks/${encodeURIComponent(id)}`, { signal }),
+  taskBudget: (id: string) => get<EffectiveTaskBudget>(`/tasks/${encodeURIComponent(id)}/budget`),
+  patchTaskBudget: (id: string, patchPayload: TaskBudgetOverrides) =>
+    patch<EffectiveTaskBudget>(`/tasks/${encodeURIComponent(id)}/budget`, patchPayload),
   createTask: (input: {
     name?: string;
     categoryId?: number;
@@ -269,6 +275,7 @@ export const api = {
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
+    budgetOverrides?: TaskBudgetOverrides;
     interceptRules?: AssetInterceptRuleInput[];
   }) =>
     post<Task>("/tasks", {
@@ -284,6 +291,7 @@ export const api = {
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
+      ...(input.budgetOverrides ? { budget_overrides: input.budgetOverrides } : {}),
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
@@ -1010,6 +1018,7 @@ export const api = {
     name: string;
     format: string;
     model: string;
+    models?: ChannelModel[];
     base_url?: string;
     proxy?: string;
     api_key?: string; // blank on update keeps the existing key
@@ -1032,8 +1041,9 @@ export const api = {
   activateLLMProfile: (id: string) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
   // 轮询链的实际顺序 + 各配置的熔断状态。
   llmPool: () => get<LLMPoolStatus>("/llm/pool"),
-  // 清除熔断，让下一次调用立刻重试该配置；不传 id = 全部清除。
-  resetLLMPool: (id?: string) => post<LLMPoolStatus>("/llm/pool/reset", { id: id ? Number(id) : 0 }),
+  // 清除熔断，让下一次调用立刻重试该配置或该模型槽位；不传 id = 全部清除。
+  resetLLMPool: (id?: string, model?: string) =>
+    post<LLMPoolStatus>("/llm/pool/reset", { id: id ? Number(id) : 0, ...(model ? { model } : {}) }),
   // 全局重试策略（五层各自的次数+间隔）。全 0 = 全部走内置默认。
   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),

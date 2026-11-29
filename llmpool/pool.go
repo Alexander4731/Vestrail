@@ -2,6 +2,7 @@ package llmpool
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -31,8 +33,9 @@ type Member struct {
 	Rank int
 	// WindowTokens is the profile's context window in tokens. A member whose
 	// window can't hold the request is skipped rather than made to fail on it.
-	WindowTokens int
-	Prov         llm.Provider
+	WindowTokens          int
+	OmitThoughtSignatures bool
+	Prov                  llm.Provider
 }
 
 // RankActive is the Rank the caller gives the chain head (the active profile, or
@@ -41,6 +44,33 @@ const RankActive = int(^uint(0)>>1) - 1
 
 // ErrExhausted is returned when every member of the chain failed.
 var ErrExhausted = errors.New("LLM 轮询：所有配置均不可用")
+
+type CoolingError struct{ RetryAt time.Time }
+
+func (e *CoolingError) Error() string {
+	return fmt.Sprintf("LLM 候选冷却中，最早重试时间 %s", e.RetryAt.Format(time.RFC3339))
+}
+func (e *CoolingError) Unwrap() error { return ErrExhausted }
+
+func (p *Pool) unavailableError() error {
+	var earliest time.Time
+	for _, member := range p.members {
+		channel := p.health.Get(member.ID).OpenUntil
+		slot := p.health.GetSlot(SlotKey{ProfileID: member.ID, Model: member.Model}).OpenUntil
+		if slot.After(channel) {
+			channel = slot
+		}
+		if time.Now().Before(channel) && (earliest.IsZero() || channel.Before(earliest)) {
+			earliest = channel
+		}
+	}
+	if !earliest.IsZero() {
+		return &CoolingError{RetryAt: earliest}
+	}
+	// All eligible candidates may be owned by concurrent half-open probes.
+	// This is a temporary wait, not a configuration failure.
+	return &CoolingError{RetryAt: time.Now().Add(2 * time.Second)}
+}
 
 // Pool is an llm.Provider that fails over across an ordered chain of members.
 // It is safe for concurrent use: members are immutable after construction and
@@ -80,45 +110,101 @@ func (p *Pool) Head() *Member { return p.members[0] }
 // credit, 401 bad key, 429, 5xx) all surface during request establishment,
 // before the body is read, so they always land in the safe window.
 func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	order := p.order(req)
+	order, allFallback := p.order(req)
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var lastErr error
+		deadChannels := map[int64]bool{}
+		var prev *Member
+		tried := 0
 		for i, m := range order {
-			emitted := false
-			var failed error
-			for ev, err := range m.Prov.Stream(ctx, req) {
-				if err != nil && !emitted && shouldFailover(ctx, err) {
-					failed = err
-					break // safe window: nothing reached the caller yet
+			if deadChannels[m.ID] {
+				continue
+			}
+			var releaseProbe func() = func() {}
+			if !allFallback {
+				ok, rel := p.health.TryAcquireProbe(m.ID, m.Model)
+				if !ok {
+					continue
 				}
-				emitted = true
+				releaseProbe = rel
+			}
+			tried++
+			callReq := sanitizeRequestForMember(req, prev, m)
+			prev = m
+			emitted := false
+			var prelude []llm.StreamEvent
+			var failed error
+			for ev, err := range m.Prov.Stream(ctx, callReq) {
+				if err != nil && !emitted {
+					dec := classifyFailure(ctx, err)
+					if dec.Failover {
+						failed = err
+						break // safe window: nothing reached the caller yet
+					}
+				}
+				if err == nil && !emitted {
+					if !ev.CommitsOutput() {
+						prelude = append(prelude, ev)
+						continue
+					}
+					for _, buffered := range prelude {
+						if !yield(buffered, nil) {
+							releaseProbe()
+							return
+						}
+					}
+					prelude = nil
+					emitted = true
+				}
+				if err != nil && emitted {
+					// Preserve the partial response, but retain the provider fault
+					// for the next request's health decision.
+					dec := classifyFailure(ctx, err)
+					if dec.Failover {
+						model := m.Model
+						if dec.ChannelScope {
+							model = ""
+						}
+						p.health.TripSlot(m.ID, model, trimErr(err), dec.Hard, dec.RetryAt)
+					}
+				}
 				if !yield(ev, err) {
+					releaseProbe()
 					return // caller stopped consuming (cancel / early exit)
 				}
 				if err != nil {
+					releaseProbe()
 					return // terminal error already handed to the caller
 				}
 			}
 			if failed == nil {
-				p.health.Pass(m.ID) // completed (or failed in a non-failover way)
+				p.health.PassSlot(m.ID, m.Model)
+				releaseProbe()
 				return
 			}
+			releaseProbe()
 			lastErr = failed
-			hard := isHardFailure(failed)
-			if p.health.Trip(m.ID, trimErr(failed), hard) {
-				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
+			dec := classifyFailure(ctx, failed)
+			if dec.ChannelScope {
+				deadChannels[m.ID] = true
+				if p.health.TripSlot(m.ID, "", trimErr(failed), dec.Hard, dec.RetryAt) {
+					log.Printf("[llmpool] 渠道 %q 已整体熔断：%s", m.Name, trimErr(failed))
+				}
+			} else {
+				if p.health.TripSlot(m.ID, m.Model, trimErr(failed), dec.Hard, dec.RetryAt) {
+					log.Printf("[llmpool] 模型槽位 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
+				}
 			}
-			if i+1 < len(order) {
-				n := order[i+1]
+			if next := nextEligibleMember(order[i+1:], deadChannels); next != nil {
 				log.Printf("[llmpool] LLM 故障转移：%q(%s) → %q(%s)，原因：%s",
-					m.Name, m.Model, n.Name, n.Model, trimErr(failed))
+					m.Name, m.Model, next.Name, next.Model, trimErr(failed))
 			}
 		}
 		if lastErr == nil {
-			lastErr = ErrExhausted
+			lastErr = p.unavailableError()
 		}
-		log.Printf("[llmpool] 轮询链已耗尽(%d 个配置全部失败)，最后错误：%s", len(order), trimErr(lastErr))
-		yield(llm.StreamEvent{}, fmt.Errorf("%w：%v", ErrExhausted, lastErr))
+		log.Printf("[llmpool] 轮询链已耗尽(尝试 %d/%d 个候选均失败)，最后错误：%s", tried, len(order), trimErr(lastErr))
+		yield(llm.StreamEvent{}, fmt.Errorf("%w：%w", ErrExhausted, lastErr))
 	}
 }
 
@@ -128,59 +214,108 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 // tried without risk of duplicated output. Mirrors Stream's health-tripping and
 // chain-exhaustion behavior.
 func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	order := p.order(req)
+	order, allFallback := p.order(req)
 	var lastErr error
+	deadChannels := map[int64]bool{}
+	var prev *Member
+	tried := 0
 	for i, m := range order {
-		msg, sr, usage, err := m.Prov.Complete(ctx, req)
+		if deadChannels[m.ID] {
+			continue
+		}
+		var releaseProbe func() = func() {}
+		if !allFallback {
+			ok, rel := p.health.TryAcquireProbe(m.ID, m.Model)
+			if !ok {
+				continue
+			}
+			releaseProbe = rel
+		}
+		tried++
+		callReq := sanitizeRequestForMember(req, prev, m)
+		prev = m
+		msg, sr, usage, err := m.Prov.Complete(ctx, callReq)
 		if err == nil {
-			p.health.Pass(m.ID)
+			p.health.PassSlot(m.ID, m.Model)
+			releaseProbe()
 			return msg, sr, usage, nil
 		}
-		if !shouldFailover(ctx, err) {
-			// Non-failover error (e.g. ctx cancel, deterministic 4xx): surface as-is
-			// without tripping health, matching Stream's non-failover path.
-			p.health.Pass(m.ID)
+		releaseProbe()
+		dec := classifyFailure(ctx, err)
+		if !dec.Failover {
+			p.health.PassSlot(m.ID, m.Model)
 			return llm.Message{}, "", llm.Usage{}, err
 		}
 		lastErr = err
-		hard := isHardFailure(err)
-		if p.health.Trip(m.ID, trimErr(err), hard) {
-			log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
+		if dec.ChannelScope {
+			deadChannels[m.ID] = true
+			if p.health.TripSlot(m.ID, "", trimErr(err), dec.Hard, dec.RetryAt) {
+				log.Printf("[llmpool] 渠道 %q 已整体熔断：%s", m.Name, trimErr(err))
+			}
+		} else {
+			if p.health.TripSlot(m.ID, m.Model, trimErr(err), dec.Hard, dec.RetryAt) {
+				log.Printf("[llmpool] 模型槽位 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
+			}
 		}
-		if i+1 < len(order) {
-			n := order[i+1]
+		if next := nextEligibleMember(order[i+1:], deadChannels); next != nil {
 			log.Printf("[llmpool] LLM 故障转移：%q(%s) → %q(%s)，原因：%s",
-				m.Name, m.Model, n.Name, n.Model, trimErr(err))
+				m.Name, m.Model, next.Name, next.Model, trimErr(err))
 		}
 	}
 	if lastErr == nil {
-		lastErr = ErrExhausted
+		lastErr = p.unavailableError()
 	}
-	log.Printf("[llmpool] 轮询链已耗尽(%d 个配置全部失败)，最后错误：%s", len(order), trimErr(lastErr))
-	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w：%v", ErrExhausted, lastErr)
+	log.Printf("[llmpool] 轮询链已耗尽(尝试 %d/%d 个候选均失败)，最后错误：%s", tried, len(order), trimErr(lastErr))
+	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w：%w", ErrExhausted, lastErr)
+}
+
+func nextEligibleMember(rem []*Member, deadChannels map[int64]bool) *Member {
+	for _, m := range rem {
+		if !deadChannels[m.ID] {
+			return m
+		}
+	}
+	return nil
 }
 
 // order picks the members to try, in order: skip those in a cooling-off window
 // and those whose context window can't hold this request, then rotate within each
 // equal-priority group so same-priority profiles share the load. Never returns an
-// empty slice — if everything is filtered out, the head of the chain is tried
-// anyway, since stalling the engine is worse than one more failed request.
-func (p *Pool) order(req llm.CompletionRequest) []*Member {
+// empty slice when candidates are available. If all candidates are cooling or
+// incompatible, return no candidates; callers must respect the shared breaker.
+func (p *Pool) order(req llm.CompletionRequest) (candidates []*Member, fallbackAllTripped bool) {
 	est := estimateTokens(req)
 	var open []*Member
+	var healthyOversized []*Member
+	maxWindow := 0
 	for _, m := range p.members {
-		if p.health.IsOpen(m.ID) {
+		if p.health.IsSlotOpen(m.ID, m.Model) {
 			continue
 		}
 		if m.WindowTokens > 0 && est > m.WindowTokens {
-			continue // would 400 on length — not a useful failover target
+			healthyOversized = append(healthyOversized, m)
+			if m.WindowTokens > maxWindow {
+				maxWindow = m.WindowTokens
+			}
+			continue // would 400 on length — not a useful failover target when larger windows exist
 		}
 		open = append(open, m)
 	}
 	if len(open) == 0 {
-		return p.members[:1] // last resort: probe the head rather than stall
+		// Never hit a cooling member; however, if healthy non-cooling members were
+		// skipped solely by the crude byte-length heuristic (len*2/7), try the
+		// largest-window healthy member(s) rather than misreporting CoolingError.
+		if len(healthyOversized) > 0 {
+			for _, m := range healthyOversized {
+				if m.WindowTokens == maxWindow {
+					open = append(open, m)
+				}
+			}
+			return rotateGroups(open, p.rr.Add(1)-1), false
+		}
+		return nil, false
 	}
-	return rotateGroups(open, p.rr.Add(1)-1)
+	return rotateGroups(open, p.rr.Add(1)-1), false
 }
 
 // rotateGroups rotates each run of equal-ranked members by n, so profiles sharing
@@ -214,6 +349,10 @@ var statusRe = regexp.MustCompile(`status (\d{3})`)
 
 // statusOf returns the HTTP status carried by err, or 0 if it isn't one.
 func statusOf(err error) int {
+	var status *llm.HTTPStatusError
+	if errors.As(err, &status) {
+		return status.Status
+	}
 	m := statusRe.FindStringSubmatch(err.Error())
 	if m == nil {
 		return 0
@@ -222,41 +361,170 @@ func statusOf(err error) int {
 	return code
 }
 
-// shouldFailover reports whether err justifies trying the next profile.
-//
-// Never fails over on context cancellation — that's the user stopping a task or a
-// task-level timeout, and burning a backup key on it would both waste credit and
-// pollute the run's termination diagnosis. Never on 400 either: a malformed or
-// over-long request fails identically everywhere.
-func shouldFailover(ctx context.Context, err error) bool {
-	if err == nil {
+// FailureDecision classifies how the router should react to an error from a member.
+type FailureDecision struct {
+	RetryAt      time.Time
+	Failover     bool
+	ChannelScope bool // true = isolate entire channel (401/402/403/account quota); false = isolate only (ID, Model)
+	Hard         bool // true = deterministic failure, trip immediately on 1st failure
+}
+
+var channelQuotaMarkers = []string{
+	"insufficient_quota", "quota_exceeded", "quota exhausted",
+	"exceeded your current quota", "billing_hard_limit_reached",
+	"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
+	"insufficient balance", "balance is too low", "payment required",
+	"余额不足", "额度不足", "额度已用尽", "欠费",
+}
+
+var gatewayModelUnavailableMarkers = []string{
+	"model_not_found", "does not exist", "unsupported model", "model_not_supported",
+	"unknown model", "decommissioned", "no available channel", "no availabledistributor",
+	"无可用渠道", "当前分组", "未配置该模型", "distributor", "not supported for this model",
+}
+
+func isChannelQuotaExhausted(msg string) bool {
+	low := strings.ToLower(msg)
+	if strings.Contains(low, "rate limit") || strings.Contains(low, "rate_limit") || strings.Contains(low, "too many requests") || strings.Contains(low, "rpm") || strings.Contains(low, "tpm") {
 		return false
 	}
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	switch code := statusOf(err); {
-	case code == 0:
-		return true // no status → transport-level failure (reset / DNS / timeout)
-	case code == 400:
-		return false // bad or over-long request: identical everywhere
-	case code == 401, code == 402, code == 403, code == 404, code == 408, code == 429:
-		return true
-	case code >= 500:
-		return true
+	for _, m := range channelQuotaMarkers {
+		if strings.Contains(low, m) {
+			return true
+		}
 	}
 	return false
 }
 
-// isHardFailure reports whether the failure is deterministic (the profile will
-// keep failing until a human fixes it) rather than transient. Hard failures open
-// the breaker on the first occurrence.
-func isHardFailure(err error) bool {
-	switch statusOf(err) {
-	case 401, 402, 403, 404:
-		return true
+func isGatewayModelUnavailable(msg string) bool {
+	low := strings.ToLower(msg)
+	for _, m := range gatewayModelUnavailableMarkers {
+		if strings.Contains(low, m) {
+			return true
+		}
 	}
 	return false
+}
+
+func classifyFailure(ctx context.Context, err error) (decision FailureDecision) {
+	defer func() {
+		var status *llm.HTTPStatusError
+		if decision.Failover && errors.As(err, &status) {
+			decision.RetryAt = status.RetryAt
+			if failureScopeIs(status.Body, "channel") {
+				decision.ChannelScope = true
+			}
+		}
+	}()
+	if err == nil {
+		return FailureDecision{}
+	}
+	// A transport's own deadline can expire while the caller still has time
+	// to use another model. Only the caller's deadline cancels the whole chain.
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || llm.IsLocalRequestError(err) {
+		return FailureDecision{}
+	}
+	msg := err.Error()
+	code := statusOf(err)
+	// Gateways can reject credentials for one model while the channel remains
+	// usable. Prefer explicit structured scope over the coarse HTTP status.
+	var status *llm.HTTPStatusError
+	if errors.As(err, &status) && failureScopeIs(status.Body, "model") {
+		return FailureDecision{Failover: true, Hard: code == 401 || code == 403 || code == 404}
+	}
+	switch {
+	case code == 401 || code == 402 || code == 403:
+		return FailureDecision{Failover: true, ChannelScope: true, Hard: true}
+	case isChannelQuotaExhausted(msg):
+		return FailureDecision{Failover: true, ChannelScope: true, Hard: true}
+	case code == 404:
+		return FailureDecision{Failover: true, ChannelScope: false, Hard: true}
+	case (code == 400 || code == 422) && isGatewayModelUnavailable(msg):
+		return FailureDecision{Failover: true, ChannelScope: false, Hard: true}
+	case code == 400 || code == 413 || code == 422:
+		return FailureDecision{Failover: false}
+	case code == 0 || code == 408 || code == 429 || code >= 500:
+		return FailureDecision{Failover: true, ChannelScope: false, Hard: false}
+	}
+	return FailureDecision{}
+}
+
+func failureScopeIs(body, expected string) bool {
+	var value any
+	if json.Unmarshal([]byte(body), &value) != nil {
+		return false
+	}
+	var visit func(any) bool
+	visit = func(value any) bool {
+		object, ok := value.(map[string]any)
+		if !ok {
+			return false
+		}
+		for key, item := range object {
+			normalized := strings.ToLower(strings.ReplaceAll(key, "_", ""))
+			if normalized == "credentialscope" || normalized == "errorscope" || normalized == "scope" {
+				if scope, ok := item.(string); ok && strings.EqualFold(scope, expected) {
+					return true
+				}
+			}
+			if visit(item) {
+				return true
+			}
+		}
+		return false
+	}
+	return visit(value)
+}
+
+// sanitizeRequestForMember strips vendor-specific thought signatures or incompatible
+// reasoning signatures when failing over across different models or wire formats so
+// Model B never rejects Model A's proprietary signature with HTTP 400.
+func sanitizeRequestForMember(req llm.CompletionRequest, prev, next *Member) llm.CompletionRequest {
+	if next == nil || (prev == nil && !next.OmitThoughtSignatures) {
+		return req
+	}
+	crossFormat := prev != nil && prev.Format != "" && next.Format != "" && prev.Format != next.Format
+	crossModel := prev != nil && prev.Model != next.Model
+	if !crossFormat && !crossModel && !next.OmitThoughtSignatures {
+		return req
+	}
+	cloned := make([]llm.Message, len(req.Messages))
+	changed := false
+	for i, m := range req.Messages {
+		blocks := make([]llm.ContentBlock, 0, len(m.Content))
+		msgChanged := false
+		for _, b := range m.Content {
+			if b.ThoughtSignature != "" && (crossFormat || crossModel || next.OmitThoughtSignatures) {
+				b.ThoughtSignature = ""
+				msgChanged = true
+			}
+			if b.Type == llm.BlockThinking && crossFormat && b.Signature != "" {
+				b.Signature = ""
+				msgChanged = true
+			}
+			blocks = append(blocks, b)
+		}
+		if msgChanged {
+			m.Content = blocks
+			changed = true
+		}
+		cloned[i] = m
+	}
+	if !changed {
+		return req
+	}
+	req.Messages = cloned
+	return req
+}
+
+// shouldFailover reports whether err justifies trying the next member.
+func shouldFailover(ctx context.Context, err error) bool {
+	return classifyFailure(ctx, err).Failover
+}
+
+// isHardFailure reports whether the failure is deterministic rather than transient.
+func isHardFailure(err error) bool {
+	return classifyFailure(context.Background(), err).Hard
 }
 
 // trimErr shortens an error for logs/UI — provider bodies can be long.

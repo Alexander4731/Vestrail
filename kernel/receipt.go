@@ -39,6 +39,11 @@ type RunReceipt struct {
 	Summary               string          `json:"summary,omitempty"`
 	ResearchGain          *ResearchGain   `json:"research_gain,omitempty"`
 	InputEvidenceVersions map[int64]int   `json:"input_evidence_versions,omitempty"`
+	BudgetDimension       string          `json:"budget_dimension,omitempty"` // tool_calls | turns | run_time | task_time | tokens
+	BudgetLimit           int64           `json:"budget_limit,omitempty"`
+	BudgetUsed            int64           `json:"budget_used,omitempty"`
+	BudgetSource          string          `json:"budget_source,omitempty"` // task_override | role_default | global_default | intent_advisory
+	HasCheckpoint         bool            `json:"has_checkpoint,omitempty"`
 }
 
 type ResearchGain struct {

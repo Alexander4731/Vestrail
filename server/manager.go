@@ -21,6 +21,7 @@ import (
 	"github.com/Alexander4731/Vestrail/enrich"
 	"github.com/Alexander4731/Vestrail/guard"
 	"github.com/Alexander4731/Vestrail/intercept"
+	"github.com/Alexander4731/Vestrail/kernel"
 	"github.com/Alexander4731/Vestrail/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
@@ -41,6 +42,7 @@ type Task struct {
 	CreatedAt    int64  `json:"created_at"`
 	CompletedAt  int64  `json:"completed_at,omitempty"` // 进入终态的 unix 秒;0=未完成
 	Paused       bool   `json:"paused"`
+	PauseReason  string `json:"pause_reason,omitempty"`
 	Queued       bool   `json:"queued"` // 因并发上限被挂起、等待空位自动启动;true=尚未开跑
 	// QueuedAt is an internal Unix-nanosecond ordering key. It is deliberately
 	// finer than CreatedAt so several tasks enqueued in the same second retain
@@ -58,22 +60,31 @@ type Task struct {
 	CompanyIDs         []int64 `json:"company_ids,omitempty"`
 	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
-	TimeoutSeconds       int                    `json:"timeout_seconds"`
-	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
-	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
-	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
-	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
-	Store                *pgdb.ExplorationStore `json:"-"`
-	Guard                *guard.Guard           `json:"-"`
+	TimeoutSeconds       int                        `json:"timeout_seconds"`
+	PlanHeartbeatSeconds int                        `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
+	CoverageEnabled      bool                       `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	BudgetOverrides      kernel.TaskBudgetOverrides `json:"budget_overrides,omitempty"`
+	FirstRunAt           int64                      `json:"first_run_at,omitempty"`
+	DeadlineAt           int64                      `json:"deadline_at,omitempty"`
+	Store                *pgdb.ExplorationStore     `json:"-"`
+	Guard                *guard.Guard               `json:"-"`
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
+	budgetMu             sync.RWMutex
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
-	// fired planning rounds since the last one consumed them. The debounce coalesces
-	// a burst into one round, so several may pile up before drainTriggers() clears them.
+	// fired planning rounds since the last one consumed them. Each entry carries a
+	// monotonic seq so peekTriggersWithCursor + ackTriggers implements 2PC without
+	// dropping triggers on failed planning rounds or mid-round arrivals.
 	trigMu          sync.Mutex
-	pendingTriggers []agent.TriggerEvent
+	trigSeq         uint64
+	pendingTriggers []sequencedTrigger
+}
+
+type sequencedTrigger struct {
+	seq uint64
+	ev  agent.TriggerEvent
 }
 
 // taskLifecycleState is an internally consistent view of the mutable task
@@ -87,6 +98,7 @@ type taskLifecycleState struct {
 	PinnedAt      int64
 	Status        string
 	Paused        bool
+	PauseReason   string
 	Queued        bool
 	QueuedAt      int64
 	QueueMode     string
@@ -116,6 +128,7 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		PinnedAt:      t.PinnedAt,
 		Status:        t.Status,
 		Paused:        t.Paused,
+		PauseReason:   t.PauseReason,
 		Queued:        t.Queued,
 		QueuedAt:      t.QueuedAt,
 		QueueMode:     t.QueueMode,
@@ -142,6 +155,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.PinnedAt = state.PinnedAt
 	t.Status = state.Status
 	t.Paused = state.Paused
+	t.PauseReason = state.PauseReason
 	t.Queued = state.Queued
 	t.QueuedAt = state.QueuedAt
 	t.QueueMode = state.QueueMode
@@ -153,6 +167,12 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
 	t.lifecycleMu.Unlock()
+}
+
+func (t *Task) setPauseReason(reason string) {
+	t.updateLifecycle(func(state *taskLifecycleState) {
+		state.PauseReason = strings.TrimSpace(reason)
+	})
 }
 
 type taskLLMState struct {
@@ -299,6 +319,9 @@ const (
 // ConcurrencyLimit returns whether the simultaneous-running-task cap is enabled and
 // its limit (default 5 when enabled but unset). limit is always >=1 when enabled.
 func (m *Manager) ConcurrencyLimit() (enabled bool, limit int) {
+	if m == nil || m.pg == nil {
+		return false, 0
+	}
 	on, _, _ := m.pg.GetSetting(settingConcurrencyOn)
 	if strings.TrimSpace(on) != "true" {
 		return false, 0
@@ -326,6 +349,9 @@ func (m *Manager) SetConcurrency(enabled bool, limit int) error {
 // Workers returns the configured concurrent work-agent count (default 3). Read
 // per-task at engine.Run, so a change applies to tasks started afterwards.
 func (m *Manager) Workers() int {
+	if m == nil || m.pg == nil {
+		return defaultWorkers
+	}
 	v, ok, err := m.pg.GetSetting(settingWorkers)
 	if err != nil || !ok {
 		return defaultWorkers
@@ -892,6 +918,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
+		BudgetOverrides: pt.BudgetOverrides.Clone(),
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
@@ -1181,6 +1208,9 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Paused = paused
+			if !paused {
+				state.PauseReason = ""
+			}
 		})
 	}
 	m.mu.Unlock()
@@ -1864,15 +1894,30 @@ func (t *Task) Notify() {
 	}
 }
 
+func (t *Task) appendTrigger(ev agent.TriggerEvent) {
+	t.trigMu.Lock()
+	defer t.trigMu.Unlock()
+	if t.Store != nil {
+		raw, err := json.Marshal(ev)
+		if err == nil {
+			err = t.Store.AppendPlannerTrigger(raw)
+		}
+		if err == nil {
+			return
+		}
+		log.Printf("[planner] task %s trigger persistence failed; retained for retry: %v", t.ID, err)
+	}
+	t.trigSeq++
+	t.pendingTriggers = append(t.pendingTriggers, sequencedTrigger{seq: t.trigSeq, ev: ev})
+}
+
 // NotifyDone is Notify plus a hint: a worker just finished intentID and that is
 // what triggered this wake-up. The planner reads the accumulated triggers next
 // round so it can spell out which intent finished (+ its output). Events pile up
-// (debounce) until the round drains them via drainTriggers.
+// (debounce) until the round acks them via ackTriggers.
 func (t *Task) NotifyDone(intentID int64) {
 	if intentID > 0 {
-		t.trigMu.Lock()
-		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "done", IntentID: intentID})
-		t.trigMu.Unlock()
+		t.appendTrigger(agent.TriggerEvent{Kind: "done", IntentID: intentID})
 	}
 	t.Notify()
 }
@@ -1880,9 +1925,7 @@ func (t *Task) NotifyDone(intentID int64) {
 // NotifyFinding records that a worker reported a finding on intentID (summary),
 // then wakes the planner — so the round spells out which intent found what.
 func (t *Task) NotifyFinding(intentID int64, summary string) {
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
-	t.trigMu.Unlock()
+	t.appendTrigger(agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
 	t.Notify()
 }
 
@@ -1896,9 +1939,7 @@ func (t *Task) NotifyGoal(texts []string) {
 	if len(texts) == 0 {
 		return
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal", Goals: texts})
-	t.trigMu.Unlock()
+	t.appendTrigger(agent.TriggerEvent{Kind: "goal", Goals: texts})
 	t.Notify()
 }
 
@@ -1911,9 +1952,7 @@ func (t *Task) NotifyHint(texts []string) {
 	if len(texts) == 0 {
 		return
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "hint", Hints: texts})
-	t.trigMu.Unlock()
+	t.appendTrigger(agent.TriggerEvent{Kind: "hint", Hints: texts})
 	t.Notify()
 }
 
@@ -1925,9 +1964,7 @@ func (t *Task) NotifyGoalDeleted(text string) {
 	if text == "" {
 		return
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_deleted", Detail: text})
-	t.trigMu.Unlock()
+	t.appendTrigger(agent.TriggerEvent{Kind: "goal_deleted", Detail: text})
 	t.Notify()
 }
 
@@ -1939,9 +1976,7 @@ func (t *Task) NotifyGoalEdited(oldText, newText string) {
 	if newText == "" {
 		return
 	}
-	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_edited", OldGoal: oldText, NewGoal: newText})
-	t.trigMu.Unlock()
+	t.appendTrigger(agent.TriggerEvent{Kind: "goal_edited", OldGoal: oldText, NewGoal: newText})
 	t.Notify()
 }
 
@@ -1952,32 +1987,122 @@ func (t *Task) NotifyGoalEdited(oldText, newText string) {
 // soft (state='deleted') and hard (physical cascade) delete.
 func (t *Task) NotifyCancelled(intentID int64, summary, reason string) {
 	if intentID > 0 {
-		t.trigMu.Lock()
-		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "cancelled", IntentID: intentID, Summary: summary, Detail: reason})
-		t.trigMu.Unlock()
+		t.appendTrigger(agent.TriggerEvent{Kind: "cancelled", IntentID: intentID, Summary: summary, Detail: reason})
 	}
 	t.Notify()
 }
 
 // drainTriggers returns and clears the trigger events accumulated since the last round.
 func (t *Task) drainTriggers() []agent.TriggerEvent {
-	t.trigMu.Lock()
-	defer t.trigMu.Unlock()
-	ev := t.pendingTriggers
-	t.pendingTriggers = nil
-	return ev
-}
-
-// peekTriggers returns a snapshot copy of the pending triggers without clearing them.
-func (t *Task) peekTriggers() []agent.TriggerEvent {
+	if t.Store != nil {
+		events, cursor := t.peekTriggersWithCursor()
+		t.ackTriggers(cursor)
+		return events
+	}
 	t.trigMu.Lock()
 	defer t.trigMu.Unlock()
 	if len(t.pendingTriggers) == 0 {
 		return nil
 	}
-	cp := make([]agent.TriggerEvent, len(t.pendingTriggers))
-	copy(cp, t.pendingTriggers)
-	return cp
+	out := make([]agent.TriggerEvent, len(t.pendingTriggers))
+	for i, item := range t.pendingTriggers {
+		out[i] = item.ev
+	}
+	t.pendingTriggers = nil
+	return out
+}
+
+// peekTriggers returns a snapshot copy of the pending triggers without clearing them.
+func (t *Task) peekTriggers() []agent.TriggerEvent {
+	evs, _ := t.peekTriggersWithCursor()
+	return evs
+}
+
+// peekTriggersWithCursor snapshots pending triggers along with the highest sequence
+// number observed. Only ackTriggers(cursor) after a committed planning round clears
+// up to cursor, preserving any triggers appended mid-round or across failed LLM calls.
+func (t *Task) peekTriggersWithCursor() ([]agent.TriggerEvent, uint64) {
+	events, cursor, err := t.readTriggerSnapshot()
+	if err != nil {
+		log.Printf("[planner] task %s trigger snapshot: %v", t.ID, err)
+	}
+	return events, cursor
+}
+
+func (t *Task) readTriggerSnapshot() ([]agent.TriggerEvent, uint64, error) {
+	t.trigMu.Lock()
+	defer t.trigMu.Unlock()
+	if t.Store != nil {
+		// Retry transient persistence failures before taking the durable snapshot.
+		for len(t.pendingTriggers) > 0 {
+			raw, err := json.Marshal(t.pendingTriggers[0].ev)
+			if err == nil {
+				err = t.Store.AppendPlannerTrigger(raw)
+			}
+			if err != nil {
+				return nil, 0, err
+			}
+			t.pendingTriggers = t.pendingTriggers[1:]
+		}
+		items, err := t.Store.PendingPlannerTriggers()
+		if err != nil {
+			return nil, 0, err
+		}
+		out := make([]agent.TriggerEvent, 0, len(items))
+		var cursor uint64
+		for _, item := range items {
+			var event agent.TriggerEvent
+			if err := json.Unmarshal(item.Event, &event); err != nil {
+				return nil, 0, err
+			}
+			out = append(out, event)
+			cursor = item.Sequence
+		}
+		return out, cursor, nil
+	}
+	if len(t.pendingTriggers) == 0 {
+		return nil, 0, nil
+	}
+	out := make([]agent.TriggerEvent, len(t.pendingTriggers))
+	var maxSeq uint64
+	for i, item := range t.pendingTriggers {
+		out[i] = item.ev
+		if item.seq > maxSeq {
+			maxSeq = item.seq
+		}
+	}
+	return out, maxSeq, nil
+}
+
+// ackTriggers removes pending triggers with seq <= upToSeq, preserving newer arrivals.
+func (t *Task) ackTriggers(upToSeq uint64) {
+	if upToSeq == 0 {
+		return
+	}
+	if t.Store != nil {
+		if err := t.Store.AckPlannerTriggers(upToSeq); err != nil {
+			log.Printf("[planner] task %s trigger acknowledgement: %v", t.ID, err)
+		} else if pending, err := t.Store.PendingPlannerTriggers(); err == nil && len(pending) > 0 {
+			t.Notify()
+		}
+		return
+	}
+	t.trigMu.Lock()
+	defer t.trigMu.Unlock()
+	if len(t.pendingTriggers) == 0 {
+		return
+	}
+	kept := t.pendingTriggers[:0]
+	for _, item := range t.pendingTriggers {
+		if item.seq > upToSeq {
+			kept = append(kept, item)
+		}
+	}
+	if len(kept) == 0 {
+		t.pendingTriggers = nil
+	} else {
+		t.pendingTriggers = kept
+	}
 }
 
 // Companions hold the exact working view and lane directory for task continuation.

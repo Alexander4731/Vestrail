@@ -374,6 +374,100 @@ COALESCE(a.state,'not_run'),COALESCE(a.authority,''),COALESCE(a.reported_outcome
 	return out, tx.Commit()
 }
 
+// RecordMachineCoverageObservation records a deterministic/machine-verified
+// coverage observation (e.g. verified HTTP traffic replay, statistical diff
+// verification, or verified evidence batch) backed by a concrete fact/finding
+// node so CoverageLedger counts it toward Completed.
+func (d *DB) RecordMachineCoverageObservation(ctx context.Context, taskID, checkID int64, actor string, in CoverageAttemptInput) error {
+	in.Reason = strings.TrimSpace(utf8Clean(in.Reason))
+	if taskID <= 0 || checkID <= 0 || actor == "" || len(actor) > 128 || in.RequestKey == "" || len(in.RequestKey) > 128 || in.Reason == "" || len(in.Reason) > 8192 || in.EvidenceNodeID <= 0 {
+		return ErrCoverageInput
+	}
+	var state, reported string
+	switch in.Outcome {
+	case "observed_no_issue", "reported_no_issue":
+		state = "observed_no_issue"
+		reported = "reported_no_issue"
+	case "finding":
+		state = "finding"
+		reported = "finding"
+	default:
+		return ErrCoverageInput
+	}
+	raw, _ := json.Marshal(in)
+	digest := fmt.Sprintf("%x", sha256.Sum256(raw))
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = LockTaskEvidenceTx(ctx, tx, taskID); err != nil {
+		return err
+	}
+	var planID int64
+	var scopeRevision string
+	err = tx.QueryRowContext(ctx, `SELECT p.id,p.scope_revision FROM coverage_checks c JOIN coverage_plans p ON p.id=c.plan_id WHERE c.id=$1 AND p.task_id=$2`, checkID, taskID).Scan(&planID, &scopeRevision)
+	if err != nil {
+		return err
+	}
+	var previousDigest, previousAuthority, previousActor string
+	err = tx.QueryRowContext(ctx, `SELECT request_digest,authority,actor FROM coverage_attempts WHERE check_id=$1 AND request_key=$2`, checkID, in.RequestKey).Scan(&previousDigest, &previousAuthority, &previousActor)
+	if err == nil {
+		if digest != previousDigest || previousAuthority != "machine_observed" || actor != previousActor {
+			return ErrCoverageConflict
+		}
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var latest int64
+	if err = tx.QueryRowContext(ctx, `SELECT max(id) FROM coverage_plans WHERE task_id=$1`, taskID).Scan(&latest); err != nil {
+		return err
+	}
+	_, scope, err := coverageScopeTx(ctx, tx, taskID)
+	if err != nil {
+		return err
+	}
+	if latest != planID || scope != scopeRevision {
+		return ErrCoverageConflict
+	}
+	var body []byte
+	var version int64
+	err = tx.QueryRowContext(ctx, `SELECT CASE WHEN octet_length(n.payload::text)<=131072 THEN n.payload END,n.content_version
+FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id WHERE t.id=$1 AND n.id=$2 AND n.kind IN ('fact','finding') AND n.state='confirmed' FOR SHARE OF n`, taskID, in.EvidenceNodeID).Scan(&body, &version)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && body == nil {
+		return ErrCoverageInput
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO coverage_attempts(check_id,request_key,request_digest,actor,authority,state,reported_outcome,reason,evidence_node_id,evidence_revision,evidence_snapshot)
+VALUES($1,$2,$3,$4,'machine_observed',$5,$6,$7,$8,$9,$10)`, checkID, in.RequestKey, digest, actor, state, reported, in.Reason, in.EvidenceNodeID, version, body)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *ExplorationStore) CreateTaskCoveragePlan(ctx context.Context, actor string, in CoveragePlanInput) (*CoveragePlan, error) {
+	var tid int64
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM tasks WHERE exploration_id=$1`, s.expID).Scan(&tid); err != nil {
+		return nil, err
+	}
+	return s.db.CreateCoveragePlan(ctx, tid, actor, in)
+}
+
+func (s *ExplorationStore) RecordMachineCheckObservation(ctx context.Context, checkID int64, actor string, in CoverageAttemptInput) error {
+	var tid int64
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM tasks WHERE exploration_id=$1`, s.expID).Scan(&tid); err != nil {
+		return err
+	}
+	return s.db.RecordMachineCoverageObservation(ctx, tid, checkID, actor, in)
+}
+
 func (s *ExplorationStore) TaskCoverageLedger(ctx context.Context, after int64) (*CoverageLedger, error) {
 	var tid int64
 	if err := s.db.QueryRowContext(ctx, `SELECT id FROM tasks WHERE exploration_id=$1`, s.expID).Scan(&tid); err != nil {

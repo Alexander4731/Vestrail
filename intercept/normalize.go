@@ -28,7 +28,7 @@ var nonExecutableDocExts = map[string]bool{
 // denylist (e.g. `const risky = /delete|reboot|restore/i;`) so Write/Edit does
 // not false-positive on the agent's own safety filter and accidentally teach
 // the agent to strip safety filters (observed in task #3 activity #105086).
-var reSafetyFilterLine = regexp.MustCompile(`(?i)^\s*(?:const|let|var)?\s*(?:risky|deny|denied|block|blocked|blacklist|denylist|skip|ignore|unsafe|danger|dangerous|forbid|forbidden|exclude|filter)[a-z0-9_]*\s*=\s*(?:/[^/\n]+/[gimsuy]*|r?['"][^'"]+['"]|re\.compile\s*\()`)
+var reSafetyFilterLine = regexp.MustCompile(`(?i)^\s*(?:const|let|var)?\s*(?:risky|deny|denied|block|blocked|blacklist|denylist|skip|ignore|unsafe|danger|dangerous|forbid|forbidden|exclude|filter)[a-z0-9_]*\s*=\s*(?:/[^/\n]+/[gimsuy]*|r?['"][^'"\n]+['"]|re\.compile\s*\([^;\n]*\))\s*[;,]?\s*(?:(?://|#).*)?$`)
 
 var rePercentEncoded = regexp.MustCompile(`%[0-9a-fA-F]{2}`)
 

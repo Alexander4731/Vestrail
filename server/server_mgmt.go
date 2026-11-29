@@ -474,6 +474,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	// Task bundles capture operational Agent settings (turn/time budgets, tools,
 	// web search). Rebuild them even when no global profile is configured.
 	s.invalidateTaskAgents()
+	s.engine.OnGlobalBudgetUpdated()
 	// rebuild the live agents so the new max_turns/run_seconds/binding apply without a restart.
 	s.cfgMu.Lock()
 	cfg, on := s.llmCfg, s.llmOn
@@ -1839,6 +1840,18 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := body.LLMProfile
+	for index, model := range p.Models {
+		if strings.TrimSpace(model.Model) == "" {
+			writeErr(w, 400, fmt.Sprintf("models[%d].model 不能为空", index))
+			return
+		}
+		switch model.RoleTier {
+		case "", "all", "reasoning", "fast":
+		default:
+			writeErr(w, 400, fmt.Sprintf("models[%d].role_tier 必须为 all、reasoning、fast 或留空", index))
+			return
+		}
+	}
 	format, err := db.NormalizeLLMFormat(p.Format)
 	if err != nil {
 		writeConfigError(w, err)
@@ -2013,18 +2026,26 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID int64 `json:"id"` // 0 / omitted = all
+		ID    int64  `json:"id"`    // 0 / omitted = all
+		Model string `json:"model"` // optional: reset a single model slot inside profile ID
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	if body.ID > 0 {
-		s.llmHealth.Reset(body.ID)
-	} else {
-		for id := range s.llmHealth.Snapshot() {
-			s.llmHealth.Reset(id)
+		if strings.TrimSpace(body.Model) != "" {
+			s.llmHealth.ResetSlot(body.ID, strings.TrimSpace(body.Model))
+		} else {
+			s.llmHealth.Reset(body.ID)
 		}
+	} else {
+		for k := range s.llmHealth.SlotSnapshot() {
+			s.llmHealth.Reset(k.ProfileID)
+		}
+	}
+	if s.engine != nil {
+		s.engine.NotifyLLMRecovered()
 	}
 	writeJSON(w, 200, s.llmPoolStatus())
 }

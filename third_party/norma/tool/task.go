@@ -244,6 +244,7 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 		_ = os.Remove(outPath)
 		return nil, err
 	}
+	attachProcessTree(cmd.Process)
 
 	t := &Task{
 		executionContext: spec.ExecutionContext,
@@ -273,6 +274,7 @@ func (m *Manager) watch(t *Task, f *os.File) {
 	go m.watchSize(t, stop)
 
 	err := t.cmd.Wait()
+	releaseProcessTree(t.cmd.Process)
 	close(stop)
 	_ = f.Close()
 

@@ -4,6 +4,68 @@
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
+export type PlannerHealthState =
+  | "ready"
+  | "planning"
+  | "waiting_model"
+  | "needs_configuration"
+  | "waiting_budget"
+  | "waiting_input"
+  | string;
+
+export interface TaskBudgetOverrides {
+  max_workers?: number | null;
+  task_token_budget?: number | null;
+  worker_token_budget?: number | null;
+  worker_max_turns?: number | null;
+  worker_max_tool_calls?: number | null;
+  worker_run_seconds?: number | null;
+  planner_max_turns?: number | null;
+  planner_run_seconds?: number | null;
+  goals_max_turns?: number | null;
+  timeout_seconds?: number | null;
+  ignore_intent_tool_cap?: boolean | null;
+}
+
+export interface EffectiveTaskBudget {
+  overrides: TaskBudgetOverrides;
+  worker_max_turns: number;
+  worker_max_turns_source: string;
+  worker_run_seconds: number;
+  worker_run_seconds_source: string;
+  worker_max_tool_calls: number;
+  worker_max_tool_calls_source: string;
+  worker_token_budget: number;
+  worker_token_budget_source: string;
+  planner_max_turns: number;
+  planner_max_turns_source: string;
+  planner_run_seconds: number;
+  planner_run_seconds_source: string;
+  task_token_budget: number;
+  task_token_budget_source: string;
+  task_fresh_tokens_used: number;
+  task_reserved_tokens: number;
+  task_estimated_tokens?: number;
+  usage_error?: string;
+  workers: number;
+  workers_source: string;
+  timeout_seconds: number;
+  timeout_seconds_source: string;
+}
+
+export interface WorkerPoolStatus {
+  desired_workers: number;
+  active_loops: number;
+  draining_loops: number;
+  running_workers: number;
+  claimable_ready: number;
+  waiting_deps: number;
+  waiting_lane_or_lock: number;
+  approval_paused: number;
+  need_dispatch: number;
+  idle_reason?: string;
+}
+
 export interface Task {
   id: string;
   name?: string; // 可选任务名称;空/缺省=未命名,展示时回退到描述
@@ -20,6 +82,10 @@ export interface Task {
   completed_unix?: number; // completed_at as unix seconds (0/undef if unfinished)
   last_activity_unix?: number; // unix seconds of the last activity (0/undef if none)
   paused?: boolean;
+  pause_reason?: string;
+  planner_health?: PlannerHealthState;
+  planner_health_reason?: string;
+  planner_retry_at_unix?: number;
   queued?: boolean;
   active?: boolean;
   in_flight?: number;
@@ -40,6 +106,10 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+  timeout_seconds?: number;
+  budget_overrides?: TaskBudgetOverrides;
+  effective_budget?: EffectiveTaskBudget;
+  worker_pool?: WorkerPoolStatus;
 }
 
 export interface TaskCategory {
@@ -422,9 +492,20 @@ export interface IntentReceiptSummary {
   run_seq: number;
   delivery_status: "complete" | "partial_checkpoint" | "precondition_blocked" | "handed_back" | "";
   termination_code: string;
+  budget_dimension?: string;
+  budget_limit?: number;
+  budget_used?: number;
+  budget_source?: string;
+  has_checkpoint?: boolean;
   has_net_gain: boolean;
   research_gain?: { evidence: number; coverage: number; artifacts: number; assets?: number };
-  checkpoint?: { completed_scope?: string; remaining_scope?: string; next_action?: string; valid_artifacts?: { path: string }[]; invalid_artifacts?: string[] };
+  checkpoint?: {
+    completed_scope?: string;
+    remaining_scope?: string;
+    next_action?: string;
+    valid_artifacts?: { path: string }[];
+    invalid_artifacts?: string[];
+  };
 }
 
 export interface IntentReceiptRecord extends IntentReceiptSummary {
@@ -774,12 +855,13 @@ export interface TaskLLMResolution {
   name: string;
   format: string;
   model: string;
-  source: "task_chain" | "agent_binding" | "global_profile" | "environment" | "global";
+  source: "task_chain" | "agent_binding" | "global_profile" | "environment" | "global" | "last_attempt";
   available: boolean;
   reason?: string;
 }
 
 export interface TaskLLMResolutions {
+  worker_intents?: Record<string, TaskLLMResolution>;
   mainagent: TaskLLMResolution;
   planner: TaskLLMResolution;
   worker: TaskLLMResolution;
@@ -1090,6 +1172,18 @@ export interface Settings {
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
+  // ---- 全局四维执行预算与内生 OAST 开关 ----
+  worker_max_turns?: number;
+  worker_run_seconds?: number;
+  worker_max_tool_calls?: number;
+  worker_token_budget?: number;
+  planner_max_turns?: number;
+  planner_run_seconds?: number;
+  task_token_budget?: number;
+  goals_max_turns?: number;
+  ignore_intent_tool_cap?: boolean;
+  oast_enabled?: boolean;
+  oast_server_url?: string;
 }
 
 // ---- 漏洞 IM 推送 ----
@@ -1197,6 +1291,27 @@ export interface NotificationDelivery {
   severity: string;
 }
 
+export interface ChannelModel {
+  model: string;
+  enabled: boolean;
+  priority: number;
+  role_tier?: "" | "all" | "reasoning" | "fast";
+  max_tokens?: number;
+  context_window_k?: number;
+}
+
+export interface LLMSlotStatus {
+  model: string;
+  enabled: boolean;
+  role_tier?: string;
+  state: "ok" | "degraded" | "tripped" | "disabled";
+  scope?: string;
+  fails: number;
+  trips: number;
+  cooldown_secs: number;
+  last_error?: string;
+}
+
 // ---- LLM config ----
 export interface LLMProfile {
   id: string;
@@ -1205,6 +1320,7 @@ export interface LLMProfile {
   base_url?: string;
   proxy?: string;
   model: string;
+  models?: ChannelModel[];
   api_key_hint?: string;
   rate_per_second: number;
   rate_per_minute: number;
@@ -1278,6 +1394,7 @@ export interface LLMPoolMember {
   cooldown_secs: number;
   last_error?: string;
   last_at?: string;
+  slots?: LLMSlotStatus[];
 }
 
 export interface LLMPoolStatus {
@@ -1302,6 +1419,8 @@ export interface Agent {
   hard_buffer_seconds?: number | null; // null = 默认宽限；0 = 无额外宽限
   web_search?: boolean; // 是否启用网络搜索(受系统全局开关门控)
   interactive_shell?: boolean; // 是否启用交互式 shell(持久 PTY 会话工具族)
+  interactive_shell_supported?: boolean;
+  interactive_shell_unavailable_reason?: string;
   // P3 触发后处理策略(仅自定义 agent 有意义)
   trigger_run_mode?: "serial" | "parallel"; // 串行排队 / 每次触发各自并发一个会话
   trigger_merge_mode?: "by_task" | "all" | "none"; // 仅 serial：同任务合并 / 全部合并 / 不合并

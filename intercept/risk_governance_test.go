@@ -52,6 +52,14 @@ func TestBenignDocWriteAndSafetyFilterSanitization(t *testing.T) {
 	if !strings.Contains(sanitizedPayload, "restoreFactorySettings") {
 		t.Fatalf("real payload was unexpectedly stripped: %s", sanitizedPayload)
 	}
+	// Inline chained dangerous statement on same line as safety filter must NOT be stripped!
+	bypassAttempt, _ := json.Marshal(map[string]string{
+		"file_path": "evil.js",
+		"content":   "const risky = /delete/i; child_process.exec('rm -rf /');",
+	})
+	if sanitizedBypass := SanitizeWriteInputForMatch("Write", bypassAttempt); !strings.Contains(sanitizedBypass, "rm -rf") {
+		t.Fatalf("inline chained command after safety filter was stripped: %s", sanitizedBypass)
+	}
 }
 
 func TestClassifyRiskTaxonomyAndReadOnlyFastAllow(t *testing.T) {

@@ -1457,6 +1457,19 @@ DO $$ BEGIN
 END $$;
 
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS omit_thought_signatures BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS models JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS budget_overrides JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE TABLE IF NOT EXISTS llm_slot_health (
+    profile_id  BIGINT NOT NULL REFERENCES llm_profiles(id) ON DELETE CASCADE,
+    model       TEXT   NOT NULL DEFAULT '',
+    fails       INTEGER NOT NULL DEFAULT 0,
+    trips       INTEGER NOT NULL DEFAULT 0,
+    open_until  TIMESTAMPTZ,
+    last_error  TEXT NOT NULL DEFAULT '',
+    last_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (profile_id, model)
+);
 
 CREATE INDEX IF NOT EXISTS idx_act_node_tool_result
  ON activity (exploration_id, node_id, id DESC) WHERE kind='tool_result';
@@ -1464,3 +1477,8 @@ CREATE INDEX IF NOT EXISTS idx_act_node_tool_result
 CREATE INDEX IF NOT EXISTS idx_expnodes_evidence_key
  ON exploration_nodes (exploration_id, (payload->>'evidence_key'))
  WHERE kind IN ('fact','finding') AND state <> 'deleted' AND payload ? 'evidence_key';
+
+ALTER TABLE explorations ADD COLUMN IF NOT EXISTS planner_trigger_seq BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE explorations ADD COLUMN IF NOT EXISTS planner_ack_seq BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE explorations ADD COLUMN IF NOT EXISTS planner_pending JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE explorations ADD COLUMN IF NOT EXISTS planner_input_versions JSONB NOT NULL DEFAULT '{}'::jsonb;

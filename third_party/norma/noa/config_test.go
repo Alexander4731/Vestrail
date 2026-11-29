@@ -20,7 +20,7 @@ func TestDefaultConfigMatchesSpec(t *testing.T) {
 		{"EmergencyThresholdPct", c.Nudge.EmergencyThresholdPct, 0.95},
 		{"GrowthFloor", c.Nudge.GrowthFloor, 50000},
 		{"GrowthCap", c.Nudge.GrowthCap, 50000},
-		{"MinGrowthFloor", c.Nudge.MinGrowthFloor, 20000},
+		{"MinGrowthFloor", c.Nudge.MinGrowthFloor, 10000},
 		{"MinGrowthRatio", c.Nudge.MinGrowthRatio, 0.45},
 		{"Tier2GrowthMultiplier", c.Nudge.Tier2GrowthMultiplier, 1.5},
 		{"Truncate.Threshold", c.Truncate.Threshold, 0.95},

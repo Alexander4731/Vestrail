@@ -497,9 +497,12 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage *struct {
-			PromptTokens        int `json:"prompt_tokens"`
-			CompletionTokens    int `json:"completion_tokens"`
-			PromptTokensDetails struct {
+			PromptTokens         int `json:"prompt_tokens"`
+			CompletionTokens     int `json:"completion_tokens"`
+			PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+			CacheReadInputTokens int `json:"cache_read_input_tokens"`
+			CacheCreationTokens  int `json:"cache_creation_input_tokens"`
+			PromptTokensDetails  struct {
 				CachedTokens int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
@@ -516,10 +519,15 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 	}
 	var usage Usage
 	if r.Usage != nil {
+		cached := r.Usage.PromptTokensDetails.CachedTokens
+		if cached == 0 {
+			cached = max(r.Usage.PromptCacheHitTokens, r.Usage.CacheReadInputTokens)
+		}
 		usage = Usage{
-			InputTokens:     r.Usage.PromptTokens,
-			OutputTokens:    r.Usage.CompletionTokens,
-			CacheReadTokens: r.Usage.PromptTokensDetails.CachedTokens,
+			InputTokens:      r.Usage.PromptTokens,
+			OutputTokens:     r.Usage.CompletionTokens,
+			CacheReadTokens:  cached,
+			CacheWriteTokens: r.Usage.CacheCreationTokens,
 		}
 	}
 	if len(r.Choices) == 0 {
@@ -603,9 +611,12 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage *struct {
-			PromptTokens        int `json:"prompt_tokens"`
-			CompletionTokens    int `json:"completion_tokens"`
-			PromptTokensDetails struct {
+			PromptTokens         int `json:"prompt_tokens"`
+			CompletionTokens     int `json:"completion_tokens"`
+			PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+			CacheReadInputTokens int `json:"cache_read_input_tokens"`
+			CacheCreationTokens  int `json:"cache_creation_input_tokens"`
+			PromptTokensDetails  struct {
 				CachedTokens int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
@@ -614,7 +625,16 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 		return nil, "", Usage{}, false
 	}
 	if f.Usage != nil {
-		usage = Usage{InputTokens: f.Usage.PromptTokens, OutputTokens: f.Usage.CompletionTokens, CacheReadTokens: f.Usage.PromptTokensDetails.CachedTokens}
+		cached := f.Usage.PromptTokensDetails.CachedTokens
+		if cached == 0 {
+			cached = max(f.Usage.PromptCacheHitTokens, f.Usage.CacheReadInputTokens)
+		}
+		usage = Usage{
+			InputTokens:      f.Usage.PromptTokens,
+			OutputTokens:     f.Usage.CompletionTokens,
+			CacheReadTokens:  cached,
+			CacheWriteTokens: f.Usage.CacheCreationTokens,
+		}
 		hasUsage = true
 	}
 	if len(f.Choices) == 0 {

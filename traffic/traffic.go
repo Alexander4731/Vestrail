@@ -177,6 +177,7 @@ type Traffic struct {
 	// httpGate is an optional real-time outbound risk gate checked in
 	// Requestheaders before forwarding requests to the target server.
 	httpGate atomic.Pointer[HTTPGate]
+	passive  *passiveEngine
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -202,12 +203,19 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	capTotal := 8
+	capTotal := 32
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("VESTRAIL_SHARED_CHANNEL_CAP"))); err == nil && n > 0 {
 		capTotal = n
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), requestBuckets: map[string]*requestBucket{}, requestCap: capTotal, tunnelSlots: make(chan struct{}, 32)}
+	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), requestBuckets: map[string]*requestBucket{}, requestCap: capTotal, tunnelSlots: make(chan struct{}, 32), passive: newPassiveEngine()}
+	t.passive.writeMu = &t.wmu
 	if err := t.initIndex(); err != nil {
+		t.passive.close()
+		db.Close()
+		return nil, err
+	}
+	if err := t.passive.restore(db); err != nil {
+		t.passive.close()
 		db.Close()
 		return nil, err
 	}
@@ -220,6 +228,7 @@ func Open(dir, addr string) (*Traffic, error) {
 		CaRootPath:            filepath.Join(dir, "_ca"),
 	})
 	if err != nil {
+		t.passive.close()
 		db.Close()
 		return nil, err
 	}
@@ -380,6 +389,7 @@ func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
+	t.passive.close()
 	t.reaping.Wait()
 	var proxyErr error
 	if t.proxy != nil {
@@ -422,17 +432,20 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if !s.t.checkHTTPGate(f) {
 		return
 	}
-	key := ""
-	if upstream := s.t.upstream.Load(); upstream != nil {
-		key = "proxy:" + upstream.String()
-	} else {
-		key = f.Request.URL.Host
-		if f.Request.URL.Port() == "" {
-			port := "80"
-			if f.Request.URL.Scheme == "https" || f.Request.Method == http.MethodConnect {
-				port = "443"
-			}
-			key = net.JoinHostPort(f.Request.URL.Hostname(), port)
+	// Key buckets per target host:port even when an upstream proxy is configured,
+	// avoiding the global 8-slot serialization bottleneck across distinct targets.
+	key := f.Request.URL.Host
+	if f.Request.URL.Port() == "" {
+		port := "80"
+		if f.Request.URL.Scheme == "https" || f.Request.Method == http.MethodConnect {
+			port = "443"
+		}
+		key = net.JoinHostPort(f.Request.URL.Hostname(), port)
+	}
+	if wait := s.t.passive.hostBackoffRemaining(strings.ToLower(f.Request.URL.Hostname())); wait > 0 {
+		select {
+		case <-time.After(wait):
+		case <-f.Request.Raw().Context().Done():
 		}
 	}
 	release, ok := s.t.acquireRequest(f.Request.Raw().Context(), key, f.Request.Method == http.MethodConnect)
@@ -480,6 +493,40 @@ func (t *Traffic) acquireRequest(ctx context.Context, key string, tunnel bool) (
 		}
 	}
 	t.slotMu.Unlock()
+	if !tunnel {
+		host := key
+		if parsed, _, err := net.SplitHostPort(key); err == nil {
+			host = parsed
+		}
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			t.slotMu.Lock()
+			available := len(slots) < t.passive.hostWindow(host, cap(slots)) && t.passive.hostBackoffRemaining(strings.ToLower(host)) <= 0
+			if available {
+				slots <- struct{}{}
+			}
+			t.slotMu.Unlock()
+			if available {
+				var once sync.Once
+				release := func() { once.Do(func() { <-slots; forget() }) }
+				if ctx.Err() != nil || t.stopping() {
+					release()
+					return nil, false
+				}
+				return release, true
+			}
+			select {
+			case <-ctx.Done():
+				forget()
+				return nil, false
+			case <-t.closed:
+				forget()
+				return nil, false
+			case <-ticker.C:
+			}
+		}
+	}
 	select {
 	case slots <- struct{}{}:
 		var once sync.Once
@@ -547,7 +594,8 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-	host := f.Request.URL.Hostname()
+	target := flowTargetURL(f.Request)
+	host := target.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	n := t.seq.Add(1)
@@ -555,7 +603,7 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
 
 	ct := f.Response.Header.Get("Content-Type")
-	url := f.Request.URL.String()
+	url := target.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
@@ -615,6 +663,19 @@ VALUES(?,?,?,?,?,?,?)`,
 
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
+		return
+	}
+	if t.passive != nil {
+		t.passive.enqueue(passiveSample{
+			id:       id,
+			host:     host,
+			path:     f.Request.URL.EscapedPath(),
+			url:      url,
+			status:   f.Response.StatusCode,
+			respHead: f.Response.Header.Clone(),
+			body:     respB.index,
+			ts:       now.Unix(),
+		})
 	}
 }
 
@@ -1142,9 +1203,13 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	defer t.wmu.Unlock()
 	// Resolved before the rows go away: with a substring match, the index is the
 	// only record of which host directories the filter actually hit.
-	legacy, err := t.hostTrees(`host LIKE ?`, like)
+	hosts, err := t.matchingHosts(`host LIKE ?`, like)
 	if err != nil {
 		return 0, err
+	}
+	legacy := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		legacy = append(legacy, filepath.Join(t.dir, sanitize(host)))
 	}
 	tx, err := t.db.Begin()
 	if err != nil {
@@ -1165,6 +1230,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreTrees(stageDir, moves))
 	}
+	t.passive.purgeHosts(hosts)
 	t.reapStage(stageDir)
 	if n > 0 {
 		t.reclaim()
@@ -1214,6 +1280,7 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if err := tx.Commit(); err != nil {
 		return 0, 0, errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreTrees(stageDir, moves))
 	}
+	t.passive.purgeAll()
 	t.reapStage(stageDir)
 	if err := t.gcBlobs(); err != nil {
 		return deleted, 0, err
@@ -1228,7 +1295,7 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 }
 
 // allHostTrees lists every host directory left by the pre-SQLite layout. Unlike
-// hostTrees it does not go through the index, so it also finds directories whose
+// matchingHosts it does not go through the index, so it also finds directories whose
 // rows are already gone. Underscore-prefixed entries are the store's own
 // (_index, _blobs, _ca, _delete_staging) and are never hosts.
 func (t *Traffic) allHostTrees() ([]string, error) {
@@ -1301,6 +1368,11 @@ func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, err
 	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
 		return 0, fmt.Errorf("删除 blob 引用: %w", err)
 	}
+	if t.passive != nil && t.passive.db != nil {
+		if _, err := tx.Exec(`DELETE FROM passive_signals WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
+			return 0, fmt.Errorf("删除被动信号: %w", err)
+		}
+	}
 	res, err := tx.Exec(`DELETE FROM exchanges WHERE `+where, args...)
 	if err != nil {
 		return 0, fmt.Errorf("删除索引行: %w", err)
@@ -1309,27 +1381,23 @@ func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, err
 	return n, nil
 }
 
-// hostTrees returns the on-disk directory of every host matching the condition.
-// Exchanges recorded since bodies moved into SQLite have no directory at all, so
-// most of these paths simply will not exist — staging skips those. The lookup is
-// deliberately not restricted to rows with a path: a host whose index rows are
-// already gone can still have an orphaned directory, and deleting the host should
-// take that with it.
-func (t *Traffic) hostTrees(where string, args ...any) ([]string, error) {
+// matchingHosts supplies the exact same host set to filesystem and passive
+// cleanup as the SQL deletion, including LIKE wildcard semantics.
+func (t *Traffic) matchingHosts(where string, args ...any) ([]string, error) {
 	rows, err := t.db.Query(`SELECT DISTINCT host FROM exchanges WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var dirs []string
+	var hosts []string
 	for rows.Next() {
 		var h string
 		if err := rows.Scan(&h); err != nil {
 			return nil, err
 		}
-		dirs = append(dirs, filepath.Join(t.dir, sanitize(h)))
+		hosts = append(hosts, h)
 	}
-	return dirs, rows.Err()
+	return hosts, rows.Err()
 }
 
 type stagedTrafficPath struct {
@@ -1500,6 +1568,7 @@ func (t *Traffic) DeleteHostsExact(hosts []string) (int64, error) {
 type HostDeleteStage struct {
 	traffic  *Traffic
 	tx       *sql.Tx
+	hosts    []string
 	stageDir string
 	moves    []stagedTrafficPath
 	deleted  int64
@@ -1576,6 +1645,7 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 		stage.deleted += n
 	}
 
+	stage.hosts = unique
 	stage.stageDir, stage.moves, err = t.stageTreesForArchive(legacy, unique, archiveID, taskID)
 	if err != nil {
 		return fail(err)
@@ -1770,6 +1840,7 @@ func (s *HostDeleteStage) Commit() error {
 	// Unlinking the staged trees is what used to hold the write lock for hours;
 	// it now runs in the background, while collection below only needs them to be
 	// out of the live tree — which the staging rename already guaranteed.
+	s.traffic.passive.purgeHosts(s.hosts)
 	s.traffic.reapStage(s.stageDir)
 	s.traffic.reclaim()
 	var errs []error

@@ -21,6 +21,12 @@ type failedToolAttempt struct{ failures, warnings int }
 //   - Track A: repeated identical tool failures (3 warn + 3 stop)
 //   - Track B: semantic stagnation (EvidenceBatch-first, input-aware fingerprint without digit wiping) (F18/F19)
 //   - Track C: optional per-intent max_tool_calls enforcement with write-back reserve (F17)
+type stuckStep struct {
+	fp    [32]byte
+	errFP [32]byte
+	isErr bool
+}
+
 type workerFailureGuard struct {
 	mu                                     sync.Mutex
 	entries                                map[[32]byte]failedToolAttempt
@@ -38,9 +44,16 @@ type workerFailureGuard struct {
 	requestedCode                          kernel.TerminationCode
 
 	// Per-intent tool budget (F17): 0 = unlimited. Write-back tools are never counted or blocked.
-	maxProbeTools  int
-	probeToolCount int
-	totalToolCalls int
+	maxProbeTools    int
+	maxProbeToolsFn  func() (int, string)
+	probeToolCount   int
+	totalToolCalls   int
+	meaningfulWrites int
+	leaseExtended    bool
+	hitBudgetLimit   int
+	hitBudgetSource  string
+	stuckWindow      []stuckStep
+	cycleSteered     bool
 }
 
 func newWorkerFailureGuard(cancel context.CancelCauseFunc) *workerFailureGuard {
@@ -96,6 +109,32 @@ func (g *workerFailureGuard) setSettlementRequester(fn func(kernel.TerminationCo
 	g.mu.Lock()
 	g.settlementRequester = fn
 	g.mu.Unlock()
+}
+
+func (g *workerFailureGuard) setMaxProbeToolsResolver(fn func() (int, string)) {
+	g.mu.Lock()
+	g.maxProbeToolsFn = fn
+	g.mu.Unlock()
+}
+
+func (g *workerFailureGuard) effectiveMaxProbeToolsLocked() (int, string) {
+	if g.maxProbeToolsFn != nil {
+		limit, src := g.maxProbeToolsFn()
+		return max(0, limit), src
+	}
+	if g.maxProbeTools > 0 {
+		return g.maxProbeTools, "intent"
+	}
+	return 0, ""
+}
+
+func (g *workerFailureGuard) budgetHitInfo() (limit int, used int, source string) {
+	if g == nil {
+		return 0, 0, ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.hitBudgetLimit, g.probeToolCount, g.hitBudgetSource
 }
 
 func (g *workerFailureGuard) requestedTerminationCode() kernel.TerminationCode {
@@ -160,51 +199,111 @@ func toolAttemptKey(name string, input []byte) [32]byte {
 	return key
 }
 
-func (g *workerFailureGuard) before(name string, input []byte) (bool, string) {
-	key := toolAttemptKey(name, input)
-	g.mu.Lock()
+func (g *workerFailureGuard) checkBeforeLocked(name string, input []byte, reserve bool) (bool, string, func()) {
 	// Write-back tools are always permitted so conclusions and checkpoints are never lost.
 	if progressWrite(name) {
-		g.mu.Unlock()
-		return false, ""
+		return false, "", nil
 	}
-	// Track C: per-intent explicit tool budget (F17).
-	if !readOnlyProgressTool(name) && g.maxProbeTools > 0 && g.probeToolCount >= g.maxProbeTools {
-		g.mu.Unlock()
-		g.requestSettlement(kernel.TermBudgetRun)
-		return true, fmt.Sprintf("【工具预算已达上限】本意图限定最多 %d 次探测/操作工具调用，当前已用完。请立即使用 record_fact / report_finding / insert_assets 写回已有结论与断点并总结结束。", g.maxProbeTools)
+	// Intent estimates may receive one extension; operator-specified caps are hard.
+	limit, src := g.effectiveMaxProbeToolsLocked()
+	if !readOnlyProgressTool(name) && limit > 0 {
+		effectiveCap := limit
+		if src == "intent" && g.leaseExtended {
+			effectiveCap = limit + max(1, limit/2)
+		} else if src == "intent" && g.probeToolCount >= limit && (g.coveredDelta > 0 || g.meaningfulWrites > 0) {
+			g.leaseExtended = true
+			effectiveCap = limit + max(1, limit/2)
+		}
+		if g.probeToolCount >= effectiveCap {
+			g.hitBudgetLimit = effectiveCap
+			g.hitBudgetSource = src
+			return true, fmt.Sprintf("【工具预算已达上限】本意图限定最多 %d 次探测/操作工具调用，当前已用完。请立即使用 record_fact / report_finding / insert_assets 写回已有结论与断点，并调用 finish_work 结束。", effectiveCap), nil
+		}
 	}
 	// Track B: semantic stagnation guard.
 	if g.progress && progressProbe(name) {
 		if g.stagnantTurns >= 23 {
 			g.settleGrace++
-			stop := g.settleGrace >= 3
-			g.mu.Unlock()
-			if stop {
-				g.requestSettlement(kernel.TermNoProgress)
-			}
-			return true, "【无进展收尾】探测持续没有新信息，请立即写回已验证结论并总结结束。写回工具仍然开放。"
+			return true, "【无进展收尾】探测持续没有新信息，请立即写回已验证结论并总结结束。写回工具仍然开放。", nil
 		}
 		if g.stagnantTurns >= 15 && !g.steered {
 			g.steered = true
-			g.mu.Unlock()
-			return true, "【进展纠偏】近期探测结果重复，请验证前提、换一种有依据的方法，或写回已有结论后结束。本次探测未执行。"
+			return true, "【进展纠偏】近期探测结果重复，请验证前提、换一种有依据的方法，或写回已有结论后结束。本次探测未执行。", nil
+		}
+		if !g.cycleSteered && g.hasAlternatingCycleOrErrorLoopLocked() {
+			g.cycleSteered = true
+			return true, "【循环纠偏】检测到最近工具调用陷入 A↔B 往返循环或连续同类报错，本次重复路径已拦截。请检查报错根因、调整请求前提或参数机理，若确无新进展请写回事实并调用 finish_work 交回。", nil
 		}
 	}
 	// Track A: repeated identical tool failure guard.
+	key := toolAttemptKey(name, input)
 	entry := g.entries[key]
 	if entry.failures < 3 {
-		g.mu.Unlock()
-		return false, ""
+		var rollback func()
+		if reserve && !readOnlyProgressTool(name) {
+			g.probeToolCount++
+			var rolledBack bool
+			rollback = func() {
+				g.mu.Lock()
+				if !rolledBack && g.probeToolCount > 0 {
+					rolledBack = true
+					g.probeToolCount--
+				}
+				g.mu.Unlock()
+			}
+		}
+		return false, "", rollback
 	}
 	entry.warnings++
 	g.entries[key] = entry
-	stop := entry.warnings >= 3
+	return true, "【重复失败纠偏】同一工具及参数已经失败三次，本次未执行。请读取已有结果、验证缺失前提、采用不同方法，或写回真实失败依据并交回规划者；不要重复同一操作。", nil
+}
+
+// reserveBefore atomically checks all guards AND reserves one probe slot under g.mu
+// so concurrent tool calls in the same turn cannot race past maxProbeTools. If a
+// downstream hook blocks the call, the caller invokes rollback() to return the slot.
+func (g *workerFailureGuard) reserveBefore(name string, input []byte) (bool, string, func()) {
+	g.mu.Lock()
+	blocked, reason, rollback := g.checkBeforeLocked(name, input, true)
+	hitToolBudget := blocked && g.hitBudgetLimit > 0 && strings.HasPrefix(reason, "【工具预算已达上限】")
+	stopNoProgress := blocked && strings.HasPrefix(reason, "【无进展收尾】") && g.settleGrace >= 3
+	stopRepeatFail := false
+	if blocked && strings.HasPrefix(reason, "【重复失败纠偏】") {
+		key := toolAttemptKey(name, input)
+		stopRepeatFail = g.entries[key].warnings >= 3
+	}
 	g.mu.Unlock()
-	if stop {
+	switch {
+	case hitToolBudget:
+		g.requestSettlement(kernel.TermBudgetRun)
+	case stopNoProgress:
+		g.requestSettlement(kernel.TermNoProgress)
+	case stopRepeatFail:
 		g.requestSettlement(kernel.TermRepeatedToolFailure)
 	}
-	return true, "【重复失败纠偏】同一工具及参数已经失败三次，本次未执行。请读取已有结果、验证缺失前提、采用不同方法，或写回真实失败依据并交回规划者；不要重复同一操作。"
+	return blocked, reason, rollback
+}
+
+func (g *workerFailureGuard) before(name string, input []byte) (bool, string) {
+	g.mu.Lock()
+	blocked, reason, _ := g.checkBeforeLocked(name, input, false)
+	hitToolBudget := blocked && g.hitBudgetLimit > 0 && strings.HasPrefix(reason, "【工具预算已达上限】")
+	stopNoProgress := blocked && strings.HasPrefix(reason, "【无进展收尾】") && g.settleGrace >= 3
+	stopRepeatFail := false
+	if blocked && strings.HasPrefix(reason, "【重复失败纠偏】") {
+		key := toolAttemptKey(name, input)
+		stopRepeatFail = g.entries[key].warnings >= 3
+	}
+	g.mu.Unlock()
+	switch {
+	case hitToolBudget:
+		g.requestSettlement(kernel.TermBudgetRun)
+	case stopNoProgress:
+		g.requestSettlement(kernel.TermNoProgress)
+	case stopRepeatFail:
+		g.requestSettlement(kernel.TermRepeatedToolFailure)
+	}
+	return blocked, reason
 }
 
 func (g *workerFailureGuard) after(name string, input []byte, isError bool, result ...[]byte) {
@@ -221,9 +320,30 @@ func (g *workerFailureGuard) after(name string, input []byte, isError bool, resu
 	if len(result) > 0 {
 		unwrapped := unwrapToolResult(result[0])
 		if g.progress && progressWrite(name) && !isError && meaningfulWrite(unwrapped) {
+			g.meaningfulWrites++
 			g.stagnantTurns = 0
 			g.steered = false
+			g.cycleSteered = false
 			g.settleGrace = 0
+		} else if progressWrite(name) && !isError && meaningfulWrite(unwrapped) {
+			g.meaningfulWrites++
+		}
+		if !progressWrite(name) {
+			step := stuckStep{
+				fp:    responseFingerprintWithInput(name, input, unwrapped, isError),
+				isErr: isError,
+			}
+			if isError {
+				normErr := bytes.TrimSpace(unwrapped)
+				if len(normErr) > 120 {
+					normErr = normErr[:120]
+				}
+				step.errFP = sha256.Sum256(normErr)
+			}
+			if len(g.stuckWindow) == 8 {
+				g.stuckWindow = g.stuckWindow[1:]
+			}
+			g.stuckWindow = append(g.stuckWindow, step)
 		}
 		if g.progress && progressWrite(name) && name != "finish_work" && (isError || !meaningfulWrite(unwrapped)) {
 			g.stagnantTurns++
@@ -303,9 +423,31 @@ func (g *workerFailureGuard) after(name string, input []byte, isError bool, resu
 	g.entries[key] = entry
 }
 
+func (g *workerFailureGuard) hasAlternatingCycleOrErrorLoopLocked() bool {
+	n := len(g.stuckWindow)
+	if n >= 4 {
+		// Pattern 1: A -> B -> A -> B alternating identical tool+output loop.
+		s1, s2, s3, s4 := g.stuckWindow[n-4], g.stuckWindow[n-3], g.stuckWindow[n-2], g.stuckWindow[n-1]
+		if s1.fp == s3.fp && s2.fp == s4.fp && s1.fp != s2.fp {
+			return true
+		}
+		// Pattern 2: 4 consecutive errors with the exact same normalized error prefix across tools.
+		if s1.isErr && s2.isErr && s3.isErr && s4.isErr && s1.errFP == s2.errFP && s2.errFP == s3.errFP && s3.errFP == s4.errFP {
+			return true
+		}
+	}
+	return false
+}
+
 func readOnlyProgressTool(name string) bool {
 	switch name {
-	case "Read", "Grep", "Glob", "LS", "list_facts", "node_detail", "list_assets", "traffic_search", "traffic_get", "traffic_blob":
+	case "Read", "Grep", "Glob", "LS", "TodoWrite", "Write", "Edit", "MultiEdit",
+		"Skill", "SearchExtraTools", "ExecuteExtraTool",
+		"list_facts", "node_detail", "list_assets", "get_worker_trace", "get_worker_output",
+		"traffic_search", "traffic_get", "traffic_blob",
+		"shell_read", "shell_list", "shell_close",
+		"oast_poll", "create_coverage_plan", "list_coverage_checks", "record_coverage_check",
+		"list_credentials", "record_credential":
 		return true
 	}
 	return false
@@ -321,7 +463,7 @@ func (g *workerFailureGuard) recordAdmittedProbe(name string) {
 }
 
 func progressProbe(name string) bool {
-	return name == "Bash" || name == "RunScript" || name == "WebFetch"
+	return name == "Bash" || name == "RunScript" || name == "WebFetch" || name == "auth_matrix_replay" || name == "http_diff_verify"
 }
 func progressWrite(name string) bool {
 	return name == "record_fact" || name == "report_finding" || name == "insert_assets" || name == "finish_work"

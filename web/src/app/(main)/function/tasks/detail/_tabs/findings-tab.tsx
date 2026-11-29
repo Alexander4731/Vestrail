@@ -22,6 +22,16 @@ type FindingSortField = "time";
 const FINDING_SORT_FIELDS: readonly FindingSortField[] = ["time"];
 const FINDING_SORT_PREFERENCE_KEY = "artex_task_findings_sort";
 
+function verificationLabel(finding: Finding): string {
+  const v = finding.verification;
+  if (v?.stale) return "证据变化，需复测";
+  if (v?.state === "verified" && v.assurance === "semantic_verified") return "已验证";
+  if (v?.state === "not_reproduced") return "未复现";
+  if (v?.state === "inconclusive") return "无法判断";
+  if (v?.state === "running") return "复测中";
+  return "候选 · 待验证";
+}
+
 function findingLabel(finding: Finding): string {
   if (finding.name?.trim()) return finding.name;
   if (finding.vulnclass?.trim()) return finding.vulnclass;
@@ -62,6 +72,7 @@ function Row({
             className={cn("size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")}
           />
           <StatusBadge domain="severity" value={f.severity} dot />
+          <Badge variant="outline" className="shrink-0">{verificationLabel(f)}</Badge>
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <div className="flex min-w-0 items-center gap-2">
               <span className="truncate font-medium">{findingLabel(f)}</span>
@@ -191,7 +202,10 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     <Card className="overflow-hidden py-0">
       <CardContent className="px-0">
         <div className="flex items-center border-b px-4 py-2 text-xs text-muted-foreground">
-          <span className="min-w-0 flex-1">漏洞</span>
+          <span className="min-w-0 flex-1">
+            发现 {items.length} · 已验证 {items.filter((f) => verificationLabel(f) === "已验证").length}
+            <span className="ml-2">任务完成表示目标流程结束，验证状态以各条发现为准。</span>
+          </span>
           <button
             type="button"
             className="inline-flex items-center gap-1 outline-none focus-visible:underline"
@@ -215,7 +229,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
           <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />
         ))}
         {items.length === 0 && (
-          <p className="px-4 py-8 text-center text-sm text-muted-foreground">本任务及直接关联任务暂无确认发现。</p>
+          <p className="px-4 py-8 text-center text-sm text-muted-foreground">本任务及直接关联任务暂无发现。</p>
         )}
       </CardContent>
     </Card>

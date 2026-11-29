@@ -279,3 +279,51 @@ func TestScopeBatchAndArtifactBoundaries(t *testing.T) {
 		t.Fatal("secondary method suppressed full coverage")
 	}
 }
+
+func TestFinishWorkStringArtifactsAndActionableSchemaErrors(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	exp, err := d.CreateExploration(t.Name(), "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, exp)
+	workDir := t.TempDir()
+	artPath := filepath.Join(workDir, "probe.txt")
+	if err := os.WriteFile(artPath, []byte("HTTP/1.1 200 OK\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ts := NewToolSet(d.Exploration(exp), "worker")
+	ts.SetExecutionContract(workDir, kernel.IntentContract{Scope: "api endpoints"})
+
+	// 1. Historical failure pattern: string elements in valid_artifacts should normalize cleanly.
+	raw := json.RawMessage(`{"delivery_status":"partial_checkpoint","summary":"done partial","checkpoint":{"completed_scope":"/api/v1","remaining_scope":"/api/v2","valid_artifacts":["probe.txt"]}}`)
+	res, err := ts.finishWork().Call(t.Context(), raw, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("expected string valid_artifacts to succeed, got %s (err=%v)", res.Flatten(), err)
+	}
+	if cp := ts.Writes().Checkpoint; cp == nil || len(cp.ValidArtifacts) != 1 || !cp.ValidArtifacts[0].Valid {
+		t.Fatalf("unexpected checkpoint: %+v", cp)
+	}
+
+	// 2. Malformed nested field must report exact field path, NOT "必须提供交付状态和简短说明".
+	ts2 := NewToolSet(d.Exploration(exp), "worker")
+	bad := json.RawMessage(`{"delivery_status":"partial_checkpoint","summary":"has summary","checkpoint":{"completed_scope":["a","b"]}}`)
+	resBad, _ := ts2.finishWork().Call(t.Context(), bad, nil)
+	if !resBad.IsError || !strings.Contains(resBad.Flatten(), "checkpoint.completed_scope") || strings.Contains(resBad.Flatten(), "必须提供交付状态") {
+		t.Fatalf("expected exact field-path error, got: %s", resBad.Flatten())
+	}
+
+	// 3. Default tail trace query must not fail with missing worker column.
+	intentID, err := d.Exploration(exp).AddNode(db.KindIntent, map[string]any{"summary": "trace test"}, 5, "running", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exploration(exp).AppendActivity(db.Activity{NodeID: &intentID, Worker: "worker-1", Kind: "tool_use", Tool: "Bash", Summary: "curl test"}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := d.Exploration(exp).ActivityTraceWindow(db.ActivityTraceQuery{NodeID: intentID, Order: "tail", Limit: 10})
+	if err != nil || len(page.Steps) != 1 || page.Steps[0].Worker != "worker-1" {
+		t.Fatalf("tail trace query failed: page=%+v err=%v", page, err)
+	}
+}

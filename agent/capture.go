@@ -22,11 +22,13 @@ import (
 // exact child-context abort cause so local hard timeouts never degrade to raw
 // DeadlineExceeded across layer boundaries (F01).
 type RunOutcome struct {
-	Text       string
-	Reason     harness.TerminalReason
-	AbortCode  kernel.TerminationCode
-	AbortCause error
-	Err        error
+	Text        string
+	Reason      harness.TerminalReason
+	AbortCode   kernel.TerminationCode
+	AbortCause  error
+	Err         error
+	Turns       int
+	FreshTokens int64
 }
 
 // captureRun drives one agent turn-to-completion over Session.Prompt and emits a
@@ -61,6 +63,7 @@ func captureRunSessionOutcome(ctx context.Context, s *agentcore.Session, store *
 	auditTrace.UseTranscript(store)
 	defer auditTrace.Finish()
 	var reason harness.TerminalReason
+	var turns int
 	rec := func(r db.Activity) {
 		if r.Kind == "text" || r.Kind == "tool_result" {
 			auditTrace.Append(db.InterceptContextEntry{Kind: r.Kind, Tool: r.Tool, ToolUseID: r.ToolUseID, Text: r.Detail, IsError: r.IsError})
@@ -156,6 +159,7 @@ func captureRunSessionOutcome(ctx context.Context, s *agentcore.Session, store *
 				}
 				finalText = ev.Terminal.Text
 				reason = ev.Terminal.Reason
+				turns = ev.Terminal.Turns
 				// the buffered tail text usually equals Terminal.Text (final answer);
 				// drop it to avoid a duplicate record, the result row carries it.
 				if tkind == "text" && strings.TrimSpace(tbuf.String()) == strings.TrimSpace(ev.Terminal.Text) {
@@ -179,16 +183,20 @@ func captureRunSessionOutcome(ctx context.Context, s *agentcore.Session, store *
 		}
 	}
 	flush() // safety: any unflushed text if the stream ended without KindResult
+	endDelta := runUsageDelta(baseUsage, s.Usage())
+	freshUsed := kernel.FreshTokens(endDelta.InputTokens, endDelta.OutputTokens, endDelta.CacheReadTokens, endDelta.CacheWriteTokens)
 	if ctx.Err() != nil && (reason == harness.ReasonAbortedStreaming || reason == harness.ReasonAbortedTools || reason == "") {
 		out := buildCanceledOutcome(ctx, finalText, reason)
+		out.Turns = turns
+		out.FreshTokens = freshUsed
 		if rerr != nil && out.Err == nil {
 			out.Err = rerr
 		}
 		return out
 	}
-	out := RunOutcome{Text: finalText, Reason: reason, Err: rerr}
+	out := RunOutcome{Text: finalText, Reason: reason, Err: rerr, Turns: turns, FreshTokens: freshUsed}
 	switch reason {
-	case harness.ReasonTimeout, harness.ReasonMaxTurns:
+	case harness.ReasonTimeout, harness.ReasonMaxTurns, harness.ReasonTokenBudget:
 		if taskClockFrom(ctx).DeadlineUnix > 0 && time.Now().Unix() >= taskClockFrom(ctx).DeadlineUnix {
 			out.AbortCode = kernel.TermBudgetTask
 		} else {

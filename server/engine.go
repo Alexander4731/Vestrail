@@ -16,6 +16,7 @@ import (
 	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Alexander4731/Vestrail/intercept"
 	"github.com/Alexander4731/Vestrail/kernel"
+	"github.com/Alexander4731/Vestrail/llmpool"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -121,6 +122,7 @@ type Engine struct {
 	// waits for all goroutines, then releases every task-level Engine reference.
 	runtimeMu sync.Mutex
 	runtimes  map[string]*taskRuntime
+	baseCtx   context.Context
 
 	// per-task execution context: each planner.Plan / worker.Execute runs under it,
 	// so pausing can CANCEL an in-flight run (not just skip the next one). Recreated
@@ -149,7 +151,14 @@ type Engine struct {
 	steerMu  sync.Mutex
 	steerBox map[int64][]string
 
-	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
+	plannerRound   sync.Map // taskID -> int, planner round counter (for UI round separators)
+	plannerHealth  sync.Map // taskID -> PlannerHealthSnapshot
+	budgetConfigMu sync.Mutex
+	budgetConfigAt time.Time
+	budgetConfig   globalBudgetSnapshot
+	workerSettle   sync.Map // intentID -> workerSettleEntry (graceful wrap-up on task token cap)
+	workerPools    sync.Map // taskID -> *taskWorkerPool (elastic live worker pool)
+	llmRecoveryGen atomic.Uint64
 
 	// 任务级超时(见 docs/任务级超时与收尾设计.md):
 	settling      sync.Map // taskID -> bool, 任务已进入收尾时序(停止派/领新意图)
@@ -189,6 +198,48 @@ func (e *Engine) nextPlannerRound(taskID string) int {
 	n := v.(int) + 1
 	e.plannerRound.Store(taskID, n)
 	return n
+}
+
+// SetPlannerHealth updates the live planner health view for taskID.
+func (e *Engine) SetPlannerHealth(taskID, state, reason string, retryAt time.Time, failures int) {
+	if taskID == "" {
+		return
+	}
+	var retryUnix int64
+	if !retryAt.IsZero() {
+		retryUnix = retryAt.Unix()
+	}
+	e.plannerHealth.Store(taskID, PlannerHealthSnapshot{
+		State:       state,
+		Reason:      strings.TrimSpace(reason),
+		RetryAtUnix: retryUnix,
+		Failures:    failures,
+	})
+}
+
+// PlannerHealth returns the current planner health snapshot for taskID.
+func (e *Engine) PlannerHealth(taskID string) PlannerHealthSnapshot {
+	if v, ok := e.plannerHealth.Load(taskID); ok {
+		return v.(PlannerHealthSnapshot)
+	}
+	return PlannerHealthSnapshot{State: PlannerHealthReady}
+}
+
+// NotifyLLMRecovered bumps the global LLM recovery generation so any planner
+// waiting on model cooldown or needs_configuration wakes up immediately without
+// waiting for its timer. User-paused and terminal tasks stay untouched.
+func (e *Engine) NotifyLLMRecovered() {
+	e.llmRecoveryGen.Add(1)
+	if e.m == nil {
+		return
+	}
+	for _, task := range e.m.List() {
+		lc := task.lifecycleSnapshot()
+		if lc.Paused || lc.Queued || isTerminalStatus(lc.Status) || e.IsPaused(task.ID) {
+			continue
+		}
+		task.Notify()
+	}
 }
 
 // Pause stops a task: marks it paused AND cancels any in-flight planner/worker run
@@ -247,12 +298,31 @@ func (e *Engine) registerTaskRoutines(parent context.Context, taskID string, cou
 	defer e.runtimeMu.Unlock()
 	rt := e.runtimes[taskID]
 	if rt == nil {
-		ctx, cancel := context.WithCancel(parent)
+		base := e.baseCtx
+		if base == nil {
+			base = parent
+		}
+		if base == nil {
+			base = context.Background()
+		}
+		ctx, cancel := context.WithCancel(base)
 		rt = &taskRuntime{ctx: ctx, cancel: cancel}
 		e.runtimes[taskID] = rt
 	}
 	rt.wg.Add(count)
 	return rt
+}
+
+func (e *Engine) taskRootContext(taskID string) context.Context {
+	e.runtimeMu.Lock()
+	defer e.runtimeMu.Unlock()
+	if rt := e.runtimes[taskID]; rt != nil && rt.ctx != nil {
+		return rt.ctx
+	}
+	if e.baseCtx != nil {
+		return e.baseCtx
+	}
+	return nil // no known owner yet; the server's caller must supply its root
 }
 
 func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
@@ -315,6 +385,8 @@ func (e *Engine) StopTask(taskID string) {
 	})
 	e.dropCnt.Delete(taskID)
 	e.plannerRound.Delete(taskID)
+	e.plannerHealth.Delete(taskID)
+	e.workerPools.Delete(taskID)
 	e.settling.Delete(taskID)
 	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)
@@ -457,7 +529,11 @@ func (e *Engine) ActiveLLMCalls(taskID string) int64 {
 func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix()) }
 
 func NewEngine(m *Manager) *Engine {
-	return &Engine{m: m, debounce: 2500 * time.Millisecond, bc: NewBroadcaster(),
+	return newEngine(m, nil)
+}
+
+func newEngine(m *Manager, root context.Context) *Engine {
+	return &Engine{m: m, baseCtx: root, debounce: 2500 * time.Millisecond, bc: NewBroadcaster(),
 		channelPool: newChannelPoolTracker(),
 		resources:   newIntentResourceTracker(),
 		execCancel:  map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
@@ -673,8 +749,12 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 				"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
 		}
 	}
+	var rollback func()
 	if h.failures != nil {
-		if blocked, reason := h.failures.before(name, rawToolInputFromCtx(ctx, input)); blocked {
+		var blocked bool
+		var reason string
+		blocked, reason, rollback = h.failures.reserveBefore(name, rawToolInputFromCtx(ctx, input))
+		if blocked {
 			return true, reason, nil
 		}
 	}
@@ -682,12 +762,12 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 	if h.inner != nil {
 		blocked, reason, next := h.inner.PreToolUse(ctx, name, input)
 		if blocked {
+			if rollback != nil {
+				rollback()
+			}
 			return true, reason, next
 		}
 		updated = next
-	}
-	if h.failures != nil {
-		h.failures.recordAdmittedProbe(name)
 	}
 	return false, "", updated
 }
@@ -855,7 +935,6 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
-	workers := e.m.Workers()
 	e.deleteMu.RLock()
 	if e.stopping || ctx.Err() != nil || e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
@@ -863,18 +942,16 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	}
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
 		e.deleteMu.RUnlock()
-		t.Notify() // already running — just nudge a planning round
+		e.reconcileTaskWorkersLive(t)
+		t.Notify() // already running — reconcile pool & nudge a planning round
 		return
 	}
-	rt := e.registerTaskRoutines(ctx, t.ID, 2+workers)
+	rt := e.registerTaskRoutines(ctx, t.ID, 2)
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.executionRecoveryLoop(loopCtx, t) })
-	for i := 0; i < workers; i++ {
-		name := fmt.Sprintf("work#%d", i+1)
-		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
-	}
+	e.reconcileTaskWorkersLive(t)
 	e.startDeadlineCoordinator(ctx, t) // 任务级超时定时器(仅 timeout>0;去重)
 	// 仅在「完全没有活动意图(open+running)」时才 kick 首轮规划。带种子意图的任务:种子已
 	// 是 open,或已被上面刚起的 worker 抢先 claim 成 running——两种都算「有活干」,一律跳过
@@ -944,6 +1021,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	var retryAt time.Time
 	var lastPlanAt time.Time
 	var lastGraphState string
+	seenRecoveryGen := e.llmRecoveryGen.Load()
+	configurationBlocked := false
 	endBackoff := func() {}
 	defer func() { endBackoff() }()
 
@@ -951,9 +1030,19 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	runRound := func(src string) {
 		nextRound = interval
 		nextTimerSrc = "heartbeat"
+		if curGen := e.llmRecoveryGen.Load(); curGen != seenRecoveryGen {
+			seenRecoveryGen = curGen
+			retryAt = time.Time{}
+			failures = 0
+			configurationBlocked = false
+		}
+		if configurationBlocked {
+			nextTimerSrc = "needs_config"
+			return // graph events do not repair a credential/configuration failure
+		}
 		if wait := time.Until(retryAt); wait > 0 && !e.IsPaused(t.ID) {
 			nextTimerSrc = "backoff"
-			nextRound = wait // notifications cannot bypass the provider cooldown
+			nextRound = wait // ordinary notifications cannot bypass active provider cooldown
 			return
 		}
 		endBackoff()
@@ -980,6 +1069,13 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			previousPlanner = planner
 		}
 		if planner == nil {
+			if !e.IsPaused(t.ID) && !isTerminalStatus(t.lifecycleSnapshot().Status) {
+				reason := "当前任务暂无可用 LLM 模型配置，等待模型恢复；在跑执行与结果写回继续运行"
+				if llmSt := t.llmStateSnapshot(); llmSt.FailoverReason != "" {
+					reason = llmSt.FailoverReason
+				}
+				e.SetPlannerHealth(t.ID, PlannerHealthNeedsConfig, preview(reason, 200), time.Time{}, failures)
+			}
 			nextTimerSrc = "readiness"
 			nextRound = 2 * time.Second
 			return // recheck readiness without waiting the ten-minute heartbeat
@@ -1040,13 +1136,14 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// e.debounce < 500ms (fast unit tests).
 		if src == "edge" && e.debounce >= 500*time.Millisecond && !lastPlanAt.IsZero() {
 			if rem := plannerSaturatedCooldown - time.Since(lastPlanAt); rem > 0 && onlyDoneTriggers(t.peekTriggers()) {
-				if openCount, err := t.Store.CountOpenIntents(); err == nil && openCount >= e.m.Workers() {
+				wp := e.WorkerPoolStatus(t)
+				if wp.ClaimableReady >= wp.Desired {
 					nextTimerSrc = "cooldown"
 					if rem < nextRound {
 						nextRound = rem
 					}
-					log.Printf("[planner] task %s 队列已饱和(open=%d>=workers=%d)，合并普通 done 触发，%s 后统一规划",
-						t.ID, openCount, e.m.Workers(), rem.Round(time.Second))
+					log.Printf("[planner] task %s 就绪队列已饱和(claimable=%d>=desired=%d)，合并普通 done 触发，%s 后统一规划",
+						t.ID, wp.ClaimableReady, wp.Desired, rem.Round(time.Second))
 					return
 				}
 			}
@@ -1059,6 +1156,14 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.touch(t.ID)
 		emit := func(r db.Activity) { e.emitActivity(t, r) }
 		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
+		ectx = agent.WithLiveBudget(ectx, func() agent.LiveBudgetConfig {
+			eff := e.resolveTaskBudgetConfig(t)
+			return agent.LiveBudgetConfig{
+				MaxTurns:   eff.PlannerMaxTurns,
+				RunTimeout: time.Duration(eff.PlannerRunSeconds) * time.Second,
+				TaskClock:  agent.TaskClock{DeadlineUnix: e.taskDeadline(t)},
+			}
+		})
 		ectx, releaseBudget := e.observeRunBudget(ectx, t.ID)
 		defer releaseBudget()
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
@@ -1069,18 +1174,26 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// UI can separate rounds in the transcript (kind='round').
 		e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 			Summary: fmt.Sprintf("第 %d 轮规划", e.nextPlannerRound(t.ID))})
-		// what fired this round (worker done / finding; may be several — debounce
-		// coalesces a burst; empty for time/heartbeat wakes).
-		triggers := t.drainTriggers()
+		// 2PC trigger snapshot: peek triggers with sequence cursor before Plan();
+		// only ack up to trigCursor once Plan() completes cleanly so LLM failures
+		// never lose worker done/finding triggers and mid-round arrivals stay queued.
+		triggers, trigCursor, triggerErr := t.readTriggerSnapshot()
+		if triggerErr != nil {
+			log.Printf("[planner] task %s trigger snapshot unavailable: %v", t.ID, triggerErr)
+			nextRound, nextTimerSrc = 5*time.Second, "retry"
+			return
+		}
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		before, progressErr := t.Store.GraphProgress()
 		if progressErr != nil {
 			nextRound, nextTimerSrc = 5*time.Second, "retry"
 			return
 		}
+		e.SetPlannerHealth(t.ID, PlannerHealthPlanning, "", time.Time{}, failures)
 		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.lifecycleSnapshot().Goal, triggers, emit)
 		lastPlanAt = time.Now()
 		if err == nil {
+			t.ackTriggers(trigCursor)
 			lastGraphState = graphState
 		}
 		if err == nil && met {
@@ -1092,9 +1205,20 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			met = verified
 		}
 		switch {
+		case err != nil && ectx.Err() == nil && isTaskTokenBudgetError(err):
+			// Task fresh-token budget reached: stay in waiting_budget without pausing task
+			// or losing triggers (2PC keeps triggers queued until operator raises budget).
+			eff := e.ResolveTaskBudget(t)
+			e.SetPlannerHealth(t.ID, PlannerHealthWaitingBudget, preview(err.Error(), 200), time.Time{}, 0)
+			e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+				Summary: fmt.Sprintf("任务实际消耗 Token 已达预算上限（%d / %d），规划器进入等待预算状态；在跑意图写回收尾不受影响，调高预算后自动续跑", eff.TaskFreshUsed, eff.TaskTokenBudget)})
+			failures = 0
+			nextRound = 30 * time.Second
+			nextTimerSrc = "waiting_budget"
 		case err != nil && ectx.Err() == nil && (errors.Is(err, agent.ErrLocalRunBudgetExceeded) || errors.Is(err, agent.AbortRunHardTimeout)):
-			// Local per-round budget ended cleanly (F01): do NOT misclassify as transient
-			// model unavailability and do NOT trigger 4s retry backoff or pauseForInput.
+			// A partial round does not acknowledge its input batch. Idempotent graph
+			// writes allow the next round to finish processing the same triggers.
+			e.SetPlannerHealth(t.ID, PlannerHealthReady, "", time.Time{}, 0)
 			log.Printf("[planner] task %s 本轮规划到达本地预算上限，等待下一次触发: %v", t.ID, err)
 			failures = 0
 		case err != nil && ectx.Err() == nil:
@@ -1102,19 +1226,52 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			failures = min(failures+1, 6)
 			if retryablePlannerModelError(err) {
 				nextRound = plannerModelBackoff(failures)
+				var cooling *llmpool.CoolingError
+				if errors.As(err, &cooling) {
+					nextRound = max(nextRound, time.Until(cooling.RetryAt))
+				}
 				nextTimerSrc = "backoff"
 				retryAt = time.Now().Add(nextRound)
+				e.SetPlannerHealth(t.ID, PlannerHealthWaitingModel, preview(err.Error(), 200), retryAt, failures)
 				endBackoff = intercept.BeginPhase(ectx, "backoff")
 				e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-					Summary: fmt.Sprintf("规划模型暂时不可用，%s 后自动重试；现有执行和恢复继续运行", nextRound)})
+					Summary: fmt.Sprintf("规划模型暂时不可用，%s 后自动重试；现有执行和结果写回继续运行", nextRound)})
+			} else if needsConfigurationPlannerError(err) {
+				// Isolate control-plane LLM configuration/quota errors from data-plane workers:
+				// NEVER call pauseForInput (which kills running workers and sets paused=true).
+				configurationBlocked = true
+				nextRound = interval
+				nextTimerSrc = "needs_config"
+				retryAt = time.Time{}
+				e.SetPlannerHealth(t.ID, PlannerHealthNeedsConfig, preview(err.Error(), 200), retryAt, failures)
+				endBackoff = intercept.BeginPhase(ectx, "backoff")
+				e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+					Summary: "规划模型配置或额度当前不可用（在跑 Worker 与结果接收不受影响，修改/恢复模型后立即自动续跑）: " + preview(err.Error(), 180)})
 			} else {
-				e.pauseForInput(t, "规划无法继续，请检查模型配置或补充任务信息: "+err.Error())
+				e.pauseForInput(t, "规划无法继续，请检查任务数据或执行环境: "+err.Error())
 			}
 		case ectx.Err() != nil:
 			failures, emptyRounds = 0, 0
 			return
 		case met:
+			e.SetPlannerHealth(t.ID, PlannerHealthReady, "", time.Time{}, 0)
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
+			ownsSettlement := e.markSettling(t.ID)
+			if ownsSettlement {
+				defer func() {
+					if !isTerminalStatus(t.lifecycleSnapshot().Status) {
+						e.settling.Delete(t.ID)
+					}
+				}()
+			}
+			e.settleGoalWorkers(ectx, t)
+			if ectx.Err() != nil {
+				return
+			}
+			if stillMet, err := t.Store.AllGoalsMet(); err != nil || !stillMet {
+				nextRound, nextTimerSrc = 5*time.Second, "retry"
+				return
+			}
 			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
 			if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
 				log.Printf("[planner] task %s 标记完成落库失败: %v", t.ID, err)
@@ -1122,12 +1279,11 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			} else if !won {
 				return
 			}
-			// 任务已判完成 → 立刻取消在跑的 worker：它们手头的意图跑出来也没意义了。
-			// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
-			// 归为 stopped(而非 blocked)。
+			// The bounded delivery window has closed; cancel any remaining work.
 			e.resources.forgetWaitingTask(t.ID)
 			e.cancelExec(t.ID, agent.AbortGoalMet)
 		default:
+			e.SetPlannerHealth(t.ID, PlannerHealthReady, "", time.Time{}, 0)
 			log.Printf("[planner] task %s 规划完成", t.ID)
 			failures = 0
 			after, progressErr := t.Store.GraphProgress()
@@ -1255,6 +1411,15 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 	ectx := e.phaseContext(baseExec, t.ID)
 	if !adHoc {
 		ectx = e.clockCtx(ectx, t, false)
+		ectx = agent.WithLiveBudget(ectx, func() agent.LiveBudgetConfig {
+			eff := e.resolveTaskBudgetConfig(t)
+			return agent.LiveBudgetConfig{
+				MaxTurns:       eff.WorkerMaxTurns,
+				RunTimeout:     time.Duration(eff.WorkerRunSeconds) * time.Second,
+				MaxFreshTokens: eff.WorkerTokenBudget,
+				TaskClock:      agent.TaskClock{DeadlineUnix: e.taskDeadline(t)},
+			}
+		})
 	}
 	if !adHoc {
 		var releaseBudget func()
@@ -1364,7 +1529,12 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 	workCtx = intercept.WithRecoverySummary(workCtx, e.m.pg.RecoverySummary(workCtx, t.ID, iid))
 	// nudges 有意建在 model_error 重跑循环之外:空转续跑的上限是「这条意图」的总量，
 	// 重跑一轮不该把额度清零重来。
-	failureGuard := newWorkerFailureGuardWithBudget(workCancel, intentMaxToolCalls(intent))
+	intentToolCap := intentMaxToolCalls(intent)
+	initProbeCap, _ := e.effectiveProbeToolCap(t, intentToolCap)
+	failureGuard := newWorkerFailureGuardWithBudget(workCancel, initProbeCap)
+	failureGuard.setMaxProbeToolsResolver(func() (int, string) {
+		return e.effectiveProbeToolCap(t, intentToolCap)
+	})
 	var contract kernel.IntentContract
 	_ = json.Unmarshal(intent.Payload, &contract)
 	coverageScope := contract.Scope
@@ -1400,6 +1570,8 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 	}
 	failureGuard.seedCoverage(coverageScope, baselineBatches)
 	workCtx, requestSettlement := harness.WithSettlementRequest(workCtx)
+	e.workerSettle.Store(intent.ID, workerSettleEntry{taskID: t.ID, request: requestSettlement})
+	defer e.workerSettle.Delete(intent.ID)
 	failureGuard.setSettlementRequester(func(kernel.TerminationCode) { requestSettlement(harness.ReasonMaxTurns) })
 	workCtx = agent.WithRunEvidence(workCtx, func() []kernel.EvidenceBatch { return failureGuard.evidenceBatches(false) }, func(batches []kernel.EvidenceBatch) {
 		accepted := []kernel.EvidenceBatch{}
@@ -1456,6 +1628,8 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 		if wrote.AbortCode != "" {
 			totalWrites.AbortCode = wrote.AbortCode
 		}
+		totalWrites.Turns += wrote.Turns
+		totalWrites.FreshTokens += wrote.FreshTokens
 	}
 	execute()
 	// model_error 收场 → 额外重跑几次（退避后再试）。仅在意图仍属本 work、任务
@@ -1484,9 +1658,11 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 	killed := errors.Is(workCause, agent.AbortKilledByPlanner)
 	localBudgetHit := wrote.AbortCode.IsBudgetTerm() ||
 		errors.Is(err, agent.ErrLocalRunBudgetExceeded) ||
+		isTaskTokenBudgetError(err) ||
 		errors.Is(workCause, agent.AbortRunHardTimeout) ||
 		reason == harness.ReasonTimeout ||
-		reason == harness.ReasonMaxTurns
+		reason == harness.ReasonMaxTurns ||
+		reason == harness.ReasonTokenBudget
 	action, completeWork := e.detachWork(intent.ID)
 	if action == "" {
 		switch {
@@ -1528,6 +1704,8 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 			termCode = kernel.TermRepeatedToolFailure
 		case wrote.AbortCode != "":
 			termCode = wrote.AbortCode
+		case isTaskTokenBudgetError(err):
+			termCode = kernel.TermBudgetTask
 		default:
 			termCode = kernel.TermBudgetRun
 		}
@@ -1619,6 +1797,27 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 		inputVersions[id] = version
 	}
 	gain.Assets = wrote.Assets
+	var budgetDim, budgetSrc string
+	var budgetLim, budgetUsed int64
+	if termCode.IsBudgetTerm() {
+		eff := e.ResolveTaskBudget(t)
+		hitToolLim, hitToolUsed, hitToolSrc := failureGuard.budgetHitInfo()
+		switch {
+		case hitToolLim > 0:
+			budgetDim, budgetLim, budgetUsed, budgetSrc = "tool_calls", int64(hitToolLim), int64(hitToolUsed), hitToolSrc
+		case isTaskTokenBudgetError(err) || (reason == harness.ReasonTokenBudget && eff.TaskTokenBudget > 0 && eff.TaskFreshUsed >= eff.TaskTokenBudget):
+			termCode = kernel.TermBudgetTask
+			budgetDim, budgetLim, budgetUsed, budgetSrc = "tokens", eff.TaskTokenBudget, eff.TaskFreshUsed, eff.TaskTokenSrc
+		case reason == harness.ReasonTokenBudget:
+			budgetDim, budgetLim, budgetUsed, budgetSrc = "tokens", eff.WorkerTokenBudget, wrote.FreshTokens, eff.WorkerTokenSrc
+		case termCode == kernel.TermBudgetTask:
+			budgetDim, budgetLim, budgetUsed, budgetSrc = "task_time", int64(eff.TimeoutSeconds), int64(eff.TimeoutSeconds), eff.TimeoutSecSrc
+		case reason == harness.ReasonTimeout || errors.Is(workCause, agent.AbortRunHardTimeout):
+			budgetDim, budgetLim, budgetUsed, budgetSrc = "run_time", int64(eff.WorkerRunSeconds), int64(eff.WorkerRunSeconds), eff.WorkerRunSecSrc
+		case reason == harness.ReasonMaxTurns:
+			budgetDim, budgetLim, budgetUsed, budgetSrc = "turns", int64(eff.WorkerMaxTurns), int64(wrote.Turns), eff.WorkerMaxTurnsSrc
+		}
+	}
 	receipt := kernel.RunReceipt{
 		TaskID:                wTaskID,
 		ExplorationID:         t.Store.ID(),
@@ -1630,6 +1829,11 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 		FactsWritten:          wrote.Facts,
 		AssetsWritten:         wrote.Assets,
 		FindingsWritten:       wrote.Findings,
+		BudgetDimension:       budgetDim,
+		BudgetLimit:           budgetLim,
+		BudgetUsed:            budgetUsed,
+		BudgetSource:          budgetSrc,
+		HasCheckpoint:         wrote.Checkpoint != nil,
 		ValidBatches:          acceptedBatches,
 		Checkpoint:            wrote.Checkpoint,
 		Summary:               preview(wrote.FinalText, 240),

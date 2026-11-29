@@ -148,6 +148,11 @@ type Options struct {
 	MaxTurns int
 	// MaxDuration bounds wall-clock exploration time (0 = off).
 	MaxDuration time.Duration
+	// MaxFreshTokens bounds fresh non-cached token consumption per run (0 = off).
+	MaxFreshTokens int64
+	// LiveLimitsFunc, when non-nil, overrides MaxTurns/MaxDuration/MaxFreshTokens
+	// dynamically at every turn boundary so mid-run budget edits take effect live.
+	LiveLimitsFunc func() harness.LiveLimits
 	// SettleDuration bounds the wrap-up settlement window after MaxDuration/MaxTurns (0 = inherit ctx).
 	SettleDuration time.Duration
 	// Settlement, when set with a Prompt, runs a bounded wrap-up phase when a budget
@@ -393,6 +398,9 @@ func (s *Session) Resume(sessionID string) error {
 			s.lastInputTokens = r.Usage.InputTokens
 		}
 	}
+	if s.lastInputTokens > 0 {
+		s.SeedCompactionReference(s.lastInputTokens)
+	}
 	s.sessionID = sessionID
 	s.writer = s.store.ResumeWriter(sessionID, transcript.LastUUID(recs))
 	return nil
@@ -517,6 +525,8 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		Temperature:              s.opts.Temperature,
 		MaxTurns:                 s.opts.MaxTurns,
 		MaxDuration:              s.opts.MaxDuration,
+		MaxFreshTokens:           s.opts.MaxFreshTokens,
+		LiveLimitsFunc:           s.opts.LiveLimitsFunc,
 		SettleDuration:           s.opts.SettleDuration,
 		Settlement:               s.opts.Settlement,
 		MaxConcurrency:           s.opts.MaxConcurrency,

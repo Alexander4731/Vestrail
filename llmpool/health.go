@@ -37,22 +37,28 @@ func (s State) Open() bool { return time.Now().Before(s.OpenUntil) }
 // key) trip on the first regardless. Overridable via Registry.SetPolicy.
 const softTripAfter = 3
 
-// Registry holds the circuit-breaker state of every profile, keyed by profile id.
-// It is process-wide and outlives any single Pool instance, so rebuilding the pool
-// (saving an unrelated profile, toggling a setting) never clears what we've learned
-// about which backends are broken.
+// SlotKey identifies either a whole channel (Model == "") or a specific model
+// slot inside that channel (Model != "").
+type SlotKey struct {
+	ProfileID int64
+	Model     string
+}
+
+// Registry holds the two-level circuit-breaker state of every channel and model
+// slot. It is process-wide and outlives any single Pool instance, so rebuilding
+// the pool never clears what we've learned about broken backends.
 type Registry struct {
-	mu sync.Mutex
-	m  map[int64]*State
+	mu      sync.Mutex
+	m       map[SlotKey]*State
+	probing map[SlotKey]bool
 
-	// persist / forget mirror state to the DB so a cooling-off window survives a
-	// restart. Both may be nil (no DB); both are called off the hot path.
-	persist func(id int64, st State)
-	forget  func(id int64)
+	// persist / forget mirror legacy channel-level state to the DB; persistSlot /
+	// forgetSlot mirror two-level (profile_id, model) state.
+	persist     func(id int64, st State)
+	forget      func(id int64)
+	persistSlot func(key SlotKey, st State)
+	forgetSlot  func(key SlotKey)
 
-	// softTrip / cooldown are the operator-set overrides (0 = use the built-in
-	// default / ladder). They live here rather than being read per failure because
-	// Trip runs on the failure path of every request.
 	softTrip int
 	cooldown time.Duration
 }
@@ -65,6 +71,13 @@ func (r *Registry) SetPolicy(softTrip int, cooldown time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.softTrip, r.cooldown = softTrip, cooldown
+}
+
+// SetSlotPersistence installs optional persistence callbacks for (profile_id, model) slots.
+func (r *Registry) SetSlotPersistence(persist func(SlotKey, State), forget func(SlotKey)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.persistSlot, r.forgetSlot = persist, forget
 }
 
 // tripAfter is the effective consecutive-transient-failure threshold. Callers
@@ -90,57 +103,168 @@ func (r *Registry) coolFor(trips int) time.Duration {
 
 // NewRegistry builds an empty registry. persist/forget may be nil.
 func NewRegistry(persist func(id int64, st State), forget func(id int64)) *Registry {
-	return &Registry{m: map[int64]*State{}, persist: persist, forget: forget}
+	return &Registry{
+		m:       map[SlotKey]*State{},
+		probing: map[SlotKey]bool{},
+		persist: persist,
+		forget:  forget,
+	}
 }
 
-// Restore seeds state loaded from the DB at startup (bypasses persistence).
+// Restore seeds channel-level state loaded from the DB at startup (bypasses persistence).
 func (r *Registry) Restore(id int64, st State) {
+	r.RestoreSlot(SlotKey{ProfileID: id}, st)
+}
+
+// RestoreSlot seeds slot-level state loaded from the DB at startup.
+func (r *Registry) RestoreSlot(key SlotKey, st State) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cp := st
-	r.m[id] = &cp
+	r.m[key] = &cp
 }
 
-// Get returns a copy of one profile's state.
+// Get returns a copy of one profile's channel-level state.
 func (r *Registry) Get(id int64) State {
+	return r.GetSlot(SlotKey{ProfileID: id})
+}
+
+// GetSlot returns a copy of one slot's state.
+func (r *Registry) GetSlot(key SlotKey) State {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if st := r.m[id]; st != nil {
+	if st := r.m[key]; st != nil {
 		return *st
 	}
 	return State{}
 }
 
-// IsOpen reports whether a profile is in its cooling-off window.
+// IsOpen reports whether a profile's channel-level breaker is in its cooling-off window.
 func (r *Registry) IsOpen(id int64) bool { return r.Get(id).Open() }
 
-// Pass records a successful call: clears the failure counters so a profile that
-// recovers is fully trusted again (and drops the persisted row).
-func (r *Registry) Pass(id int64) {
+// IsSlotOpen reports whether either the whole channel (id, "") OR the specific
+// model slot (id, model) is currently in its cooling-off window.
+func (r *Registry) IsSlotOpen(id int64, model string) bool {
 	r.mu.Lock()
-	st := r.m[id]
-	if st == nil || (st.Fails == 0 && st.Trips == 0 && st.OpenUntil.IsZero()) {
-		r.mu.Unlock()
-		return // already clean — nothing to write
+	defer r.mu.Unlock()
+	if st := r.m[SlotKey{ProfileID: id}]; st != nil && st.Open() {
+		return true
 	}
-	delete(r.m, id)
-	forget := r.forget
-	r.mu.Unlock()
-	if forget != nil {
-		forget(id)
+	if model != "" {
+		if st := r.m[SlotKey{ProfileID: id, Model: model}]; st != nil && st.Open() {
+			return true
+		}
+	}
+	return false
+}
+
+// TryAcquireProbe enforces single-flight half-open probing: when a slot or channel
+// had previously tripped (Trips > 0) and its cooldown window just expired, only ONE
+// concurrent request may probe it; sibling workers skip to healthy candidates until
+// the probe either calls PassSlot or TripSlot. Healthy slots (Trips == 0) always pass.
+func (r *Registry) TryAcquireProbe(id int64, model string) (allowed bool, release func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	chKey := SlotKey{ProfileID: id}
+	slotKey := SlotKey{ProfileID: id, Model: model}
+	var needsProbe []SlotKey
+	if st := r.m[chKey]; st != nil {
+		if st.Open() {
+			return false, func() {}
+		}
+		if st.Trips > 0 {
+			if r.probing[chKey] {
+				return false, func() {}
+			}
+			needsProbe = append(needsProbe, chKey)
+		}
+	}
+	if model != "" {
+		if st := r.m[slotKey]; st != nil {
+			if st.Open() {
+				return false, func() {}
+			}
+			if st.Trips > 0 {
+				if r.probing[slotKey] {
+					return false, func() {}
+				}
+				needsProbe = append(needsProbe, slotKey)
+			}
+		}
+	}
+	if len(needsProbe) == 0 {
+		return true, func() {}
+	}
+	for _, k := range needsProbe {
+		r.probing[k] = true
+	}
+	var once sync.Once
+	return true, func() {
+		once.Do(func() {
+			r.mu.Lock()
+			for _, k := range needsProbe {
+				delete(r.probing, k)
+			}
+			r.mu.Unlock()
+		})
 	}
 }
 
-// Trip records a failed call. hard=true marks a deterministic failure (no credit,
-// invalid key, missing model) which opens the breaker immediately; hard=false is a
-// transient one (429 / 5xx / network) that needs softTripAfter in a row. Returns
-// true when this call is what opened the breaker, so the caller can log it once.
-func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
+// Pass records a successful channel-level call.
+func (r *Registry) Pass(id int64) {
+	r.PassSlot(id, "")
+}
+
+// PassSlot records a successful call on (id, model), clearing both any expired
+// channel-level half-open state and this model slot's failure counters.
+func (r *Registry) PassSlot(id int64, model string) {
+	keys := []SlotKey{{ProfileID: id}}
+	if model != "" {
+		keys = append(keys, SlotKey{ProfileID: id, Model: model})
+	}
+	var forgotChannel bool
+	var forgotSlots []SlotKey
 	r.mu.Lock()
-	st := r.m[id]
+	for _, k := range keys {
+		st := r.m[k]
+		if st == nil || (st.Fails == 0 && st.Trips == 0 && st.OpenUntil.IsZero()) {
+			continue
+		}
+		delete(r.m, k)
+		delete(r.probing, k)
+		forgotSlots = append(forgotSlots, k)
+		if k.Model == "" {
+			forgotChannel = true
+		}
+	}
+	forget := r.forget
+	forgetSlot := r.forgetSlot
+	r.mu.Unlock()
+	if forgotChannel && forget != nil {
+		forget(id)
+	}
+	if forgetSlot != nil {
+		for _, k := range forgotSlots {
+			forgetSlot(k)
+		}
+	}
+}
+
+// Trip records a failed channel-level call.
+func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
+	return r.TripSlot(id, "", errMsg, hard)
+}
+
+// TripSlot records a failed call against (id, model). Use model="" for channel-wide
+// failures (401/402/403/shared account quota) and model="<name>" for model-specific
+// failures (404/model_not_found/429/5xx/timeout).
+func (r *Registry) TripSlot(id int64, model, errMsg string, hard bool, retryAt ...time.Time) (tripped bool) {
+	key := SlotKey{ProfileID: id, Model: model}
+	r.mu.Lock()
+	st := r.m[key]
 	if st == nil {
 		st = &State{}
-		r.m[id] = st
+		r.m[key] = st
 	}
 	st.Fails++
 	st.LastError = errMsg
@@ -149,36 +273,83 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 	if hard || (softTrip > 0 && st.Fails >= softTrip) {
 		st.Trips++
 		st.OpenUntil = time.Now().Add(r.coolFor(st.Trips))
-		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
+		st.Fails = 0
+		tripped = true
+	}
+	if len(retryAt) > 0 && retryAt[0].After(st.OpenUntil) && retryAt[0].After(time.Now()) {
+		if !tripped {
+			st.Trips++
+		}
+		st.OpenUntil = retryAt[0]
+		st.Fails = 0
 		tripped = true
 	}
 	snap := *st
 	persist := r.persist
+	persistSlot := r.persistSlot
 	r.mu.Unlock()
-	if persist != nil {
+	if model == "" && persist != nil {
 		persist(id, snap)
+	}
+	if persistSlot != nil {
+		persistSlot(key, snap)
 	}
 	return tripped
 }
 
-// Reset clears one profile's state — the UI's "立即恢复" action.
+// Reset clears one profile's channel state AND all its model slots.
 func (r *Registry) Reset(id int64) {
+	r.ResetSlot(id, "*")
+}
+
+// ResetSlot clears either a single model slot or (when model == "*" or "") the
+// entire profile's channel + slot breaker states.
+func (r *Registry) ResetSlot(id int64, model string) {
 	r.mu.Lock()
-	delete(r.m, id)
+	if model == "*" || model == "" {
+		for k := range r.m {
+			if k.ProfileID == id && (model == "*" || k.Model == "") {
+				delete(r.m, k)
+				delete(r.probing, k)
+			}
+		}
+	} else {
+		k := SlotKey{ProfileID: id, Model: model}
+		delete(r.m, k)
+		delete(r.probing, k)
+	}
 	forget := r.forget
+	forgetSlot := r.forgetSlot
 	r.mu.Unlock()
-	if forget != nil {
+	if (model == "*" || model == "") && forget != nil {
 		forget(id)
+	}
+	if forgetSlot != nil {
+		forgetSlot(SlotKey{ProfileID: id, Model: model})
 	}
 }
 
-// Snapshot returns a copy of all tracked state, for the status API.
+// Snapshot returns a copy of channel-level state keyed by profile id, preserving
+// full compatibility with existing callers.
 func (r *Registry) Snapshot() map[int64]State {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make(map[int64]State, len(r.m))
-	for id, st := range r.m {
-		out[id] = *st
+	out := make(map[int64]State)
+	for k, st := range r.m {
+		if k.Model == "" {
+			out[k.ProfileID] = *st
+		}
+	}
+	return out
+}
+
+// SlotSnapshot returns a copy of all tracked channel + model-slot states.
+func (r *Registry) SlotSnapshot() map[SlotKey]State {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[SlotKey]State, len(r.m))
+	for k, st := range r.m {
+		out[k] = *st
 	}
 	return out
 }

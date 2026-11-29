@@ -11,6 +11,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Alexander4731/Vestrail/db"
@@ -20,6 +21,19 @@ import (
 
 type taskIDContextKey struct{}
 type workerContextKey struct{}
+
+var globalUsageObserver atomic.Value
+
+type usageObserverHolder struct {
+	fn func(db.LLMUsage)
+}
+
+// SetUsageObserver installs an optional process-wide callback invoked synchronously
+// whenever an LLM call settles usage (before DB persistence), powering live task
+// fresh-token budget accounting without polling PostgreSQL.
+func SetUsageObserver(fn func(db.LLMUsage)) {
+	globalUsageObserver.Store(usageObserverHolder{fn: fn})
+}
 
 // WithTaskID attaches the owning task registry id to an LLM call. Session ids
 // are based on exploration ids, which are not interchangeable with task ids.
@@ -155,17 +169,8 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	return func(yield func(llm.StreamEvent, error) bool) {
 		callID := uuid.NewString()
 		attribution := callAttribution(ctx, session, worker, expID)
-		attempts := 0
-		var attemptUsage llm.Usage
-		ctx = llm.WithAttemptObserver(ctx, func(usage llm.Usage, err error) {
-			attempts++
-			attemptUsage.Add(usage)
-			status := "ok"
-			if err != nil {
-				status = "error"
-			}
-			r.recordUsage(taskID, attribution.ExplorationID, worker, usage, int(time.Since(start).Milliseconds()), status, callID, attempts, attribution, session)
-		})
+		meter := r.newAttemptMeter(taskID, worker, callID, session, attribution, start)
+		ctx = meter.attach(ctx)
 		var (
 			textBuf     strings.Builder
 			thinkingBuf strings.Builder
@@ -180,16 +185,11 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				return
 			}
 			finished = true
-			status := "ok"
-			if err != nil {
-				status = "error"
-			}
 			// Lightweight metering row — always written.
-			if attempts == 0 {
-				r.recordUsage(taskID, attribution.ExplorationID, worker, usage, int(time.Since(start).Milliseconds()), status, callID, 1, attribution, session)
-			} else {
-				usage = attemptUsage
+			if meter.active || (meter.observed == 0 && !meter.denied) {
+				meter.settle(usage, err)
 			}
+			usage = meter.usage
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -266,27 +266,13 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 
 	callID := uuid.NewString()
 	attribution := callAttribution(ctx, session, worker, expID)
-	attempts := 0
-	var attemptUsage llm.Usage
-	ctx = llm.WithAttemptObserver(ctx, func(usage llm.Usage, err error) {
-		attempts++
-		attemptUsage.Add(usage)
-		status := "ok"
-		if err != nil {
-			status = "error"
-		}
-		r.recordUsage(taskID, attribution.ExplorationID, worker, usage, int(time.Since(start).Milliseconds()), status, callID, attempts, attribution, session)
-	})
+	meter := r.newAttemptMeter(taskID, worker, callID, session, attribution, start)
+	ctx = meter.attach(ctx)
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
-	status := "ok"
-	if err != nil {
-		status = "error"
+	if meter.active || (meter.observed == 0 && !meter.denied) {
+		meter.settle(usage, err)
 	}
-	if attempts == 0 {
-		r.recordUsage(taskID, attribution.ExplorationID, worker, usage, int(time.Since(start).Milliseconds()), status, callID, 1, attribution, session)
-	} else {
-		usage = attemptUsage
-	}
+	usage = meter.usage
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -305,16 +291,15 @@ func thinkingText(msg llm.Message) string {
 
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string, callID string, attemptID int, attribution attribution, session string) {
-	if r.pg == nil {
-		return
-	}
+func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string, callID string, attemptID int, attribution attribution, session string, known bool) {
 	if r.model == "" && usage.InputTokens == 0 && usage.OutputTokens == 0 &&
 		usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
 		return
 	}
-	err := r.pg.InsertLLMUsage(&db.LLMUsage{
-		CallID: callID, AttemptID: attemptID, IntentID: attribution.IntentID, Purpose: attribution.Purpose, SessionID: session,
+	row := db.LLMUsage{
+		UsageIncomplete: !known,
+		UsageKnown:      known,
+		CallID:          callID, AttemptID: attemptID, IntentID: attribution.IntentID, Purpose: attribution.Purpose, SessionID: session,
 		TaskID:        taskID,
 		ExplorationID: expID,
 		Worker:        worker,
@@ -326,9 +311,15 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		CacheRead:     usage.CacheReadTokens,
 		CacheWrite:    usage.CacheWriteTokens,
 		Status:        status,
-	})
-	if err != nil {
-		log.Printf("[llmusage] insert: %v", err)
+	}
+	if r.pg != nil {
+		if err := r.pg.InsertLLMUsage(&row); err != nil {
+			log.Printf("[llmusage] insert: %v (reservation retained)", err)
+			return
+		}
+	}
+	if holder, ok := globalUsageObserver.Load().(usageObserverHolder); ok && holder.fn != nil {
+		holder.fn(row)
 	}
 }
 

@@ -3,6 +3,8 @@
 import * as React from "react";
 
 import {
+  ArrowDownIcon,
+  ArrowUpIcon,
   Loader2Icon,
   PlugZapIcon,
   PlusIcon,
@@ -27,7 +29,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
+import type { ChannelModel, LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
@@ -96,6 +98,18 @@ function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
       hint: m.last_error,
     };
   }
+  const enabledSlots = m?.slots?.filter((s) => s.enabled) ?? [];
+  const trippedSlots = enabledSlots.filter((s) => s.state === "tripped");
+  if (trippedSlots.length > 0) {
+    return {
+      label:
+        trippedSlots.length >= enabledSlots.length
+          ? "槽位全冷却"
+          : `槽位冷却 ${trippedSlots.length}/${enabledSlots.length}`,
+      cls: "border-amber-500/50 text-amber-600 dark:text-amber-400",
+      hint: trippedSlots[0]?.last_error,
+    };
+  }
   return { label: "正常", cls: "border-emerald-500/50 text-emerald-600 dark:text-emerald-400" };
 }
 
@@ -116,9 +130,15 @@ function PoolSheet({
 }) {
   const [busy, setBusy] = React.useState(false);
 
-  // 冷却倒计时是后端算出的剩余秒数——抽屉开着且有配置不正常时才定时拉，让它走起来。
+  // 冷却倒计时是后端算出的剩余秒数——抽屉开着且有渠道或同渠道模型槽位不正常时定时拉，让它走起来。
   React.useEffect(() => {
-    if (!open || !pool?.enabled || !pool.chain.some((m) => m.state !== "ok")) return;
+    if (
+      !open ||
+      !pool?.chain.some(
+        (m) => m.state !== "ok" || m.slots?.some((slot) => slot.state === "tripped" || slot.state === "degraded"),
+      )
+    )
+      return;
     const t = setInterval(() => void onReload(), 10_000);
     return () => clearInterval(t);
   }, [open, pool, onReload]);
@@ -141,11 +161,11 @@ function PoolSheet({
     }
   }
 
-  async function recover(id?: string) {
+  async function recover(id?: string, slotModel?: string) {
     try {
-      await api.resetLLMPool(id);
+      await api.resetLLMPool(id, slotModel);
       await onReload();
-      toast.success(id ? "已恢复该配置" : "已恢复全部配置");
+      toast.success(slotModel ? `已恢复槽位 ${slotModel}` : id ? "已恢复该配置" : "已恢复全部配置");
     } catch (e) {
       toast.error(`恢复失败：${(e as Error).message}`);
     }
@@ -155,7 +175,9 @@ function PoolSheet({
   const chain = pool?.chain ?? [];
   // 参与轮询的成员（排除被标记「不参与轮询」的），顺序即后端实际的尝试顺序。
   const inChain = chain.filter((m) => m.active || !m.excluded);
-  const tripped = chain.filter((m) => m.state === "tripped");
+  const hasRecoverable = chain.some(
+    (m) => m.state !== "ok" || m.slots?.some((slot) => slot.state === "tripped" || slot.state === "degraded"),
+  );
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -185,40 +207,45 @@ function PoolSheet({
           </div>
 
           {enabled && (
-            <>
-              <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
-                <div className="grid gap-0.5">
-                  <Label className="text-sm">指定模型失败时也兜底</Label>
-                  <p className="text-muted-foreground text-xs">
-                    默认关闭：Agent 或任务指定了某个配置就只用它，失败即失败（不会悄悄换成别的模型）。
-                    开启后，指定的配置失败时也会回落到下面的轮询链。
-                  </p>
-                </div>
-                <Switch
-                  checked={pool?.bind_fallback ?? false}
-                  disabled={busy}
-                  onCheckedChange={(v) => void toggle({ llm_pool_bind_fallback: v })}
-                  aria-label="绑定配置失败兜底开关"
-                />
+            <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
+              <div className="grid gap-0.5">
+                <Label className="text-sm">指定模型失败时也兜底</Label>
+                <p className="text-muted-foreground text-xs">
+                  默认关闭：Agent 或任务指定了某个配置就只用它，失败即失败（不会悄悄换成别的渠道）。
+                  开启后，指定的配置失败时也会回落到下面的跨渠道轮询链。
+                </p>
               </div>
+              <Switch
+                checked={pool?.bind_fallback ?? false}
+                disabled={busy}
+                onCheckedChange={(v) => void toggle({ llm_pool_bind_fallback: v })}
+                aria-label="绑定配置失败兜底开关"
+              />
+            </div>
+          )}
 
-              <Separator />
+          <Separator />
 
-              <div className="grid gap-2">
-                <div className="flex items-center justify-between">
-                  <Label className="text-sm">轮询顺序</Label>
-                  {tripped.length > 0 && (
-                    <Button size="sm" variant="ghost" onClick={() => void recover()}>
-                      <RotateCcwIcon /> 全部恢复
-                    </Button>
-                  )}
-                </div>
-                {inChain.length < 2 && (
-                  <p className="text-muted-foreground text-xs">
-                    当前只有 {inChain.length} 个可用配置，轮询不会生效——至少需要 2 个已填 API Key 且参与轮询的配置。
-                  </p>
-                )}
-                {chain.map((m) => {
+          <div className="grid gap-2">
+            <div className="flex items-center justify-between">
+              <Label className="text-sm">{enabled ? "跨渠道轮询顺序与槽位健康" : "各渠道与同渠道多模型槽位健康"}</Label>
+              {hasRecoverable && (
+                <Button size="sm" variant="ghost" onClick={() => void recover()}>
+                  <RotateCcwIcon /> 全部恢复
+                </Button>
+              )}
+            </div>
+            {enabled && inChain.length < 2 && (
+              <p className="text-muted-foreground text-xs">
+                当前只有 {inChain.length} 个可用渠道配置，跨渠道轮询不会生效（同渠道内启用 ≥2 个模型时仍自动故障切换）。
+              </p>
+            )}
+            {!enabled && (
+              <p className="text-muted-foreground text-xs">
+                跨渠道轮询已关闭；各渠道内部启用 ≥2 个模型时，同渠道故障转移与槽位冷却保护始终自动生效。
+              </p>
+            )}
+            {chain.map((m) => {
                   const excluded = m.excluded && !m.active;
                   const order = excluded ? null : inChain.findIndex((x) => x.profile_id === m.profile_id) + 1;
                   return (
@@ -266,6 +293,59 @@ function PoolSheet({
                         <code className="truncate font-mono">{m.model}</code>
                         {!m.active && <span>优先级 {m.priority}</span>}
                       </div>
+                      {(m.slots?.length ?? 0) > 0 && (
+                        <div className="mt-1 grid gap-1 pl-7">
+                          {(m.slots ?? []).map((slot) => (
+                            <div
+                              key={`${m.profile_id}:${slot.model}`}
+                              className="flex items-center justify-between gap-2 rounded border bg-muted/20 px-2 py-1 text-xs"
+                            >
+                              <code className="truncate font-mono">{slot.model}</code>
+                              <div className="flex items-center gap-1.5">
+                                {slot.role_tier && (
+                                  <Badge variant="outline" className="px-1 py-0 text-[10px]">
+                                    {slot.role_tier === "reasoning"
+                                      ? "重推理"
+                                      : slot.role_tier === "fast"
+                                        ? "快执行"
+                                        : slot.role_tier}
+                                  </Badge>
+                                )}
+                                <Badge
+                                  variant="outline"
+                                  className={cn(
+                                    "px-1 py-0 text-[10px]",
+                                    slot.state === "tripped"
+                                      ? "border-destructive/50 text-destructive"
+                                      : slot.state === "degraded"
+                                        ? "border-amber-500/50 text-amber-600"
+                                        : "border-emerald-500/40 text-emerald-600",
+                                  )}
+                                >
+                                  {slot.state === "disabled"
+                                    ? "已禁用"
+                                    : slot.state === "tripped"
+                                      ? `冷却 ${cooldownText(slot.cooldown_secs)}`
+                                      : slot.state === "degraded"
+                                        ? `异常(${slot.fails})`
+                                        : "正常"}
+                                </Badge>
+                                {(slot.state === "tripped" || slot.state === "degraded") && (
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    className="size-5"
+                                    title="重置该模型槽位冷却"
+                                    onClick={() => void recover(m.profile_id, slot.model)}
+                                  >
+                                    <RotateCcwIcon className="size-3" />
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                       {m.last_error && (
                         <p className="truncate pl-7 font-mono text-muted-foreground text-xs" title={m.last_error}>
                           {m.last_error}
@@ -282,12 +362,10 @@ function PoolSheet({
               </div>
 
               <div className="rounded-lg border border-dashed p-3 text-muted-foreground text-xs leading-relaxed">
-                激活配置恒为第 1 顺位，其余按优先级从高到低（在各配置里设置）。某个配置失败后进入冷却 （60s → 5min →
-                30min），冷却期内被跳过，恢复后自动切回。上下文窗口装不下当前请求的配置会被跳过。 指定了模型的 Agent
-                与任务默认不参与轮询。
+                激活配置恒为第 1
+                顺位，其余按优先级从高到低（在各配置里设置）。永久错误或连续失败会进入冷却；冷却期间跳过，期满后单请求探测，成功后恢复。上下文窗口装不下当前请求的配置会被跳过。
+                指定了模型的 Agent 与任务默认不参与跨渠道轮询，但仍享受本渠道内的多模型自动切换。
               </div>
-            </>
-          )}
         </div>
       </SheetContent>
     </Sheet>
@@ -332,8 +410,12 @@ function ProfileSheet({
   const [sessionHeaderKey, setSessionHeaderKey] = React.useState(""); // 自定义会话头名;空=不发送
   const [retry, setRetry] = React.useState<LLMRetryOverride>(ZERO_OVERRIDE); // 本配置的重试覆盖;全 0=跟随全局
   const [testing, setTesting] = React.useState(false);
+  const [testingModelId, setTestingModelId] = React.useState<string | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [models, setModels] = React.useState<string[]>([]);
+  const [modelSearch, setModelSearch] = React.useState("");
+  const [channelModels, setChannelModels] = React.useState<ChannelModel[]>([]);
+  const [newModelInput, setNewModelInput] = React.useState("");
   const [loadingModels, setLoadingModels] = React.useState(false);
   const [modelsOpen, setModelsOpen] = React.useState(false);
 
@@ -363,6 +445,15 @@ function ProfileSheet({
     setApiKey("");
     setKeyHint(profile?.api_key_hint ?? "");
     setModels([]);
+    setModelSearch("");
+    setNewModelInput("");
+    if (profile?.models && profile.models.length > 0) {
+      setChannelModels(profile.models.map((m, idx) => ({ ...m, priority: m.priority || 100 - idx })));
+    } else if (profile?.model) {
+      setChannelModels([{ model: profile.model, enabled: true, priority: 100, role_tier: "" }]);
+    } else {
+      setChannelModels([]);
+    }
     setModelsOpen(false);
   }, [open, profile]);
 
@@ -420,19 +511,89 @@ function ProfileSheet({
     }
   }
 
+  async function testSingleModel(targetModel: string) {
+    if (!targetModel.trim() || testingModelId) return;
+    setTestingModelId(targetModel);
+    try {
+      const r = await api.testLLM(
+        format,
+        targetModel.trim(),
+        baseUrl,
+        apiKey,
+        proxy,
+        toStore(thinkingType),
+        toStore(effort),
+        profileId,
+        streaming,
+        sessionHeaderKey.trim(),
+        clientCompat,
+      );
+      if (r.ok) {
+        toast.success(`模型可用 · ${r.latency_ms ?? "?"}ms · ${targetModel}`, {
+          description: r.reply ? `回复：${r.reply}` : undefined,
+        });
+      } else {
+        toast.error(`${targetModel} 不可用：${r.error ?? "未知"}`);
+      }
+    } catch (e) {
+      toast.error(`${targetModel} 测试出错：${(e as Error).message}`);
+    } finally {
+      setTestingModelId(null);
+    }
+  }
+
+  function addChannelModel(idRaw: string, enabledByDefault = true) {
+    const clean = idRaw.trim();
+    if (!clean) return;
+    setChannelModels((prev) => {
+      if (prev.some((x) => x.model === clean)) return prev;
+      const next: ChannelModel[] = [
+        ...prev,
+        { model: clean, enabled: enabledByDefault, priority: Math.max(1, 100 - prev.length), role_tier: "" },
+      ];
+      if (!model.trim()) setModel(clean);
+      return next;
+    });
+  }
+
+  function moveChannelModel(index: number, dir: -1 | 1) {
+    setChannelModels((prev) => {
+      const target = index + dir;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(target, 0, item);
+      return copy.map((m, idx) => ({ ...m, priority: 100 - idx }));
+    });
+  }
+
   async function save() {
-    if (!name.trim() || !model.trim()) {
-      toast.error("请填写名称与模型");
+    const normalizedModels = channelModels
+      .map((m, idx) => ({ ...m, model: m.model.trim(), priority: 100 - idx }))
+      .filter((m) => m.model !== "");
+    const enabledModels = normalizedModels.filter((m) => m.enabled);
+    const primaryModel = enabledModels[0]?.model || model.trim() || normalizedModels[0]?.model || "";
+    if (!name.trim() || !primaryModel) {
+      toast.error("请填写渠道名称，并至少配置一个模型");
+      return;
+    }
+    if (normalizedModels.length > 0 && enabledModels.length === 0) {
+      toast.error("同渠道模型池至少需要启用 1 个模型");
       return;
     }
     if (saving) return;
     setSaving(true);
     try {
+      const finalModels: ChannelModel[] =
+        normalizedModels.length > 0
+          ? normalizedModels
+          : [{ model: primaryModel, enabled: true, priority: 100, role_tier: "" }];
       const { id } = await api.saveLLMProfile({
         ...(profile ? { id: Number(profile.id) } : {}),
         name: name.trim(),
         format,
-        model: model.trim(),
+        model: primaryModel,
+        models: finalModels,
         base_url: baseUrl.trim(),
         proxy: proxy.trim(),
         api_key: apiKey,
@@ -468,7 +629,7 @@ function ProfileSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
         side="right"
-        className="flex flex-col gap-0 p-0 data-[side=right]:min-w-[420px] data-[side=right]:sm:max-w-xl"
+        className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:min-w-[420px] data-[side=right]:sm:max-w-xl"
       >
         <SheetHeader className="px-4">
           <SheetTitle className="flex items-center gap-2">
@@ -513,50 +674,198 @@ function ProfileSheet({
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-model">模型</Label>
-            <div className="flex gap-2">
-              <Input
-                id="p-model"
-                className="font-mono"
-                placeholder="claude-opus-4-8"
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-              />
-              {/* modal: 这个 Popover 的内容被 portal 到 <body>，在 Sheet 的滚动锁之外，
-                  不加 modal 时列表能渲染却滚不动。modal 让它自己持有最上层滚动锁。 */}
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="p-model">首选模型 / 同渠道多模型故障切换池</Label>
               <Popover open={modelsOpen} onOpenChange={setModelsOpen} modal>
                 <PopoverTrigger asChild>
                   <Button
                     type="button"
                     variant="outline"
-                    size="icon"
-                    className="shrink-0"
+                    size="sm"
+                    className="h-7 gap-1 px-2 text-xs"
                     disabled={loadingModels}
                     onClick={loadModels}
-                    title="从 API 加载可用模型"
+                    title="从渠道 /models 接口拉取候选模型列表（勾选后加入池，不会自动全量启用）"
                   >
-                    {loadingModels ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
+                    {loadingModels ? (
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCwIcon className="size-3.5" />
+                    )}
+                    从接口选模型
                   </Button>
                 </PopoverTrigger>
                 {models.length > 0 && (
-                  <PopoverContent className="max-h-72 w-72 gap-0 overflow-y-auto overscroll-contain p-1" align="end">
-                    {models.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className="w-full shrink-0 rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
-                        onClick={() => {
-                          setModel(m);
-                          setModelsOpen(false);
-                        }}
-                      >
-                        {m}
-                      </button>
-                    ))}
+                  <PopoverContent className="flex max-h-80 w-80 flex-col gap-2 p-2" align="end">
+                    <Input
+                      placeholder="搜索模型名（点击即加入并启用）…"
+                      value={modelSearch}
+                      onChange={(e) => setModelSearch(e.target.value)}
+                      className="h-8 font-mono text-xs"
+                    />
+                    <div className="max-h-56 overflow-y-auto overscroll-contain">
+                      {models
+                        .filter(
+                          (m) => !modelSearch.trim() || m.toLowerCase().includes(modelSearch.trim().toLowerCase()),
+                        )
+                        .map((m) => {
+                          const exists = channelModels.some((cm) => cm.model === m);
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              className={cn(
+                                "flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground",
+                                exists && "bg-accent/50 font-semibold",
+                              )}
+                              onClick={() => {
+                                addChannelModel(m, true);
+                                if (!model.trim()) setModel(m);
+                              }}
+                            >
+                              <span className="truncate">{m}</span>
+                              {exists && <span className="ml-2 shrink-0 text-[10px] text-emerald-600">已加入</span>}
+                            </button>
+                          );
+                        })}
+                    </div>
                   </PopoverContent>
                 )}
               </Popover>
             </div>
+
+            <div className="flex gap-2">
+              <Input
+                id="p-model"
+                className="font-mono text-xs"
+                placeholder="输入模型 ID（如 claude-sonnet-4-6 或 gpt-5.4）回车或点右侧加入模型池"
+                value={newModelInput}
+                onChange={(e) => setNewModelInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    if (newModelInput.trim()) {
+                      addChannelModel(newModelInput, true);
+                      setNewModelInput("");
+                    }
+                  }
+                }}
+              />
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  if (newModelInput.trim()) {
+                    addChannelModel(newModelInput, true);
+                    setNewModelInput("");
+                  }
+                }}
+              >
+                <PlusIcon className="size-3.5" /> 添加
+              </Button>
+            </div>
+
+            {channelModels.length === 0 ? (
+              <Input
+                className="font-mono"
+                placeholder="默认模型 ID（如 claude-opus-4-6）"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+              />
+            ) : (
+              <div className="grid gap-1.5 rounded-lg border p-2">
+                {channelModels.map((cm, idx) => (
+                  <div
+                    key={cm.model}
+                    className={cn(
+                      "flex flex-wrap items-center gap-1.5 rounded-md border bg-background px-2 py-1.5 text-xs",
+                      !cm.enabled && "opacity-55",
+                    )}
+                  >
+                    <Switch
+                      checked={cm.enabled}
+                      onCheckedChange={(checked) =>
+                        setChannelModels((prev) => prev.map((x, i) => (i === idx ? { ...x, enabled: checked } : x)))
+                      }
+                      aria-label={`启用模型 ${cm.model}`}
+                    />
+                    <code className="min-w-0 flex-1 truncate font-mono">{cm.model}</code>
+                    <Select
+                      value={cm.role_tier && cm.role_tier !== "all" ? cm.role_tier : NONE}
+                      onValueChange={(val) =>
+                        setChannelModels((prev) =>
+                          prev.map((x, i) =>
+                            i === idx ? { ...x, role_tier: val === "reasoning" || val === "fast" ? val : "" } : x,
+                          ),
+                        )
+                      }
+                    >
+                      <SelectTrigger className="h-7 w-24 px-2 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={NONE}>全角色通用</SelectItem>
+                        <SelectItem value="reasoning">重推理优先</SelectItem>
+                        <SelectItem value="fast">快执行优先</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-6"
+                      disabled={idx === 0}
+                      title="上移顺位"
+                      onClick={() => moveChannelModel(idx, -1)}
+                    >
+                      <ArrowUpIcon className="size-3" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-6"
+                      disabled={idx === channelModels.length - 1}
+                      title="下移顺位"
+                      onClick={() => moveChannelModel(idx, 1)}
+                    >
+                      <ArrowDownIcon className="size-3" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-6"
+                      disabled={testingModelId === cm.model}
+                      title="单独测试此模型"
+                      onClick={() => void testSingleModel(cm.model)}
+                    >
+                      {testingModelId === cm.model ? (
+                        <Loader2Icon className="size-3 animate-spin" />
+                      ) : (
+                        <PlugZapIcon className="size-3" />
+                      )}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-6 text-destructive"
+                      title="从本渠道移除该模型"
+                      onClick={() => setChannelModels((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      <Trash2Icon className="size-3" />
+                    </Button>
+                  </div>
+                ))}
+                <p className="text-muted-foreground px-1 text-[11px]">
+                  同渠道启用 ≥2 个模型时，发生可切换的故障会尝试下一个启用模型：模型 A 返回 404/无可用渠道/限流/5xx 时
+                  <b>不再原地死磕重试</b>
+                  ，立即切到下一启用模型；未启用的模型绝不会被调用。
+                </p>
+              </div>
+            )}
           </div>
 
           <div className="grid gap-2">
@@ -597,13 +906,17 @@ function ProfileSheet({
             <Switch id="p-client-compat" checked={clientCompat} onCheckedChange={setClientCompat} />
           </div>
 
-          {format === "openai" && <div className="flex items-start justify-between gap-4 rounded-lg border p-3">
-            <div className="grid gap-1.5">
-              <Label htmlFor="p-omit-signatures">省略历史工具签名</Label>
-              <p className="text-muted-foreground text-xs">仅在网关明确拒绝工具扩展字段时开启。Gemini 工具续聊通常需要保留签名。</p>
+          {format === "openai" && (
+            <div className="flex items-start justify-between gap-4 rounded-lg border p-3">
+              <div className="grid gap-1.5">
+                <Label htmlFor="p-omit-signatures">省略历史工具签名</Label>
+                <p className="text-muted-foreground text-xs">
+                  仅在网关明确拒绝工具扩展字段时开启。Gemini 工具续聊通常需要保留签名。
+                </p>
+              </div>
+              <Switch id="p-omit-signatures" checked={omitSignatures} onCheckedChange={setOmitSignatures} />
             </div>
-            <Switch id="p-omit-signatures" checked={omitSignatures} onCheckedChange={setOmitSignatures} />
-          </div>}
+          )}
 
           <div className="grid gap-2">
             <Label htmlFor="p-session-header">自定义会话头（可选）</Label>
@@ -950,7 +1263,14 @@ export default function LLMPage() {
                             {h.label}
                           </Badge>
                         </div>
-                        <code className="mt-1 block truncate font-mono text-muted-foreground text-xs">{p.model}</code>
+                        <code className="mt-1 block truncate font-mono text-muted-foreground text-xs">
+                          {p.model}
+                          {p.models && p.models.length > 1 && (
+                            <span className="ml-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
+                              （已启用 {p.models.filter((x) => x.enabled).length}/{p.models.length} 个模型）
+                            </span>
+                          )}
+                        </code>
                       </div>
                     </div>
 

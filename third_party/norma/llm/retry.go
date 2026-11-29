@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,15 +44,19 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 			return resp, nil
 		}
 
+		var retryAt time.Time
+		if resp != nil {
+			retryAt = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		}
 		attemptErr := err
 		if attemptErr == nil {
-			attemptErr = &HTTPStatusError{Provider: errPrefix, Status: resp.StatusCode}
+			attemptErr = &HTTPStatusError{Provider: errPrefix, Status: resp.StatusCode, RetryAt: retryAt}
 		}
 		reportAttempt(ctx, Usage{}, attemptErr)
 		retryable := false
 		switch {
 		case err != nil:
-			retryable = ctx.Err() == nil // transient network error (not cancellation)
+			retryable = ctx.Err() == nil && !IsLocalRequestError(err)
 		case isRetryableStatus(resp.StatusCode):
 			retryable = true
 		}
@@ -61,15 +66,32 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 			}
 			data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			resp.Body.Close()
-			return nil, &HTTPStatusError{Provider: errPrefix, Status: resp.StatusCode, Body: strings.TrimSpace(string(data))}
+			return nil, &HTTPStatusError{Provider: errPrefix, Status: resp.StatusCode, Body: strings.TrimSpace(string(data)), RetryAt: retryAt}
 		}
 		if resp != nil {
 			resp.Body.Close()
 		}
-		if !backoffSleep(ctx, cfg.retryDelay(attempt)) {
+		if !backoffSleep(ctx, max(cfg.retryDelay(attempt), time.Until(retryAt))) {
 			return nil, ctx.Err() // context cancelled during backoff
 		}
 	}
+}
+
+func parseRetryAfter(raw string, now time.Time) time.Time {
+	if seconds, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil && seconds > 0 {
+		return now.Add(time.Duration(min(seconds, 86400)) * time.Second)
+	}
+	if at, err := http.ParseTime(raw); err == nil && at.After(now) {
+		return minTime(at, now.Add(24*time.Hour))
+	}
+	return time.Time{}
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 func isRetryableStatus(code int) bool {

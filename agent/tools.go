@@ -80,6 +80,7 @@ type ToolSet struct {
 	writesMu       sync.Mutex
 	writtenAssets  map[int64]struct{} // unique asset writes within this run
 	artifactDir    string
+	privateTaskDir string
 	contract       kernel.IntentContract
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
@@ -117,8 +118,15 @@ type ToolSet struct {
 	// round is told the round was fired by a new hint and spells the hint out, instead of
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
-	notifyHint func(texts []string)
+	notifyHint         func(texts []string)
+	proxyAddr          string
+	workerPoolStatusFn func() map[string]any
+	passiveSignalsFn   func() any
 }
+
+func (t *ToolSet) SetProxyAddr(addr string)                     { t.proxyAddr = addr }
+func (t *ToolSet) SetWorkerPoolStatus(fn func() map[string]any) { t.workerPoolStatusFn = fn }
+func (t *ToolSet) SetPassiveSignals(fn func() any)              { t.passiveSignalsFn = fn }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
 // by the main-agent chat, so runtime-added goals are announced to the planner by name.
@@ -164,6 +172,8 @@ type WriteCounts struct {
 	ValidBatches             []kernel.EvidenceBatch
 	FinalText                string
 	AbortCode                kernel.TerminationCode
+	Turns                    int
+	FreshTokens              int64
 	ResearchGain             kernel.ResearchGain
 	EvidenceIDs              []int64
 	ConsumedEvidenceVersions map[int64]int
@@ -211,6 +221,9 @@ func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 // SetTaskID sets the PG task id on this ToolSet so that report_finding can
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
+
+// SetTaskDirectory keeps shared credentials and OAST state independent of lanes.
+func (t *ToolSet) SetTaskDirectory(dir string) { t.privateTaskDir = dir }
 
 // SetCoverageEnabled records whether this task has the asset-coverage feature on
 // (default enabled). Passing false makes graphOverviewData omit the coverage block
@@ -357,6 +370,17 @@ func (t *ToolSet) readExpTool(name, desc string, schema map[string]any, run func
 
 func (t *ToolSet) writeExpTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
 	return writeTool(name, desc, schema, t.needExploration(name, run))
+}
+
+func (t *ToolSet) writeRawExpTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
+	wrapped := t.needExploration(name, run)
+	return actool.Build(actool.Spec{
+		Name: name, Description: desc, Schema: schema, RawInput: true,
+		Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			return wrapped(ctx, in)
+		},
+	})
 }
 
 // needExploration wraps a handler so it only runs with an exploration store.
@@ -713,6 +737,16 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			out["check_coverage"] = map[string]any{"availability": "unavailable", "error": err.Error()}
 		} else {
 			out["check_coverage"] = ledger
+		}
+	}
+	if t.workerPoolStatusFn != nil {
+		if wp := t.workerPoolStatusFn(); len(wp) > 0 {
+			out["worker_pool"] = wp
+		}
+	}
+	if t.passiveSignalsFn != nil {
+		if sigs := t.passiveSignalsFn(); sigs != nil {
+			out["passive_signals"] = sigs
 		}
 	}
 	return out
@@ -2756,6 +2790,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
-		t.listCoverageChecks(), t.recordCoverageCheck(),
+		t.createCoveragePlan(), t.listCoverageChecks(), t.recordCoverageCheck(),
+		t.listCredentialsTool(), t.tacticalPlaybookTool(),
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strconv"
 	"time"
+
+	"github.com/Alexander4731/Vestrail/kernel"
 )
 
 // Task is a row in the task registry (1:1 with an exploration).
@@ -45,12 +47,9 @@ type Task struct {
 	DeadlineAt     *time.Time `json:"deadline_at,omitempty"`  // = first_run_at + timeout_seconds;nil=不限或未运行
 	// planner 心跳触发间隔(秒)：距上轮 plan 结束/任务开始满该值且期间无触发 → 触发一轮。
 	// 下限=默认=300(5min)，低于一律抬到 300(在 CreateTask 归一)。见 docs/planner-trigger-impl-plan.md
-	PlanHeartbeatSeconds int `json:"plan_heartbeat_seconds"`
-	// CoverageEnabled 是「资产覆盖度功能」总开关(默认 true)。false 时：不计算/不展示测试
-	// 覆盖度、不自动累积 task_scope(source=auto)、不给 agent 开放 add_task_scope/
-	// list_untested_assets、态势里不注入 coverage 块(scope 字段仍保留)。company 关联
-	// (task_scope kind=company)与此开关无关，永不受影响。见 db/task_scope.go。
-	CoverageEnabled bool `json:"coverage_enabled"`
+	PlanHeartbeatSeconds int                        `json:"plan_heartbeat_seconds"`
+	CoverageEnabled      bool                       `json:"coverage_enabled"`
+	BudgetOverrides      kernel.TaskBudgetOverrides `json:"budget_overrides,omitempty"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -189,7 +188,8 @@ type TaskCreateOptions struct {
 	// 路径(编排 spawn、老 API)沿用原行为。仅 web 创建任务时可显式传 false 关闭。
 	CoverageEnabled *bool
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
-	InterceptRules []TaskInterceptRuleInput
+	InterceptRules  []TaskInterceptRuleInput
+	BudgetOverrides kernel.TaskBudgetOverrides
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -262,12 +262,16 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
-		CoverageEnabled: coverageEnabled,
+		CoverageEnabled: coverageEnabled, BudgetOverrides: opts.BudgetOverrides.Clone(),
+	}
+	budgetJSON, err := json.Marshal(t.BudgetOverrides)
+	if err != nil {
+		return nil, err
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, bootstrap_complete)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,FALSE)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, budget_overrides, bootstrap_complete)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,FALSE)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, budgetJSON).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
@@ -439,15 +443,154 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, COALESCE(budget_overrides,'{}'::jsonb)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	var rawBudget []byte
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &rawBudget); err != nil {
 		return nil, err
+	}
+	if len(rawBudget) > 0 {
+		_ = json.Unmarshal(rawBudget, &t.BudgetOverrides)
 	}
 	t.Pinned = t.PinnedAt != nil
 	return &t, nil
+}
+
+// UpdateTaskBudgetOverrides applies a partial JSON patch onto tasks.budget_overrides
+// (and updates tasks.timeout_seconds / deadline_at when timeout_seconds is patched).
+// Omitted keys stay unchanged; explicit JSON null resets that field back to inherit;
+// negative numbers are rejected.
+func (d *DB) UpdateTaskBudgetOverrides(id int64, rawPatch map[string]json.RawMessage) (*Task, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	cur, err := scanTask(tx.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, id))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ov := cur.BudgetOverrides.Clone()
+	newTimeout := cur.TimeoutSeconds
+	timeoutEdited := false
+
+	applyInt := func(key string, dst **int, minVal int) error {
+		raw, ok := rawPatch[key]
+		if !ok {
+			return nil
+		}
+		if string(raw) == "null" {
+			*dst = nil
+			return nil
+		}
+		var v int
+		if err := json.Unmarshal(raw, &v); err != nil || v < minVal {
+			return fmt.Errorf("%s 必须为 null 或 >= %d 的整数", key, minVal)
+		}
+		*dst = &v
+		return nil
+	}
+	applyInt64 := func(key string, dst **int64) error {
+		raw, ok := rawPatch[key]
+		if !ok {
+			return nil
+		}
+		if string(raw) == "null" {
+			*dst = nil
+			return nil
+		}
+		var v int64
+		if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+			return fmt.Errorf("%s 必须为 null 或 >= 0 的整数", key)
+		}
+		*dst = &v
+		return nil
+	}
+	if err := applyInt("max_workers", &ov.MaxWorkers, 1); err != nil {
+		return nil, err
+	}
+	if err := applyInt64("task_token_budget", &ov.TaskTokenBudget); err != nil {
+		return nil, err
+	}
+	if err := applyInt64("worker_token_budget", &ov.WorkerTokenBudget); err != nil {
+		return nil, err
+	}
+	if err := applyInt("worker_max_turns", &ov.WorkerMaxTurns, 0); err != nil {
+		return nil, err
+	}
+	if err := applyInt("worker_max_tool_calls", &ov.WorkerMaxToolCalls, 0); err != nil {
+		return nil, err
+	}
+	if err := applyInt("worker_run_seconds", &ov.WorkerRunSeconds, 0); err != nil {
+		return nil, err
+	}
+	if err := applyInt("planner_max_turns", &ov.PlannerMaxTurns, 0); err != nil {
+		return nil, err
+	}
+	if err := applyInt("planner_run_seconds", &ov.PlannerRunSeconds, 0); err != nil {
+		return nil, err
+	}
+	if err := applyInt("goals_max_turns", &ov.GoalsMaxTurns, 0); err != nil {
+		return nil, err
+	}
+	if raw, ok := rawPatch["timeout_seconds"]; ok {
+		timeoutEdited = true
+		if string(raw) == "null" {
+			ov.TimeoutSeconds = nil
+			newTimeout = 0
+		} else {
+			var v int
+			if err := json.Unmarshal(raw, &v); err != nil || v < 0 {
+				return nil, fmt.Errorf("timeout_seconds 必须为 null 或 >= 0 的整数")
+			}
+			ov.TimeoutSeconds = &v
+			newTimeout = v
+		}
+	}
+	if raw, ok := rawPatch["ignore_intent_tool_cap"]; ok {
+		if string(raw) == "null" {
+			ov.IgnoreIntentToolCap = nil
+		} else {
+			var b bool
+			if err := json.Unmarshal(raw, &b); err != nil {
+				return nil, fmt.Errorf("ignore_intent_tool_cap 必须为布尔值或 null")
+			}
+			ov.IgnoreIntentToolCap = &b
+		}
+	}
+	ovJSON, err := json.Marshal(ov)
+	if err != nil {
+		return nil, err
+	}
+	var updated *Task
+	if timeoutEdited {
+		// Recompute deadline_at from original first_run_at when task has already started!
+		updated, err = scanTask(tx.QueryRow(`UPDATE tasks SET
+			budget_overrides = $2,
+			timeout_seconds = $3,
+			deadline_at = CASE
+				WHEN $3 <= 0 OR first_run_at IS NULL THEN NULL
+				ELSE first_run_at + make_interval(secs => $3::double precision)
+			END
+		WHERE id=$1 AND deleted_at IS NULL RETURNING `+taskCols, id, ovJSON, newTimeout))
+	} else {
+		updated, err = scanTask(tx.QueryRow(`UPDATE tasks SET budget_overrides = $2 WHERE id=$1 AND deleted_at IS NULL RETURNING `+taskCols, id, ovJSON))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if err := d.hydrateTaskContext(updated); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 // SetParentRef records a task's parent task id (编排 agent spawn_task 关联).

@@ -52,6 +52,7 @@ const (
 	ReasonHookStopped       TerminalReason = "hook_stopped"        // a tool/hook stopped continuation
 	ReasonMaxTurns          TerminalReason = "max_turns"           // hit MaxTurns
 	ReasonTimeout           TerminalReason = "timeout"             // hit a wall-clock run budget (host-imposed)
+	ReasonTokenBudget       TerminalReason = "token_budget"        // hit fresh token spend cap
 )
 
 // ContinueReason names why the loop took another turn. These drive control

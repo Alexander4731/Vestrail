@@ -30,8 +30,19 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 	if rel == "" {
 		rel = "."
 	}
-	if !filepath.IsLocal(rel) {
+	if !filepath.IsLocal(rel) || workspacePrivatePath(rel) {
 		return "", false
+	}
+	// os.Root confines traversal but follows links inside the root. Reject link
+	// aliases too, so a public alias cannot expose a private state directory.
+	if s.m != nil {
+		resolved, err := filepath.EvalSymlinks(filepath.Join(s.m.dir, rel))
+		if err == nil {
+			local, err := filepath.Rel(s.m.dir, resolved)
+			if err != nil || !filepath.IsLocal(local) || workspacePrivatePath(local) {
+				return "", false
+			}
+		}
 	}
 	return filepath.Clean(rel), true
 }
@@ -98,6 +109,9 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	parentReadOnly := workspaceReadOnly(root, abs)
 	managed := workspaceManagedFiles(root)
 	for _, e := range ents {
+		if workspacePrivatePath(e.Name()) {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue
@@ -121,6 +135,15 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
 	writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "entries": out, "readonly": parentReadOnly})
+}
+
+func workspacePrivatePath(path string) bool {
+	for _, part := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if strings.EqualFold(part, ".private") {
+			return true
+		}
+	}
+	return false
 }
 
 // GET /api/workspace/read?path=<rel> — inline text for view/edit. Binary or oversize

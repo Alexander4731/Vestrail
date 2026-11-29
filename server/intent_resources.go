@@ -77,6 +77,15 @@ func (p *intentResourceTracker) tryAcquire(r intentResourceRequest, registerWait
 	if registerWaiter {
 		p.waiting[r.intentID] = r
 	}
+	if !p.availableLocked(r) {
+		return false
+	}
+	delete(p.waiting, r.intentID)
+	p.held[r.intentID] = r
+	return true
+}
+
+func (p *intentResourceTracker) availableLocked(r intentResourceRequest) bool {
 	for _, holder := range p.held {
 		if requestsConflict(r, holder) {
 			return false
@@ -90,9 +99,13 @@ func (p *intentResourceTracker) tryAcquire(r intentResourceRequest, registerWait
 			return false
 		}
 	}
-	delete(p.waiting, r.intentID)
-	p.held[r.intentID] = r
 	return true
+}
+
+func (p *intentResourceTracker) available(r intentResourceRequest) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.availableLocked(r)
 }
 
 func (p *intentResourceTracker) release(id int64) {

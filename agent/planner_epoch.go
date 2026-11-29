@@ -12,6 +12,7 @@ import (
 	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Alexander4731/Vestrail/kernel"
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -19,6 +20,7 @@ import (
 type plannerEpochState struct {
 	mu                                 sync.Mutex
 	epoch, roundsInEpoch, lastInputTok int
+	lastSuccessMaxNodeID               int64
 	systemDigest                       string
 	versions                           map[int64]int
 	fieldHashes                        map[string]string
@@ -195,62 +197,150 @@ func (t *ToolSet) plannerDeltaData(old, current map[int64]int, previousHashes, c
 	return out, nil
 }
 
-func (p *Planner) runEpoch(ctx context.Context, st *plannerEpochState, ts *db.ExplorationStore, tsx *ToolSet, opts agentcore.Options, def DeferredInfo, cleanup func(), digest string, inputLead, inputEnd string, overview map[string]any, triggers []TriggerEvent, emit func(db.Activity)) (bool, string, error, bool) {
-	versions, err := ts.ContentVersions()
+func (t *ToolSet) recentIncrementalSummary(afterNodeID int64) string {
+	if afterNodeID <= 0 || t.ts == nil {
+		return ""
+	}
+	facts, err := t.ts.ListByKind(db.KindFact, 40)
 	if err != nil {
-		return false, "", err, false
+		return ""
 	}
-	currentHashes := snapshotFieldHashes(overview)
-	fresh := st.rollover(digest, taskClockFrom(ctx).Final)
-	if fresh {
-		st.close()
-		st.epoch++
-		opts.SessionID = fmt.Sprintf("exp%d-planner-%s-ep%d", ts.ID(), p.bootTag, st.epoch)
-		st.session = newAgentSession(opts)
-		st.boundTools = opts.Tools
-		st.tools = tsx
-		st.cleanup = cleanup
-		st.systemDigest = digest
-	} else {
-		st.session.UpdateRunOptions(opts)
-	}
-	st.tools.GoalMet, st.tools.Reason = false, ""
-	situation := renderGraphOverview(overview)
-	if !fresh {
-		delta, e := tsx.plannerDeltaData(st.versions, versions, st.fieldHashes, currentHashes, overview)
-		if e != nil {
-			st.close()
-			return false, "", e, false
+	var newFacts []map[string]any
+	for _, n := range facts {
+		if n.ID <= afterNodeID || n.State != "confirmed" {
+			continue
 		}
-		data, _ := json.Marshal(delta)
-		situation = "\n\n【本轮增量态势（包括既有节点变更）】：\n" + string(data)
-	}
-	input := inputLead + renderTriggers(ts, triggers) + situation + inputEnd
-	_, _, err = captureRunSession(ctx, st.session, opts.Transcript, input, func(a db.Activity) {
-		if emit != nil {
-			a.Worker = "planner"
-			emit(a)
+		var payload map[string]any
+		_ = json.Unmarshal(n.Payload, &payload)
+		newFacts = append(newFacts, kernel.ProjectFactCompact(n.ID, n.State, payload, 160))
+		if len(newFacts) >= 20 {
+			break
 		}
-	})
-	if tokens := st.session.LastInputTokens(); tokens > 0 {
-		st.lastInputTok = tokens
 	}
-	met, reason := st.tools.GoalMet, st.tools.Reason
-	st.roundsInEpoch++
-	st.versions = versions
-	st.fieldHashes = currentHashes
-	if err == nil && ctx.Err() == nil {
-		postVersions, versionErr := ts.ContentVersions()
-		if versionErr == nil {
-			st.versions = postVersions
-			if postOverview := tsx.graphOverviewData(); postOverview["error"] == nil {
-				st.fieldHashes = snapshotFieldHashes(postOverview)
+	if len(newFacts) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(map[string]any{"since_node_id": afterNodeID, "new_confirmed_facts": newFacts})
+	if err != nil {
+		return ""
+	}
+	return "\n\n【自上次成功规划水位以来的新增确认事实摘要（避免重复全表 list_facts）】：\n" + string(raw)
+}
+
+func maxVersionNodeID(versions map[int64]int) int64 {
+	var maxID int64
+	for id := range versions {
+		if id > maxID {
+			maxID = id
+		}
+	}
+	return maxID
+}
+
+// Merge only node versions represented in the actual input. An omitted delta
+// stays pending, so the 45-node context limit cannot silently consume it.
+func acknowledgePlannerNodes(previous, current map[int64]int, input any) map[int64]int {
+	ack := make(map[int64]int, len(previous))
+	for id, version := range previous {
+		if _, exists := current[id]; exists {
+			ack[id] = version
+		}
+	}
+	data, _ := json.Marshal(input)
+	var sections map[string]json.RawMessage
+	_ = json.Unmarshal(data, &sections)
+	// Asset, task, evidence and digest IDs inhabit other namespaces. Only these
+	// top-level lists contain exploration nodes represented in the sent input.
+	for _, key := range []string{"goals", "hints", "open_intents", "paused_intents", "running_intents", "finding_list", "recent_facts", "recent_done_intents", "changed_nodes"} {
+		var nodes []struct {
+			ID int64 `json:"id"`
+		}
+		if json.Unmarshal(sections[key], &nodes) != nil {
+			continue
+		}
+		for _, node := range nodes {
+			if version, exists := current[node.ID]; exists {
+				ack[node.ID] = version
 			}
 		}
 	}
-	retained := fresh
-	if err != nil || ctx.Err() != nil || taskClockFrom(ctx).Final {
-		st.close()
+	return ack
+}
+
+func (p *Planner) runEpoch(ctx context.Context, st *plannerEpochState, ts *db.ExplorationStore, tsx *ToolSet, opts agentcore.Options, def DeferredInfo, cleanup func(), digest string, inputLead, inputEnd string, overview map[string]any, versions map[int64]int, triggers []TriggerEvent, emit func(db.Activity)) (bool, string, error, bool) {
+	if st.lastSuccessMaxNodeID == 0 && ts != nil {
+		if saved, err := ts.LoadPlannerInputVersions(); err == nil && len(saved) > 0 {
+			st.lastSuccessMaxNodeID = maxVersionNodeID(saved)
+		}
+	}
+	currentHashes := snapshotFieldHashes(overview)
+	fresh := st.rollover(digest, taskClockFrom(ctx).Final)
+	runOnce := func(forceFresh bool) (bool, string, error, bool) {
+		if forceFresh {
+			st.close()
+			st.epoch++
+			opts.SessionID = fmt.Sprintf("exp%d-planner-%s-ep%d", ts.ID(), p.bootTag, st.epoch)
+			st.session = newAgentSession(opts)
+			st.boundTools = opts.Tools
+			st.tools = tsx
+			st.cleanup = cleanup
+			st.systemDigest = digest
+		} else {
+			st.session.UpdateRunOptions(opts)
+		}
+		st.tools.GoalMet, st.tools.Reason = false, ""
+		situation := renderGraphOverview(overview)
+		acknowledged := acknowledgePlannerNodes(nil, versions, overview)
+		if forceFresh {
+			situation += tsx.recentIncrementalSummary(st.lastSuccessMaxNodeID)
+		} else {
+			delta, e := tsx.plannerDeltaData(st.versions, versions, st.fieldHashes, currentHashes, overview)
+			if e != nil {
+				st.close()
+				return false, "", e, false
+			}
+			data, _ := json.Marshal(delta)
+			acknowledged = acknowledgePlannerNodes(st.versions, versions, delta)
+			situation = "\n\n【本轮增量态势（包括既有节点变更）】：\n" + string(data)
+		}
+		input := inputLead + renderTriggers(ts, triggers) + situation + inputEnd
+		_, _, runErr := captureRunSession(ctx, st.session, opts.Transcript, input, func(a db.Activity) {
+			if emit != nil {
+				a.Worker = "planner"
+				emit(a)
+			}
+		})
+		if tokens := st.session.LastInputTokens(); tokens > 0 {
+			st.lastInputTok = tokens
+		}
+		met, reason := st.tools.GoalMet, st.tools.Reason
+		st.roundsInEpoch++
+		if runErr == nil && ctx.Err() == nil {
+			if err := ts.SavePlannerInputVersions(acknowledged); err != nil {
+				st.close()
+				return false, "", fmt.Errorf("persist planner input cursor: %w", err), forceFresh
+			}
+			// Acknowledge only the input snapshot, never concurrent worker writes.
+			st.versions = acknowledged
+			st.fieldHashes = currentHashes
+			if m := maxVersionNodeID(acknowledged); m > st.lastSuccessMaxNodeID {
+				st.lastSuccessMaxNodeID = m
+			}
+		}
+		retained := forceFresh
+		if runErr != nil || ctx.Err() != nil || taskClockFrom(ctx).Final {
+			st.close()
+		}
+		return met, reason, runErr, retained
+	}
+
+	met, reason, err, retained := runOnce(fresh)
+	// Self-healing sticky session: if a reused multi-round epoch fails (e.g. stale
+	// thinking signature or corrupted delta history) while the parent context is
+	// still alive, discard the tainted epoch and retry once on a clean fresh session.
+	if !fresh && err != nil && ctx.Err() == nil && !taskClockFrom(ctx).Final && !llm.IsLocalRequestError(err) {
+		tsx.GoalMet, tsx.Reason = false, ""
+		return runOnce(true)
 	}
 	return met, reason, err, retained
 }

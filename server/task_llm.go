@@ -15,6 +15,7 @@ import (
 
 	"github.com/Alexander4731/Vestrail/agent"
 	"github.com/Alexander4731/Vestrail/db"
+	"github.com/Alexander4731/Vestrail/llmpool"
 	"github.com/Alexander4731/Vestrail/llmrec"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
@@ -129,7 +130,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
-	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if prov, cfg, ok := r.s.agentBindingProviderForRole(r.agentKey); ok {
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
 	}
@@ -138,14 +139,14 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, noWorkerReplay: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
 		sel.profileID = *pt.ActiveLLMProfileID
-		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
+		prov, cfg, ok := r.s.taskChainProvider(pt, r.agentKey)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
 		}
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
 	}
-	prov, cfg, ok := r.s.globalProvider()
+	prov, cfg, ok := r.s.globalProviderForRole(r.agentKey)
 	if !ok {
 		return sel, fmt.Errorf("task %s has no available fallback LLM provider", r.taskID)
 	}
@@ -227,9 +228,17 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 }
 
 func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	req = r.boundOutputForBudget(req)
 	ctx = r.activityContext(ctx)
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
-	return streamTaskLLM(ctx, r.taskID, req, r.streamHooks())
+	seq := streamTaskLLM(ctx, r.taskID, req, r.streamHooks())
+	return func(yield func(llm.StreamEvent, error) bool) {
+		for ev, err := range seq {
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
 }
 
 // Complete is the non-streaming counterpart of Stream. A non-streaming call is
@@ -238,9 +247,23 @@ func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) 
 // duplicated model output or tool execution (the "committed" bookkeeping the
 // streaming path needs is unnecessary here).
 func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	req = r.boundOutputForBudget(req)
 	ctx = r.activityContext(ctx)
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
 	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks())
+}
+
+// A bounded task needs a finite output allowance to reserve before the wire.
+// Preserve explicit model caps; only fill an omitted cap for budgeted tasks.
+func (r *taskLLMRuntime) boundOutputForBudget(req llm.CompletionRequest) llm.CompletionRequest {
+	if req.MaxTokens <= 0 && r.s != nil && r.s.engine != nil {
+		if task, ok := r.s.m.Task(r.taskID); ok {
+			if limit := r.s.engine.resolveTaskBudgetConfig(task).TaskTokenBudget; limit > 0 {
+				req.MaxTokens = int(min(int64(16384), limit))
+			}
+		}
+	}
+	return req
 }
 
 func (r *taskLLMRuntime) activityContext(ctx context.Context) context.Context {
@@ -272,6 +295,9 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		// 同 provider 安全窗口重试:非流式调用要么整体成功、要么整体失败,没有
 		// 中途已交付输出的问题,所以任何瞬时失败都可原样重试。
 		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
+		if _, isPool := selection.provider.(*llmpool.Pool); isPool && selection.retry.StreamAttempts <= 0 {
+			retries = 0
+		}
 		for attempt := 0; ; attempt++ {
 			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
 			if callErr != nil && ctx.Err() == nil &&
@@ -326,6 +352,9 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			var pending []llm.StreamEvent
 			var streamErr error
 			retries, backoffOf := sameProviderRetryPolicy(selection.retry)
+			if _, isPool := selection.provider.(*llmpool.Pool); isPool && selection.retry.StreamAttempts <= 0 {
+				retries = 0
+			}
 			// 同 provider 安全窗口重试:committed 之前(还没向调用方交付任何输出)
 			// 的瞬时失败可以原样重放,不会重复模型输出或工具执行。committed 之后、
 			// ctx 取消、或确定性/额度错误则跳出,交给下方原有的透传/故障转移逻辑。
@@ -414,14 +443,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 }
 
 func streamEventCommitsOutput(event llm.StreamEvent) bool {
-	switch event.Type {
-	case llm.SETextDelta, llm.SEThinkingDelta, llm.SEToolInputJSON:
-		return event.Text != ""
-	case llm.SEToolUseStart, llm.SEMessageDelta, llm.SEMessageStop:
-		return true
-	default:
-		return false
-	}
+	return event.CommitsOutput()
 }
 
 // 提交前安全窗口内、对同一 provider 的【默认】重试次数。SDK 的 doStream 只重试建连
@@ -467,6 +489,9 @@ func sameProviderRetryPolicy(r agent.RetryConfig) (retries int, backoff func(int
 //   - 上下文过长:相同请求重放也没用,交给 harness 的 reactive 压缩兜底
 //   - 4xx 确定性拒绝(400/401/403/404/422):到哪个 provider 都一样会失败
 func isRetryableStreamError(err error) bool {
+	if err == nil || llm.IsLocalRequestError(err) || errors.Is(err, context.Canceled) {
+		return false
+	}
 	if err == nil {
 		return false
 	}
@@ -533,15 +558,75 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 // fall through to the task chain. A bound profile stays exclusive unless
 // llm_pool_bind_fallback is on, which is what poolForBinding encodes.
 func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Config, bool) {
+	return s.agentBindingProviderForRole(agentKey)
+}
+
+func (s *Server) agentBindingProviderForRole(agentKey string) (llm.Provider, agent.Config, bool) {
 	id := s.effectiveProfileForAgent(agentKey, nil)
 	if id == nil {
 		return nil, agent.Config{}, false
 	}
-	prov, cfg, ok := s.providerForProfile(*id)
+	prov, cfg, ok := s.providerForProfileRole(*id, agentKey)
 	if !ok {
 		return nil, agent.Config{}, false
 	}
-	return s.poolForBinding(*id, prov, cfg), cfg, true
+	if s.m != nil && s.m.LLMPoolEnabled() && s.m.LLMPoolBindFallback() {
+		if pool := s.poolChainForRole(*id, agentKey, prov, cfg); pool != nil {
+			return pool, cfg, true
+		}
+	}
+	return prov, cfg, true
+}
+
+func (s *Server) taskChainProvider(pt *db.Task, roleKey string) (llm.Provider, agent.Config, bool) {
+	if pt == nil || pt.ActiveLLMProfileID == nil {
+		return nil, agent.Config{}, false
+	}
+	activeID := *pt.ActiveLLMProfileID
+	headProv, headCfg, ok := s.providerForProfileRole(activeID, roleKey)
+	if !ok {
+		return nil, agent.Config{}, false
+	}
+	// Find active cursor in pt.LLMProfileIDs and include enabled model slots of
+	// downstream ready profiles in the explicit chain so 404/429/5xx also fail over
+	// smoothly across the task's configured chain without mutating quota status.
+	startIdx := -1
+	for i, id := range pt.LLMProfileIDs {
+		if id == activeID {
+			startIdx = i
+			break
+		}
+	}
+	if startIdx < 0 || startIdx+1 >= len(pt.LLMProfileIDs) {
+		return headProv, headCfg, true
+	}
+	var members []*llmpool.Member
+	if hp, err := s.m.pg.ProfileByID(activeID); err == nil && hp != nil {
+		members = append(members, s.poolMembers(hp, llmpool.RankActive, roleKey, true)...)
+	}
+	for offset, nextID := range pt.LLMProfileIDs[startIdx+1:] {
+		if np, err := s.m.pg.ProfileByID(nextID); err == nil && np != nil {
+			members = append(members, s.poolMembers(np, llmpool.RankActive-100*(offset+1), roleKey, true)...)
+		}
+	}
+	if len(members) < 2 {
+		return headProv, headCfg, true
+	}
+	return llmpool.New(members, s.llmHealth), headCfg, true
+}
+
+func (s *Server) globalProviderForRole(roleKey string) (llm.Provider, agent.Config, bool) {
+	if s.m != nil && s.m.pg != nil {
+		if act, err := s.m.pg.ActiveProfile(); err == nil && act != nil {
+			if prov, cfg, ok := s.providerForProfileRole(act.ID, roleKey); ok {
+				if pool := s.poolChainForRole(act.ID, roleKey, prov, cfg); pool != nil {
+					return pool, cfg, true
+				}
+				return prov, cfg, true
+			}
+		}
+	}
+	return s.globalProvider()
 }
 
 // globalProvider returns the process-wide provider (persisted active profile or
@@ -629,6 +714,29 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
+	pl.SetWorkerPoolStatusResolver(func() map[string]any {
+		return s.engine.WorkerPoolStatus(t).ToMap()
+	})
+	pl.SetPassiveSignalsResolver(func() any {
+		tr := s.m.Traffic()
+		if tr == nil || !s.m.TrafficEnabled() {
+			return nil
+		}
+		var hosts []string
+		if as := s.m.Assets(); as != nil {
+			if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
+				hosts, _ = as.HostsByTaskWithSources(tid)
+			}
+		}
+		if len(hosts) == 0 {
+			return nil
+		}
+		sigs := tr.PassiveSignals(hosts, 12)
+		if len(sigs) == 0 {
+			return nil
+		}
+		return sigs
+	})
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)

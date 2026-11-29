@@ -49,6 +49,9 @@ func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if s.m != nil && s.m.interceptor != nil {
+		s.m.interceptor.Invalidate()
+	}
 	writeJSON(w, 200, rule)
 }
 
@@ -76,6 +79,9 @@ func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if s.m != nil && s.m.interceptor != nil {
+		s.m.interceptor.Invalidate()
+	}
 	writeJSON(w, 200, rule)
 }
 
@@ -92,6 +98,9 @@ func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request
 	if err := pg.DeleteAssetInterceptRule(id); err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if s.m != nil && s.m.interceptor != nil {
+		s.m.interceptor.Invalidate()
 	}
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
@@ -116,6 +125,9 @@ func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request
 	if err := pg.ToggleAssetInterceptRule(id, req.Enabled); err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if s.m != nil && s.m.interceptor != nil {
+		s.m.interceptor.Invalidate()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }

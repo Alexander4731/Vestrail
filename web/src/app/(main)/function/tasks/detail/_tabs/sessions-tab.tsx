@@ -74,7 +74,7 @@ import { cn } from "@/lib/utils";
 // keeps the model id in its tooltip. Env-backed configs can arrive without a name,
 // so fall back to the model id rather than rendering an empty badge.
 function resolutionLabel(r: TaskLLMResolution): string {
-  return r.name || r.model || "未命名配置";
+  return r.source === "last_attempt" ? `最近尝试 ${r.model || r.name}` : `配置 ${r.model || r.name || "未命名"}`;
 }
 
 // fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
@@ -1558,7 +1558,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     if (!llmResolutions || session.inherited || session.role === "system") return undefined;
     if (session.role === "mainagent") return llmResolutions.mainagent;
     if (session.role === "planner") return llmResolutions.planner;
-    return llmResolutions.worker;
+    return (session.intent_id ? llmResolutions.worker_intents?.[session.intent_id] : undefined) ?? llmResolutions.worker;
   };
   const activeResolution = resolutionForSession(active);
   const activeAssets =

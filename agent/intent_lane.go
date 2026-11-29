@@ -45,20 +45,12 @@ func (t *ToolSet) assignIntentLane(in intentItem, payload map[string]any, anchor
 	if !OptimizationEnabled("VESTRAIL_OPT_LANE_WORKER") {
 		return nil
 	}
+	// First-Principles Concurrency Fix: inherit lane_root_id ONLY when the planner
+	// explicitly sets continue_intent_id > 0 to continue an upstream intent's working
+	// set/checkpoint. Never serialize independent sibling hypotheses merely because
+	// they share a single parent discovery fact or target asset!
 	upstreamID := pid(in.ContinueIntentID)
-	explicit := upstreamID > 0
-	if !explicit && len(parents) == 1 {
-		edges, err := t.ts.Edges(5000)
-		if err != nil {
-			return err
-		}
-		for _, edge := range edges {
-			if edge.Rel == db.RelYields && edge.To == parents[0] && edge.From > upstreamID {
-				upstreamID = edge.From
-			}
-		}
-	}
-	if upstreamID == 0 {
+	if upstreamID <= 0 {
 		return nil
 	}
 	upstream, err := t.ts.GetNode(upstreamID)
@@ -66,27 +58,7 @@ func (t *ToolSet) assignIntentLane(in intentItem, payload map[string]any, anchor
 		return err
 	}
 	if upstream == nil || upstream.Kind != db.KindIntent || (upstream.State != "done" && upstream.State != "exhausted") {
-		if explicit {
-			return fmt.Errorf("continue_intent_id 必须为本任务 done/exhausted 的意图")
-		}
-		return nil
-	}
-	if !explicit {
-		assets, err := t.ts.NodeAssets([]int64{upstreamID})
-		if err != nil {
-			return err
-		}
-		shared := false
-		for _, a := range anchors {
-			for _, b := range assets[upstreamID] {
-				if a == b {
-					shared = true
-				}
-			}
-		}
-		if !shared {
-			return nil
-		}
+		return fmt.Errorf("continue_intent_id 必须为本任务 done/exhausted 的意图")
 	}
 	old := readIntentLane(upstream)
 	root, depth := old.Root, old.Depth
@@ -101,10 +73,7 @@ func (t *ToolSet) assignIntentLane(in intentItem, payload map[string]any, anchor
 		return err
 	}
 	if rootNode == nil || rootNode.Kind != db.KindIntent {
-		if explicit {
-			return fmt.Errorf("上游执行线根不可用")
-		}
-		return nil
+		return fmt.Errorf("上游执行线根不可用")
 	}
 	if depth >= 4 {
 		payload["handoff_from_intent_id"], payload["handoff_run_dir_intent_id"] = upstreamID, root

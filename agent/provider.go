@@ -79,6 +79,9 @@ type Config struct {
 	// ClientCompat adds protocol-specific Codex or Claude Code identification headers.
 	OmitThoughtSignatures bool
 	ClientCompat          bool
+	// SharedPacer, when non-nil, shares one channel-wide rate limiter across all
+	// models belonging to the same LLM profile.
+	SharedPacer *RequestPacer
 	// Retry 是该配置解析后的重试参数(profile 覆盖 → 全局策略 → 内置默认,由
 	// server 侧解析)。三层的含义见 RetryConfig;零值 = 完全沿用内置默认。
 	Retry RetryConfig
@@ -424,7 +427,7 @@ type quotaAwareTransport struct {
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := takeRequestAttempt(req.Context()); err != nil {
-		return nil, err
+		return nil, &llm.LocalRequestError{Err: err}
 	}
 	if err := t.pacer.wait(req.Context()); err != nil {
 		return nil, err
@@ -449,11 +452,16 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// them: norma builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
 	capt := llmrec.CaptureFrom(req.Context())
+	wireBody := requestBodySnapshot(req)
 	if capt != nil {
-		capt.SetRequest(requestBodySnapshot(req))
+		capt.SetRequest(wireBody)
 	}
 
 	finishActivity := beginProviderActivity(req.Context())
+	if err := llmrec.BeginHTTPAttempt(req.Context(), []byte(wireBody)); err != nil {
+		finishActivity()
+		return nil, &llm.LocalRequestError{Err: err}
+	}
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
 		finishActivity()
@@ -468,6 +476,9 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// 429 branch below reads through this wrapper, so its body lands in the
 	// capture before being replaced.
 	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+	if resp.StatusCode == http.StatusOK && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "event-stream") {
+		resp.Body = &idleWatchdogBody{ReadCloser: resp.Body, timeout: 60 * time.Second}
+	}
 
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
@@ -505,8 +516,38 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
+type idleWatchdogBody struct {
+	io.ReadCloser
+	timeout time.Duration
+}
+
+func (w *idleWatchdogBody) Read(p []byte) (int, error) {
+	if w.timeout <= 0 {
+		return w.ReadCloser.Read(p)
+	}
+	type res struct {
+		n   int
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		n, err := w.ReadCloser.Read(p)
+		ch <- res{n: n, err: err}
+	}()
+	timer := time.NewTimer(w.timeout)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.n, r.err
+	case <-timer.C:
+		_ = w.ReadCloser.Close()
+		return 0, fmt.Errorf("llm: SSE stream idle timeout (%s without chunk)", w.timeout)
+	}
+}
+
 func quotaAwareHTTPClient(c Config) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 45 * time.Second
 	proxy := strings.TrimSpace(c.Proxy)
 	if proxy == "" {
 		transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量
@@ -524,10 +565,14 @@ func quotaAwareHTTPClient(c Config) (*http.Client, error) {
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
+	pacer := c.SharedPacer
+	if pacer == nil {
+		pacer = newRequestPacer(c.RatePerSecond, c.RatePerMinute)
+	}
 	return &http.Client{Timeout: ModelRequestTimeout, Transport: quotaAwareTransport{
 		base: transport, sessionHeaderKey: strings.TrimSpace(c.SessionHeaderKey),
 		clientCompat: c.ClientCompat, format: c.Format,
-		pacer: newRequestPacer(c.RatePerSecond, c.RatePerMinute),
+		pacer: pacer,
 	}}, nil
 }
 

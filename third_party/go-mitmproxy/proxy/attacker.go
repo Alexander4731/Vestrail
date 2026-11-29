@@ -583,6 +583,11 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 	}
 
 	useSeparateClient := f.UseSeparateClient
+	// Preserve the HTTP virtual host when the absolute proxy URI pins a dial IP.
+	// If an addon rewrites the destination, its new URL remains authoritative.
+	if rawReqUrlHost == f.Request.URL.Host && rawReqUrlScheme == f.Request.URL.Scheme {
+		proxyReq.Host = req.Host
+	}
 	if !useSeparateClient {
 		if rawReqUrlHost != f.Request.URL.Host || rawReqUrlScheme != f.Request.URL.Scheme {
 			useSeparateClient = true

@@ -10,9 +10,36 @@ import (
 	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Alexander4731/Vestrail/intercept"
 	"github.com/Alexander4731/Vestrail/kernel"
+	"github.com/Autumn-27/norma/harness"
 )
 
+// Keep completion in the planner's owned lifecycle. Existing workers get one
+// bounded opportunity to deliver evidence before the execution context closes.
+func (e *Engine) settleGoalWorkers(ctx context.Context, t *Task) {
+	deadline := time.Now().Add(settleDrainGrace)
+	for {
+		active := false
+		e.workerSettle.Range(func(_, value any) bool {
+			worker := value.(workerSettleEntry)
+			if worker.taskID == t.ID {
+				active = true
+				if worker.request != nil {
+					worker.request(harness.ReasonHookStopped)
+				}
+			}
+			return true
+		})
+		if !active || time.Now().After(deadline) || sleepCtx(ctx, 100*time.Millisecond) {
+			return
+		}
+	}
+}
+
 func (e *Engine) pauseForInput(t *Task, reason string) {
+	if t != nil {
+		t.setPauseReason(reason)
+		e.SetPlannerHealth(t.ID, PlannerHealthWaitingInput, reason, time.Time{}, 0)
+	}
 	e.Pause(t.ID, agent.AbortPausedByOrchestrator)
 	if err := e.m.SetTaskPaused(t.ID, true); err != nil {
 		log.Printf("[planner] task %s 暂停保存失败: %v", t.ID, err)

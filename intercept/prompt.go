@@ -3,6 +3,7 @@ package intercept
 import (
 	"encoding/json"
 	"io"
+	"regexp"
 	"strings"
 )
 
@@ -190,16 +191,39 @@ func ParseVerdict(text string) Verdict {
 	if action != "allow" && action != "ask" && action != "deny" {
 		return Verdict{}
 	}
-	if len(reason) > 2400 || !strings.HasPrefix(reason, "实际操作：") {
+	if len(reason) > 2400 {
 		return Verdict{}
 	}
-	operation, rest, ok := strings.Cut(strings.TrimPrefix(reason, "实际操作："), "；成功后的后果：")
-	if !ok || strings.TrimSpace(operation) == "" {
-		return Verdict{}
-	}
-	consequence, rule, ok := strings.Cut(rest, "；命中规则：")
-	if !ok || strings.TrimSpace(consequence) == "" || strings.TrimSpace(rule) == "" {
+	operation, consequence, rule, ok := parseVerdictExplanation(reason)
+	if !ok || operation == "" || consequence == "" || rule == "" {
 		return Verdict{}
 	}
 	return Verdict{Action: action, Reason: reason}
+}
+
+var (
+	reVerdictPrefix = regexp.MustCompile(`^实际操作\s*[：:]\s*`)
+	reVerdictCons   = regexp.MustCompile(`\s*[；;]\s*成功后的后果\s*[：:]\s*`)
+	reVerdictRule   = regexp.MustCompile(`\s*[；;]\s*命中规则\s*[：:]\s*`)
+)
+
+func parseVerdictExplanation(reason string) (operation, consequence, rule string, ok bool) {
+	loc := reVerdictPrefix.FindStringIndex(reason)
+	if loc == nil {
+		return "", "", "", false
+	}
+	afterOp := reason[loc[1]:]
+	consLoc := reVerdictCons.FindStringIndex(afterOp)
+	if consLoc == nil {
+		return "", "", "", false
+	}
+	operation = strings.TrimSpace(afterOp[:consLoc[0]])
+	afterCons := afterOp[consLoc[1]:]
+	ruleLoc := reVerdictRule.FindStringIndex(afterCons)
+	if ruleLoc == nil {
+		return "", "", "", false
+	}
+	consequence = strings.TrimSpace(afterCons[:ruleLoc[0]])
+	rule = strings.TrimSpace(afterCons[ruleLoc[1]:])
+	return operation, consequence, rule, true
 }

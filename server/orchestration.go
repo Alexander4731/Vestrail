@@ -510,7 +510,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v8_audit1123_contracts"
+	const flag = "tool_schema_refresh_v13_clean_draft7_delivery"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -525,7 +525,10 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	refreshBuiltin := map[string]bool{
 		"goal_met": true, "insert_assets": true, "list_facts": true,
-		"node_detail": true, "add_intent": true, "record_fact": true, "get_worker_trace": true,
+		"node_detail": true, "add_intent": true, "record_fact": true,
+		"get_worker_trace": true, "finish_work": true, "create_coverage_plan": true,
+		"record_credential": true, "list_credentials": true, "auth_matrix_replay": true,
+		"oast_generate": true, "oast_poll": true, "http_diff_verify": true, "tactical_playbook": true,
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {

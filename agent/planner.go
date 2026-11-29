@@ -13,6 +13,7 @@ import (
 	"github.com/Alexander4731/Vestrail/intercept"
 	"github.com/Alexander4731/Vestrail/kernel"
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -24,30 +25,32 @@ import (
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
 // into the frontier. It is the sole intent generator.
 type Planner struct {
-	epochMu           sync.Mutex
-	epochs            map[int64]*plannerEpochState
-	bootTag           string
-	guard             *guard.Guard
-	runTimeout        time.Duration
-	budgetPolicy      kernel.BudgetPolicy
-	findingRecorder   FindingRecorder
-	prov              llm.Provider
-	model             string
-	tx                *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window            int                                    // context window in tokens (for compaction)
-	windowFn          func() int                             // optional dynamic task-chain minimum
-	maxTurns          int                                    // max agent turns per run (0 = unlimited)
-	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
-	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
-	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	injectConstraints func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
-	nonStreamingFn    func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = protocol default)
-	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
+	epochMu            sync.Mutex
+	epochs             map[int64]*plannerEpochState
+	bootTag            string
+	guard              *guard.Guard
+	runTimeout         time.Duration
+	budgetPolicy       kernel.BudgetPolicy
+	findingRecorder    FindingRecorder
+	prov               llm.Provider
+	model              string
+	tx                 *transcript.Store                      // raw LLM conversation persistence (nil = off)
+	window             int                                    // context window in tokens (for compaction)
+	windowFn           func() int                             // optional dynamic task-chain minimum
+	maxTurns           int                                    // max agent turns per run (0 = unlimited)
+	killWork           func(intentID int64) error             // engine callback to terminate a running work (nil = off)
+	steerWork          func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
+	proxyAddr          string                                 // recording proxy for WebFetch (empty = direct)
+	proxyCACert        string                                 // recording proxy's CA cert path (HTTPS verify)
+	webSearch          WebSearchOpts                          // web_search tool backend selection (off by default)
+	workDir            string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	injectConstraints  func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
+	nonStreamingFn     func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn       func() bool                            // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn        func() int                             // resolver: per-reply output cap (nil/0 = protocol default)
+	compactor          *Compactor                             // cold-node compaction (§7); nil = disabled
+	workerPoolStatusFn func() map[string]any                  // live worker pool status & deficit watermark
+	passiveSignalsFn   func() any                             // passive proxy signals for this task's scope
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -141,6 +144,10 @@ func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+func (p *Planner) SetWorkerPoolStatusResolver(fn func() map[string]any) { p.workerPoolStatusFn = fn }
+
+func (p *Planner) SetPassiveSignalsResolver(fn func() any) { p.passiveSignalsFn = fn }
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).
@@ -347,13 +354,13 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - 完全无任何意图覆盖的全新方向 → 生成。
    - 已知方向正被 open/running 意图覆盖时等待推进；队列为空时检查新证据、剩余范围和前提变化。依据不足就说明阻塞条件并结束本轮；有可验证的变化才另开或接力。
    - **深度优先于覆盖度**：coverage 是下限/验收项、不是探索目标本身；发现高价值入口（可能通向 RCE/提权/数据外泄）后，优先派意图把那条路【往深打穿】，而不是为拉平覆盖度去铺广、逐个资产浅测。
-   - **保持路线多样、别过早收敛**：目标未达成时，若现有意图都挤在同一条路线/入口，而存在【本质不同】的未覆盖方向（另一入口面/另一类资产/另一条利用链），优先补那条分歧方向，而不是在同一线上加同义意图（看实质差异，不看措辞）；若该分歧方向已被现有意图覆盖，仍不生成。理想是 2–3 条机理不同的路线并存（如"从上传链打"与"从认证绕过打"），某条交出【目标逼近】的证据后才把资源集中过去。**但多样性永远服从顶部【操作约束】**：被约束排除的入口面/端口/主机/操作，即使本质不同也绝不生成意图。
+   - **保持路线多样、按并发水位充分铺开独立攻击面**：目标未达成时，若现有意图都挤在同一条路线/入口，而存在【本质不同】的未覆盖方向（另一入口面/另一类资产/另一条利用链），优先结合态势中 worker_pool.need_dispatch 水位把互不依赖的分歧方向一次派齐（无需拘泥于 2–3 条），而不是在同一线上加同义意图（看实质差异，不看措辞）；某条交出【目标逼近】的证据后再把资源集中过去。**但多样性永远服从顶部【操作约束】**：被约束排除的入口面/端口/主机/操作，即使本质不同也绝不生成意图。
 
    **串行利用链：分步派，别拆成并行。** 强依赖串行链（①→②→③，后一步依赖前一步的实际产出）：不要一次性并行下发（下游拿不到还不存在的前置只会重复/空转）；用 TodoWrite 把整条链记成待办（每步一条），本轮只派"前置已满足"的那步（通常第一步），待它产出 fact 后下次唤醒（提示会带上待办清单）再派下一步并把已满足的标 completed。"同一件事"别拆两条（"确认触发点"和"触发触发点"是同一步）；只有【平行、互不依赖】的维度（如枚举多个不相关端点）才用多意图并行。
 
-5. **提交**：用【一次】add_intent 批量提交筛出的新方向（intents 数组，最多 4 个最高价值的，不要逐条多次调）：
-   - **summary**：≤160 字的紧凑索引（目标 + 核心方向 + 为什么）；详细背景、参数、产物路径、验收与止损边界放 **brief** 或结构化字段（scope/hypothesis/inputs/max_tool_calls）。
-   - 每条意图必须给出 scope、deliverable、max_tool_calls（0 明确不限），并按需提供前提、输入产物与 after_intents。接力从 checkpoint.remaining_scope 和已核验产物开始；工具报缺项时汇总补齐，不能把检查缺项交给 Worker 猜。
+5. **提交**：用【一次】add_intent 批量提交筛出的新方向（结合上方 worker_pool 水位缺口 need_dispatch，只要存在互不依赖的独立攻击面/假设即可一次批量派齐，不要逐条多次调）：
+   - **summary**：≤160 字的紧凑索引（目标 + 核心方向 + 为什么）；详细背景、参数、产物路径、验收与止损边界放 **brief** 或结构化字段（scope/hypothesis/inputs）。
+   - 每条意图必须给出 scope、deliverable，并按需提供前提、输入产物与 after_intents（max_tool_calls 留空即继承任务/全局工具预算，切勿人为填 8 等过小上限）。接力从 checkpoint.remaining_scope 和已核验产物开始；工具报缺项时汇总补齐，不能把检查缺项交给 Worker 猜。
    - **asset_ids**：本方向要测试/攻击的目标资产 id（尽量传，0/1/多个，来自 list_assets）——纯全局侦察无具体资产才留空。
    - **parent_ids**：**严格只填已存在的 fact/finding 证据节点 id**（禁止填 intent/goal/hint 节点 id）；顶层全新方向留空。
    - **continue_intent_id**：需要接力本任务已 done/exhausted 上游意图的执行线、工作目录与断点时传其 intent id（不要错填进 parent_ids）。
@@ -401,9 +408,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
+	tsx.SetTaskDirectory(ensureRunDir(p.workDir, taskID, 0))
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
+	tsx.SetWorkerPoolStatus(p.workerPoolStatusFn)
+	tsx.SetPassiveSignals(p.passiveSignalsFn)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
@@ -421,6 +431,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
+	inputVersions, err := ts.ContentVersions()
+	if err != nil {
+		return false, "", err
+	}
 	overview := tsx.graphOverviewData()
 	if problem, ok := overview["error"]; ok {
 		return false, "", fmt.Errorf("%v", problem)
@@ -444,6 +458,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			"add_company_scope", "list_companies", "expand_digest",
 			"search_all_worker_traces", "list_goals",
 			"list_coverage_checks", "record_coverage_check", "resolve_hint",
+			"list_credentials", "tactical_playbook",
 		}
 		if hasFacts && OptimizationEnabled("VESTRAIL_OPT_PLANNER_SLIM") {
 			tools = plannerToolsWithoutBash(tools)
@@ -470,17 +485,39 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		tools, def = stableSessionTools(tools, def)
 	}
 	system, boundary := deferredSystem(sysBody, def)
-	// run_seconds=0 表示真正不限时（不再静默回落 5 分钟），两阶段预算预留收尾窗 (F01/F02/F03)。
-	plan := resolveBudgetPlanWithPolicy(p.runTimeout, tc, p.budgetPolicy)
-	if tc.Final && plan.Total == 0 {
-		finalBudget := plan.SettleReserve + plan.HardBuffer + 30*time.Second
-		if deadline, ok := ctx.Deadline(); ok {
-			finalBudget = time.Until(deadline)
+	// run_seconds=0 表示真正不限时（不再静默回落 5 分钟），两阶段预算预留收尾窗，支持运行中热更新 (F01/F02/F03)。
+	liveFn := liveBudgetFrom(ctx)
+	runStart := time.Now()
+	plannerTurns := p.maxTurns
+	var plan kernel.BudgetPlan
+	var cancelRun context.CancelFunc
+	if liveFn != nil && !tc.Final {
+		computePlan := func() kernel.BudgetPlan {
+			lb := liveFn()
+			pol := p.budgetPolicy
+			if lb.Policy != (kernel.BudgetPolicy{}) {
+				pol = lb.Policy
+			}
+			clock := lb.TaskClock
+			return resolveBudgetPlanWithPolicy(lb.RunTimeout, clock, pol)
 		}
-		plan.Explore = max(30*time.Second, finalBudget-plan.SettleReserve-plan.HardBuffer)
-		plan.Total = plan.Explore + plan.SettleReserve
+		lb0 := liveFn()
+		plannerTurns = lb0.MaxTurns
+		tc = lb0.TaskClock
+		plan = computePlan()
+		ctx, cancelRun = runDynamicBudgetDeadline(ctx, computePlan)
+	} else {
+		plan = resolveBudgetPlanWithPolicy(p.runTimeout, tc, p.budgetPolicy)
+		if tc.Final && plan.Total == 0 {
+			finalBudget := plan.SettleReserve + plan.HardBuffer + 30*time.Second
+			if deadline, ok := ctx.Deadline(); ok {
+				finalBudget = time.Until(deadline)
+			}
+			plan.Explore = max(30*time.Second, finalBudget-plan.SettleReserve-plan.HardBuffer)
+			plan.Total = plan.Explore + plan.SettleReserve
+		}
+		ctx, cancelRun = runBudgetDeadline(ctx, plan)
 	}
-	ctx, cancelRun := runBudgetDeadline(ctx, plan)
 	defer cancelRun()
 	settle := wrapupSettlement("planner", nil)
 	if tc.DeadlineUnix > 0 {
@@ -512,7 +549,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		ToolOutputDir:          cmdOutDir(taskDir),
 		MaxToolOutputChars:     toolOutputCharsForRole("planner"),
 		DisableBackgroundTasks: true,               // planner 不运行后台长任务，省去 4 个后台工具 schema
-		MaxTurns:               p.maxTurns,         // 0 = unlimited (configurable in agent management)
+		MaxTurns:               plannerTurns,       // 0 = unlimited (configurable in agent/task budget)
 		MaxDuration:            plan.Explore,       // 0=不限;探索窗
 		SettleDuration:         plan.SettleReserve, // 收尾预留窗
 		Compaction:             compactionConfigForRole("planner", p.compactionWindow()),
@@ -524,6 +561,23 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		Settlement:   settle,
 		NonStreaming: p.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    p.maxTokens(),
+	}
+	if liveFn != nil && !tc.Final {
+		opts.LiveLimitsFunc = func() harness.LiveLimits {
+			lb := liveFn()
+			pol := p.budgetPolicy
+			if lb.Policy != (kernel.BudgetPolicy{}) {
+				pol = lb.Policy
+			}
+			clock := lb.TaskClock
+			pl := resolveBudgetPlanWithPolicy(lb.RunTimeout, clock, pol)
+			explore, _, _ := pl.Deadlines(runStart)
+			return harness.LiveLimits{
+				MaxTurns:       lb.MaxTurns,
+				Deadline:       explore,
+				MaxFreshTokens: lb.MaxFreshTokens,
+			}
+		}
 	}
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx
@@ -572,7 +626,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		if tc.Final {
 			end += "\n\n【任务终局收尾】：" + resolveTaskTimeoutWrapup("planner")
 		}
-		met, reason, err, keepCleanup = p.runEpoch(ctx, st, ts, tsx, opts, def, cleanup, digest, lead, end, overview, triggers, emit)
+		met, reason, err, keepCleanup = p.runEpoch(ctx, st, ts, tsx, opts, def, cleanup, digest, lead, end, overview, inputVersions, triggers, emit)
 		return met, reason, err
 	}
 	st.close()

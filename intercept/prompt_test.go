@@ -72,4 +72,10 @@ func TestParseVerdictKeepsCompleteChineseExplanation(t *testing.T) {
 	if got := ParseVerdict(string(raw)); got.Action != "" {
 		t.Fatal("accepted unbounded explanation")
 	}
+	// ASCII colons and semicolons from OpenAI/DeepSeek gateways must parse cleanly.
+	asciiReason := "实际操作: 读取配置文件; 成功后的后果: 仅展示配置无写操作; 命中规则: A5"
+	rawASCII, _ := json.Marshal(map[string]string{"decision": "allow", "comment": asciiReason})
+	if got := ParseVerdict(string(rawASCII)); got.Action != "allow" || got.Reason != asciiReason {
+		t.Fatalf("ASCII punctuation verdict rejected: %+v", got)
+	}
 }

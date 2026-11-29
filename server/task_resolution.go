@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/Alexander4731/Vestrail/db"
 )
@@ -119,5 +120,26 @@ func (s *Server) taskLLMResolutionHandler(w http.ResponseWriter, r *http.Request
 		}
 		roles[responseKey] = resolved
 	}
-	writeJSON(w, http.StatusOK, roles)
+	workers := map[string]taskLLMResolution{}
+	rows, err := s.m.pg.QueryContext(r.Context(), `SELECT DISTINCT ON (intent_id) intent_id,COALESCE(model,''),COALESCE(profile_name,'')
+ FROM llm_usage WHERE task_id=$1 AND intent_id IS NOT NULL ORDER BY intent_id,id DESC`, t.ID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var intent int64
+		var model, name string
+		if err := rows.Scan(&intent, &model, &name); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		workers[strconv.FormatInt(intent, 10)] = taskLLMResolution{Name: name, Model: model, Source: "last_attempt", Available: true}
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mainagent": roles["mainagent"], "planner": roles["planner"], "worker": roles["worker"], "worker_intents": workers})
 }

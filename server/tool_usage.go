@@ -27,6 +27,13 @@ type meteredTool struct {
 	ri       agent.RunInfo
 }
 
+func (m *meteredTool) AcceptsRawInput() bool {
+	if r, ok := m.CoreTool.(interface{ AcceptsRawInput() bool }); ok {
+		return r.AcceptsRawInput()
+	}
+	return false
+}
+
 func (m *meteredTool) ReviewInput(in json.RawMessage) (json.RawMessage, bool, error) {
 	return guard.DescribeInput(m.CoreTool, in)
 }

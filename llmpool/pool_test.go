@@ -206,6 +206,23 @@ func TestNoFailoverAfterEmit(t *testing.T) {
 	}
 }
 
+func TestRepeatedPartialStreamFailuresCoolSlotWithoutSplicing(t *testing.T) {
+	a := &fakeProv{name: "a", events: [][]llm.StreamEvent{{{Type: llm.SETextDelta, Text: "partial"}}}, errs: []error{errors.New("connection reset")}}
+	b := okProv("b", "fresh response")
+	reg := NewRegistry(nil, nil)
+	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
+	for range softTripAfter {
+		got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+		if got != "partial" || err == nil || b.calls != 0 {
+			t.Fatalf("partial stream was replayed: text=%q err=%v backup=%d", got, err, b.calls)
+		}
+	}
+	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	if got != "fresh response" || err != nil || a.calls != softTripAfter || b.calls != 1 {
+		t.Fatalf("next request did not skip broken slot: text=%q err=%v calls=%d/%d", got, err, a.calls, b.calls)
+	}
+}
+
 // Cancelling a task must not burn a backup key, and must not be diagnosed as an
 // LLM fault.
 func TestNoFailoverOnCancel(t *testing.T) {
@@ -250,6 +267,30 @@ func TestShouldFailoverByStatus(t *testing.T) {
 	}
 }
 
+func TestTransportDeadlineFailoverRespectsCallerDeadline(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprint(expired), func(t *testing.T) {
+			ctx := context.Background()
+			if expired {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+			}
+			a := &fakeProv{name: "a", errs: []error{fmt.Errorf("transport timeout: %w", context.DeadlineExceeded)}}
+			b := okProv("b", "recovered")
+			p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, NewRegistry(nil, nil))
+			got, err := drain(p.Stream(ctx, llm.CompletionRequest{}))
+			if expired {
+				if !errors.Is(err, context.DeadlineExceeded) || b.calls != 0 {
+					t.Fatalf("expired caller: err=%v backup calls=%d", err, b.calls)
+				}
+			} else if err != nil || got != "recovered" || b.calls != 1 {
+				t.Fatalf("transport timeout: text=%q err=%v backup calls=%d", got, err, b.calls)
+			}
+		})
+	}
+}
+
 func TestHardVsSoftClassification(t *testing.T) {
 	for _, s := range []int{401, 402, 403, 404} {
 		if !isHardFailure(fmt.Errorf("status %d: x", s)) {
@@ -286,8 +327,8 @@ func TestSkipsMembersTooSmallForRequest(t *testing.T) {
 	}
 }
 
-// Everything tripped: probing the head beats stalling the engine outright.
-func TestAllTrippedStillProbesHead(t *testing.T) {
+// A cooling channel may only be probed after its cooldown and probe admission.
+func TestAllTrippedWaitsWithoutProbingHead(t *testing.T) {
 	a, b := okProv("a", "a"), okProv("b", "b")
 	reg := NewRegistry(nil, nil)
 	reg.Trip(1, "402", true)
@@ -295,11 +336,8 @@ func TestAllTrippedStillProbesHead(t *testing.T) {
 	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
 
 	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got != "a" || a.calls != 1 {
-		t.Fatalf("text=%q a.calls=%d — want the head probed as a last resort", got, a.calls)
+	if !errors.Is(err, ErrExhausted) || got != "" || a.calls != 0 || b.calls != 0 {
+		t.Fatalf("text=%q a.calls=%d b.calls=%d err=%v", got, a.calls, b.calls, err)
 	}
 }
 
@@ -366,5 +404,47 @@ func TestExpiredWindowIsClosed(t *testing.T) {
 	reg.Restore(1, State{Trips: 1, OpenUntil: time.Now().Add(-time.Second)})
 	if reg.IsOpen(1) {
 		t.Fatal("expired window should read as closed")
+	}
+}
+
+func TestIntraChannelModelSlotFailoverAndChannelIsolation(t *testing.T) {
+	// Channel 1 has model-a (400 model_not_found / 无可用渠道) and model-b (succeeds).
+	a := &fakeProv{name: "ch1-a", errs: []error{fmt.Errorf("openai: status 400: model_not_found 无可用渠道")}}
+	b := okProv("ch1-b", "from-model-b")
+	reg := NewRegistry(nil, nil)
+	mA := &Member{ID: 1, Name: "ch1", Model: "model-a", Format: "openai", Rank: RankActive, Prov: a}
+	mB := &Member{ID: 1, Name: "ch1", Model: "model-b", Format: "openai", Rank: RankActive - 1, Prov: b}
+	p := New([]*Member{mA, mB}, reg)
+
+	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	if err != nil || got != "from-model-b" {
+		t.Fatalf("got=%q err=%v, want from-model-b", got, err)
+	}
+	if a.calls != 1 || b.calls != 1 {
+		t.Fatalf("calls a=%d b=%d, want 1/1", a.calls, b.calls)
+	}
+	// model-a slot is tripped, but channel 1 as a whole is NOT tripped, so model-b stays usable!
+	if !reg.IsSlotOpen(1, "model-a") || reg.IsOpen(1) || reg.IsSlotOpen(1, "model-b") {
+		t.Fatalf("expected only slot (1, model-a) open; IsOpen(1)=%v slotB=%v", reg.IsOpen(1), reg.IsSlotOpen(1, "model-b"))
+	}
+	// Next call skips model-a in 0ms and goes straight to model-b!
+	got2, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	if err != nil || got2 != "from-model-b" || a.calls != 1 || b.calls != 2 {
+		t.Fatalf("got2=%q err=%v a=%d b=%d", got2, err, a.calls, b.calls)
+	}
+
+	// Channel-fatal 401 on Channel 2 model-x must skip Channel 2 model-y and jump straight to Channel 3!
+	ch2x := failProv("ch2-x", 401)
+	ch2y := okProv("ch2-y", "should-be-skipped")
+	ch3 := okProv("ch3", "from-ch3")
+	reg2 := NewRegistry(nil, nil)
+	p2 := New([]*Member{
+		{ID: 2, Name: "ch2", Model: "x", Rank: 20, Prov: ch2x},
+		{ID: 2, Name: "ch2", Model: "y", Rank: 19, Prov: ch2y},
+		{ID: 3, Name: "ch3", Model: "z", Rank: 10, Prov: ch3},
+	}, reg2)
+	got3, err := drain(p2.Stream(context.Background(), llm.CompletionRequest{}))
+	if err != nil || got3 != "from-ch3" || ch2x.calls != 1 || ch2y.calls != 0 || ch3.calls != 1 {
+		t.Fatalf("channel-fatal did not skip sibling model: got=%q err=%v x=%d y=%d z=%d", got3, err, ch2x.calls, ch2y.calls, ch3.calls)
 	}
 }

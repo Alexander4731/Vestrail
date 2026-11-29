@@ -17,6 +17,9 @@ func setDetached(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
+func attachProcessTree(_ *os.Process)  {}
+func releaseProcessTree(_ *os.Process) {}
+
 // treeKill terminates the process group, falling back to the lone process.
 func treeKill(p *os.Process) {
 	if err := syscall.Kill(-p.Pid, syscall.SIGKILL); err != nil {

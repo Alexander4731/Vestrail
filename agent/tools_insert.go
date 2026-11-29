@@ -666,6 +666,12 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
 		// node_detail：worker 拿到 intent_id/节点 id 后可查该节点完整详情（配合上面的回看）。
 		t.nodeDetail(),
+		// 内生专业化验证工具集（会话保险箱、带外 OAST、统计差分验证、方法论卡片）：默认延迟按需解锁。
+		t.recordCredentialTool(), t.listCredentialsTool(),
+		t.authMatrixReplayTool(func() string { return t.proxyAddr }),
+		t.oastGenerateTool(), t.oastPollTool(),
+		t.httpDiffVerifyTool(func() string { return t.proxyAddr }),
+		t.tacticalPlaybookTool(),
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}

@@ -40,6 +40,33 @@ func (e *BudgetTimeoutError) Unwrap() []error {
 
 type extraBashEnvKey struct{}
 type runBudgetObserverKey struct{}
+type liveBudgetKey struct{}
+
+// LiveBudgetConfig provides dynamic mid-run budget parameters resolved at every
+// controllable boundary so global/task budget updates apply without restarting runs.
+type LiveBudgetConfig struct {
+	MaxTurns       int
+	RunTimeout     time.Duration
+	MaxFreshTokens int64
+	TaskClock      TaskClock
+	Policy         kernel.BudgetPolicy
+}
+
+// WithLiveBudget attaches a dynamic budget resolver to ctx.
+func WithLiveBudget(ctx context.Context, fn func() LiveBudgetConfig) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, liveBudgetKey{}, fn)
+}
+
+func liveBudgetFrom(ctx context.Context) func() LiveBudgetConfig {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(liveBudgetKey{}).(func() LiveBudgetConfig)
+	return fn
+}
 
 // WithRunBudgetObserver reports the hard deadline computed for an actual run.
 func WithRunBudgetObserver(ctx context.Context, observe func(time.Time)) context.Context {
@@ -98,6 +125,73 @@ func runBudgetDeadline(ctx context.Context, plan kernel.BudgetPlan) (context.Con
 	ctx = intercept.WithApprovalDeadline(ctx, now.Add(plan.Explore))
 	ctx = harness.WithPhaseDeadlines(ctx, now.Add(plan.Explore), now.Add(plan.Total))
 	return context.WithDeadlineCause(ctx, hardDeadline, AbortRunHardTimeout)
+}
+
+// runDynamicBudgetDeadline installs a resettable hard-timeout backstop driven by
+// planFn so raising or clearing wall-clock limits mid-run pushes out or disarms
+// AbortRunHardTimeout instead of firing a stale context deadline.
+func runDynamicBudgetDeadline(ctx context.Context, planFn func() kernel.BudgetPlan) (context.Context, context.CancelFunc) {
+	if planFn == nil {
+		return ctx, func() {}
+	}
+	initial := planFn()
+	if initial.TaskExpired {
+		return context.WithDeadlineCause(ctx, time.Now().Add(-time.Second), AbortRunHardTimeout)
+	}
+	startTime := time.Now()
+	observe, _ := ctx.Value(runBudgetObserverKey{}).(func(time.Time))
+	ctx = intercept.WithLiveApprovalDeadline(ctx, func() time.Time {
+		explore, _, _ := planFn().Deadlines(startTime)
+		return explore
+	})
+	if initial.Total > 0 {
+		if observe != nil {
+			_, _, hard := initial.Deadlines(startTime)
+			observe(hard)
+		}
+	}
+	runCtx, cancelCause := context.WithCancelCause(ctx)
+	go func() {
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+		for {
+			plan := planFn()
+			wait := 250 * time.Millisecond
+			if plan.TaskExpired {
+				cancelCause(AbortRunHardTimeout)
+				return
+			}
+			if plan.Total > 0 {
+				_, _, hardDeadline := plan.Deadlines(startTime)
+				if observe != nil {
+					observe(hardDeadline)
+				}
+				rem := time.Until(hardDeadline)
+				if rem <= 0 {
+					cancelCause(AbortRunHardTimeout)
+					return
+				}
+				if rem < wait {
+					wait = rem
+				}
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(wait)
+			select {
+			case <-runCtx.Done():
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+	return runCtx, func() {
+		cancelCause(nil)
+	}
 }
 
 // runDeadline is retained for existing internal tests/callers.

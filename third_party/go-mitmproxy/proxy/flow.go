@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sync"
@@ -11,6 +12,10 @@ import (
 
 	uuid "github.com/satori/go.uuid"
 )
+
+// OriginalHostHeader preserves virtual hosting for clients that pin the
+// absolute proxy URI to a checked IP. It is never forwarded to the target.
+const OriginalHostHeader = "X-Vestrail-Original-Host"
 
 // flow http request
 type Request struct {
@@ -24,6 +29,14 @@ type Request struct {
 }
 
 func newRequest(req *http.Request) *Request {
+	originalHost := req.Header.Get(OriginalHostHeader)
+	req.Header.Del(OriginalHostHeader)
+	if originalHost != "" && req.Method != http.MethodConnect && net.ParseIP(req.URL.Hostname()) != nil {
+		original, err := url.Parse("//" + originalHost)
+		if err == nil && original.Host == originalHost && original.Hostname() != "" && original.User == nil && original.Path == "" && original.RawQuery == "" && original.Fragment == "" {
+			req.Host = originalHost
+		}
+	}
 	return &Request{
 		Method: req.Method,
 		URL:    req.URL,
