@@ -7,14 +7,13 @@ import (
 	"github.com/google/uuid"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 )
 
 func TestNativeEmptyRetryMetersEveryAttempt(t *testing.T) {
-	dsn := os.Getenv("VESTRAIL_PG_DSN")
-	if dsn == "" {
+	dsn, _, configErr := db.DSN()
+	if configErr != nil {
 		t.Skip("isolated PostgreSQL required")
 	}
 	pg, err := db.Open(dsn)

@@ -243,6 +243,9 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 	}
 	if task != "" {
 		where += fmt.Sprintf(` AND COALESCE(task_id,'') = $%d`, argN)
+		if task == LLMTaskUnassigned {
+			task = ""
+		}
 		args = append(args, task)
 		argN++
 	}
@@ -294,11 +297,13 @@ type LLMTask struct {
 	Count  int    `json:"count"`
 }
 
-// LLMTasks returns distinct non-empty task_ids with record counts, most recent
+const LLMTaskUnassigned = "__unassigned__"
+
+// LLMTasks returns task IDs and the unassigned bucket with record counts, most recent
 // first — powers the LLM-records page's task picker.
 func (d *DB) LLMTasks() ([]LLMTask, error) {
-	rows, err := d.Query(`SELECT task_id, COUNT(*) AS n FROM llm_records
-WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
+	rows, err := d.Query(`SELECT COALESCE(NULLIF(task_id,''),$1), COUNT(*) AS n FROM llm_records
+GROUP BY 1 ORDER BY MAX(id) DESC`, LLMTaskUnassigned)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +322,18 @@ WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
 // DeleteLLMRecords removes every LLM record for one exact task_id — the same
 // match the page's task picker/filter uses. Returns rows deleted.
 func (d *DB) DeleteLLMRecords(task string) (int64, error) {
+	if task == LLMTaskUnassigned {
+		task = ""
+	}
 	res, err := d.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'') = $1`, task)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (d *DB) DeleteAllLLMRecords() (int64, error) {
+	res, err := d.Exec(`DELETE FROM llm_records`)
 	if err != nil {
 		return 0, err
 	}

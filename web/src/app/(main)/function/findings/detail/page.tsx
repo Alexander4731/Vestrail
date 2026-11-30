@@ -23,7 +23,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus, Severity } from "@/lib/types";
 
@@ -62,21 +62,42 @@ function FindingDetailInner() {
   const contextTaskId = searchParams.get("context_task") ?? "";
   const [finding, setFinding] = React.useState<Finding | null>(null);
   const [loaded, setLoaded] = React.useState(false);
+  const [readError, setReadError] = React.useState(false);
+  const [lastLoaded, setLastLoaded] = React.useState<number>();
+  const requestVersion = React.useRef(0);
   const [tab, setTab] = React.useState("overview");
 
   const load = React.useCallback(() => {
+    const version = ++requestVersion.current;
     if (!id) {
       setLoaded(true);
       return;
     }
     api
       .getFinding(id, contextTaskId || undefined)
-      .then((f) => setFinding(f))
-      .catch(() => setFinding(null))
-      .finally(() => setLoaded(true));
+      .then((f) => {
+        if (version !== requestVersion.current) return;
+        setFinding(f);
+        setReadError(false);
+        setLastLoaded(Date.now());
+      })
+      .catch((error: unknown) => {
+        if (version !== requestVersion.current) return;
+        const missing = error instanceof ApiError && error.status === 404;
+        if (missing) setFinding(null);
+        setReadError(!missing);
+      })
+      .finally(() => {
+        if (version === requestVersion.current) setLoaded(true);
+      });
   }, [contextTaskId, id]);
   React.useEffect(() => {
+    setFinding(null);
+    setLoaded(false);
+    setReadError(false);
+    setLastLoaded(undefined);
     load();
+    return () => { ++requestVersion.current; };
   }, [load]);
 
   const changeSeverity = React.useCallback(
@@ -116,7 +137,8 @@ function FindingDetailInner() {
   if (!finding) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
-        <p className="text-muted-foreground">{loaded ? `未找到发现 ${id}` : "加载中…"}</p>
+        <p className="text-muted-foreground">{readError ? "暂时无法读取发现" : loaded ? `未找到发现 ${id}` : "加载中…"}</p>
+        {readError && <Button onClick={load}>重试</Button>}
         {loaded && (
           <Button asChild variant="outline">
             <Link href="/function/findings">
@@ -134,6 +156,12 @@ function FindingDetailInner() {
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
       {/* Sticky header */}
       <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
+        {readError && (
+          <div role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
+            暂时无法刷新{lastLoaded && " · 上次更新 " + new Date(lastLoaded).toLocaleTimeString()}
+            <Button size="sm" variant="outline" onClick={load}>重试</Button>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">

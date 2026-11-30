@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,32 +16,37 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
+type databaseConfiguration struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	User     string `json:"user"`
+	Password string `json:"password"`
+	DBName   string `json:"dbname"`
+	SSLMode  string `json:"sslmode"`
+}
+
 type configuration struct {
-	Database struct {
-		Host     string `json:"host"`
-		Port     int    `json:"port"`
-		User     string `json:"user"`
-		Password string `json:"password"`
-		DBName   string `json:"dbname"`
-		SSLMode  string `json:"sslmode"`
-	} `json:"database"`
-	SkillDir string `json:"skill_dir"`
+	Database databaseConfiguration `json:"database"`
+	SkillDir string                `json:"skill_dir"`
 }
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8787", "HTTP listen address")
 	proxy := flag.String("proxy", "127.0.0.1:8788", "Traffic recording proxy address")
 	noBrowser := flag.Bool("no-browser", false, "Do not open the browser")
+	migrateDB := flag.Bool("migrate-database-role", false, "Migrate a stopped portable installation to a restricted PostgreSQL role")
 	flag.Parse()
-	if err := run(*addr, *proxy, *noBrowser); err != nil {
+	if err := run(*addr, *proxy, *noBrowser, *migrateDB); err != nil {
 		fmt.Fprintln(os.Stderr, "[Vestrail]", err)
 		os.Exit(1)
 	}
 }
 
-func run(addr, proxy string, noBrowser bool) error {
+func run(addr, proxy string, noBrowser, migrateDB bool) error {
 	for _, address := range []string{addr, proxy} {
 		if address == "" {
 			continue
@@ -51,13 +57,6 @@ func run(addr, proxy string, noBrowser bool) error {
 		}
 	}
 	url := "http://" + addr
-	if healthy(url) {
-		fmt.Println("Vestrail is already running at", url)
-		if !noBrowser {
-			openBrowser(url)
-		}
-		return nil
-	}
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -65,6 +64,32 @@ func run(addr, proxy string, noBrowser bool) error {
 	root := filepath.Dir(executable)
 	if err := os.Chdir(root); err != nil {
 		return err
+	}
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+	key := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(canonical))))
+	name, err := windows.UTF16PtrFromString(fmt.Sprintf(`Local\VestrailPortable-%x`, key))
+	if err != nil {
+		return err
+	}
+	mutex, err := windows.CreateMutex(nil, false, name)
+	if mutex != 0 {
+		defer windows.CloseHandle(mutex)
+	}
+	if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return err
+	}
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) || healthy(url) {
+		if migrateDB {
+			return errors.New("stop the portable launcher before migrating the database role")
+		}
+		fmt.Println("Vestrail already has a launcher at", root)
+		if !noBrowser && healthy(url) {
+			openBrowser(url)
+		}
+		return nil
 	}
 	pgBin := filepath.Join(root, "runtime", "pgsql", "bin")
 	node := filepath.Join(root, "runtime", "node")
@@ -96,14 +121,30 @@ func run(addr, proxy string, noBrowser bool) error {
 	if err := os.MkdirAll(logs, 0700); err != nil {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(pgData, "PG_VERSION")); errors.Is(err, os.ErrNotExist) {
+	_, versionErr := os.Stat(filepath.Join(pgData, "PG_VERSION"))
+	freshCluster := errors.Is(versionErr, os.ErrNotExist)
+	if versionErr != nil && !freshCluster {
+		return versionErr
+	}
+	if freshCluster && migrateDB {
+		return errors.New("there is no existing portable PostgreSQL cluster to migrate")
+	}
+	provision, err := prepareDatabaseRole(root, cfg.Database, freshCluster, migrateDB)
+	if err != nil {
+		return err
+	}
+	if freshCluster {
 		passwordFile, err := os.CreateTemp(filepath.Join(root, "data"), "initdb-password-")
 		if err != nil {
 			return err
 		}
 		passwordPath := passwordFile.Name()
 		defer os.Remove(passwordPath)
-		if _, err := passwordFile.WriteString(cfg.Database.Password); err != nil {
+		if err := restrictPortableFile(passwordPath); err != nil {
+			passwordFile.Close()
+			return err
+		}
+		if _, err := passwordFile.WriteString(provision.AdminPassword); err != nil {
 			passwordFile.Close()
 			return err
 		}
@@ -111,15 +152,13 @@ func run(addr, proxy string, noBrowser bool) error {
 			return err
 		}
 		fmt.Println("Initializing the local PostgreSQL database...")
-		if err := command(filepath.Join(pgBin, "initdb.exe"), "-D", pgData, "-U", cfg.Database.User,
+		if err := command(filepath.Join(pgBin, "initdb.exe"), "-D", pgData, "-U", provision.AdminUser,
 			"--auth-host=scram-sha-256", "--auth-local=scram-sha-256", "--encoding=UTF8", "--locale=C", "--pwfile="+passwordPath).Run(); err != nil {
 			return fmt.Errorf("initialize PostgreSQL: %w", err)
 		}
 		if err := os.Remove(passwordPath); err != nil {
 			return err
 		}
-	} else if err != nil {
-		return err
 	}
 	pgCtl := filepath.Join(pgBin, "pg_ctl.exe")
 	status := exec.Command(pgCtl, "-D", pgData, "status")
@@ -134,6 +173,15 @@ func run(addr, proxy string, noBrowser bool) error {
 			fmt.Fprintln(os.Stderr, "[Vestrail] stop PostgreSQL:", err)
 		}
 	}()
+	if provision != nil {
+		if err := provisionDatabaseRole(root, cfg.Database, provision); err != nil {
+			return err
+		}
+	}
+	if migrateDB {
+		fmt.Println("Portable database role is configured.")
+		return nil
+	}
 	fmt.Println("Vestrail:", url)
 	if !noBrowser {
 		go func() {

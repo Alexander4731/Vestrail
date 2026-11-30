@@ -72,12 +72,25 @@ func (proxy *Proxy) AddAddon(addon Addon) {
 }
 
 func (proxy *Proxy) Start() error {
+	addr := proxy.Opts.Addr
+	if addr == "" {
+		addr = ":http"
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return proxy.Serve(listener)
+}
+
+// Serve runs the proxy on a listener owned by the caller.
+func (proxy *Proxy) Serve(listener net.Listener) error {
 	go func() {
 		if err := proxy.attacker.start(); err != nil {
 			log.Error(err)
 		}
 	}()
-	return proxy.entry.start()
+	return proxy.entry.serve(listener)
 }
 
 func (proxy *Proxy) Close() error {

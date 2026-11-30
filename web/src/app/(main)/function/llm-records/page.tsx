@@ -296,7 +296,7 @@ export default function LLMRecordsPage() {
             ) : (
               tasks.map((t) => (
                 <SelectItem key={t.task_id} value={t.task_id}>
-                  <span className="font-mono">#{t.task_id}</span>
+                  <span className="font-mono">{t.task_id === "__unassigned__" ? "无任务归属" : `#${t.task_id}`}</span>
                   <span className="ml-2 text-muted-foreground">（{t.count}）</span>
                 </SelectItem>
               ))

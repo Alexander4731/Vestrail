@@ -211,6 +211,9 @@ func LoadDir(dir string) (*Registry, error) {
 		return nil, err
 	}
 	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
 		var path string
 		switch {
 		case e.IsDir():

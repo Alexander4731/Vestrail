@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"iter"
-	"os"
 	"testing"
 
 	"github.com/Alexander4731/Vestrail/db"
@@ -84,9 +83,9 @@ func (meteredStreamProvider) Stream(context.Context, llm.CompletionRequest) iter
 }
 
 func TestSideUsageRecordedOnceOnConsumerCancellation(t *testing.T) {
-	dsn := os.Getenv("VESTRAIL_PG_DSN")
-	if dsn == "" {
-		t.Skip("requires isolated VESTRAIL_PG_DSN")
+	dsn, _, configErr := db.DSN()
+	if configErr != nil {
+		t.Skip("requires isolated VESTRAIL_TEST_PG_DSN")
 	}
 	// Schema initialization must hold the same lock as the db/agent/server suites.
 	lock, err := sql.Open("pgx", dsn)

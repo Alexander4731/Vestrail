@@ -269,6 +269,14 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 // 立刻返回 202，实际工作在后台 goroutine 上跑：整包下载可能要几分钟，
 // 挂在请求上会被反代超时掐断。进度走 /api/update/stream。
 func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
+	if reasons := s.UpdateDegradation(); len(reasons) > 0 && r.URL.Query().Get("confirm_degraded") != "true" {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":            "组件处于降级状态，请先排障或显式确认更新",
+			"code":             "update_components_degraded",
+			"degraded_reasons": reasons,
+		})
+		return
+	}
 	current := BuildVersion
 
 	// 走缓存：确保装上的就是用户在界面上看到并确认的那个版本。
@@ -314,14 +322,36 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 
 // updateRollback 主动退回上一版本（换装前备份的 vestrail.old）。
 func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
+	if !s.archiveMutationMu.TryLock() {
+		writeJSON(w, 409, map[string]string{"error": "正在处理归档、还原或删除，请完成后重试", "code": "rollback_data_busy"})
+		return
+	}
+	defer s.archiveMutationMu.Unlock()
+	if s.rollbackPending {
+		writeErr(w, 409, "回滚正在进行中")
+		return
+	}
 	if _, running := updHub.snapshot(); running {
 		writeErr(w, 409, "更新正在进行中，无法回滚")
 		return
 	}
-	if err := selfupdate.Rollback(); err != nil {
-		writeErr(w, 400, err.Error())
+	guard := func(target string) error {
+		return selfupdate.CheckRollbackData(s.m.dir, target, func() (string, error) {
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			defer cancel()
+			value, _, err := s.m.pg.GetSettingContext(ctx, selfupdate.RollbackFloorSetting)
+			return value, err
+		})
+	}
+	if err := selfupdate.Rollback(BuildVersion, guard); err != nil {
+		if errors.Is(err, selfupdate.ErrRollbackData) {
+			writeJSON(w, 409, map[string]string{"error": err.Error(), "code": "rollback_data_incompatible"})
+		} else {
+			writeErr(w, 400, err.Error())
+		}
 		return
 	}
+	s.rollbackPending = true
 	log.Printf("[update] 已手动回滚到上一版本，即将退出以完成切换")
 	writeJSON(w, 202, map[string]any{"ok": true})
 	go func() {
@@ -367,6 +397,9 @@ func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 			}
 			send(p)
 		case <-ping.C:
+			if valid, err := s.validAuth(r); err == nil && !valid {
+				return
+			}
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		}

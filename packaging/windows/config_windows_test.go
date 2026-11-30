@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,6 +20,49 @@ func TestPortableConfigPreservesLegacyDatabase(t *testing.T) {
 	}
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(raw) {
 		t.Fatal("existing config.json was modified")
+	}
+}
+
+func TestPortableDatabaseConfigSwitchKeepsCustomFields(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "config.json")
+	const original = `{"database":{"host":"127.0.0.1","port":5433,"user":"artex","password":"test","dbname":"artex","other":"kept"},"skill_dir":"custom","custom_value":true}`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "data"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfiguration(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := prepareDatabaseRole(root, cfg.Database, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := prepareDatabaseRole(root, cfg.Database, false, false)
+	if err != nil || resumed.AppPassword != pending.AppPassword || string(resumed.Original) != original {
+		t.Fatalf("portable migration checkpoint was not retained: %v", err)
+	}
+	if err := switchPortableDatabaseConfig(root, "artex", pending.AppPassword); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after struct {
+		Database map[string]any `json:"database"`
+		SkillDir string         `json:"skill_dir"`
+		Custom   bool           `json:"custom_value"`
+	}
+	if err := json.Unmarshal(raw, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Database["user"] != portableAppRole || after.Database["dbname"] != "artex" ||
+		after.Database["other"] != "kept" || after.SkillDir != "custom" || !after.Custom {
+		t.Fatal("switch did not preserve user-supplied portable configuration")
 	}
 }
 

@@ -222,7 +222,7 @@ build_target() {
   go build \
     -tags embedui \
     -trimpath \
-    -ldflags "-s -w -buildid= -X main.version=${VESTRAIL_BUILD_VERSION} -X github.com/Alexander4731/Vestrail/selfupdate.Repo=${VESTRAIL_UPDATE_REPO:-Alexander4731/Vestrail}" \
+    -ldflags "-s -w -buildid= -X main.version=${VESTRAIL_BUILD_VERSION} -X github.com/Alexander4731/Vestrail/selfupdate.Repo=${VESTRAIL_UPDATE_REPO:-Alexander4731/Vestrail} -X github.com/Alexander4731/Vestrail/selfupdate.ReleasePublicKey=${VESTRAIL_RELEASE_PUBLIC_KEY:-}" \
     -o "$output" \
     ./cmd/vestrail
 

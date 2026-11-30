@@ -11,7 +11,7 @@ import (
 
 func attachSideCapture(ctx context.Context, opts *agentcore.Options) context.Context {
 	ri := RunInfoFrom(ctx)
-	p := sidequestion.Parent{TaskID: ri.TaskID, ExplorationID: ri.ExplorationID, IntentID: ri.IntentID}
+	p := sidequestion.Parent{TaskID: ri.TaskID, ExplorationID: ri.ExplorationID, IntentID: ri.IntentID, MainSeg: ri.MainSeg}
 	if strings.HasPrefix(ri.SessionID, "conv-") {
 		p.ConversationID, _ = strconv.ParseInt(strings.TrimPrefix(ri.SessionID, "conv-"), 10, 64)
 	}

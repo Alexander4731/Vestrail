@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/Alexander4731/Vestrail/config"
@@ -45,7 +47,7 @@ func isPostgresDeadlock(err error) bool {
 
 func applySchemaWithRetry(ctx context.Context, execer schemaExecer, sleep func(time.Duration)) error {
 	for attempt := 0; ; attempt++ {
-		if _, err := execer.ExecContext(ctx, notificationRouteBeforeSchema+schemaSQL+"\n"+triggerQueueSchema+"\n"+executionRecoverySchema+notificationRouteAfterSchema+llmUsageSchema+"\n"+goalAssessmentSchema+"\n"+findingVerificationSchema+"\n"+coverageLedgerSchema+"\n"+intentReceiptsSchema); err != nil {
+		if _, err := execer.ExecContext(ctx, notificationRouteBeforeSchema+schemaSQL+"\n"+triggerQueueSchema+"\n"+executionRecoverySchema+notificationRouteAfterSchema+llmUsageSchema+"\n"+llmRecordsSchema+"\n"+llmRecordsMigrate+"\n"+goalAssessmentSchema+"\n"+findingVerificationSchema+"\n"+coverageLedgerSchema+"\n"+intentReceiptsSchema); err != nil {
 			if !isPostgresDeadlock(err) || attempt >= len(schemaDeadlockRetryDelays) {
 				return err
 			}
@@ -90,6 +92,17 @@ func coordinateWithSchemaMigration(tx *sql.Tx) error {
 // Precedence: env VESTRAIL_PG_DSN > config file (config.json). There is no
 // built-in default — it errors if neither source is configured.
 func DSN() (dsn, source string, err error) {
+	if testing.Testing() {
+		if dsn := strings.TrimSpace(os.Getenv("VESTRAIL_TEST_PG_DSN")); dsn != "" {
+			return dsn, "环境变量 VESTRAIL_TEST_PG_DSN", nil
+		}
+		if os.Getenv("CI") == "true" {
+			if dsn := strings.TrimSpace(os.Getenv("VESTRAIL_PG_DSN")); dsn != "" {
+				return dsn, "CI 环境变量 VESTRAIL_PG_DSN", nil
+			}
+		}
+		return "", "", errors.New("数据库测试需要显式设置 VESTRAIL_TEST_PG_DSN")
+	}
 	return config.PostgresDSN()
 }
 
@@ -99,7 +112,7 @@ type DB struct{ *sql.DB }
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
-func ensureDatabase(dsn string) error {
+func ensureDatabase(ctx context.Context, dsn string) error {
 	u, err := url.Parse(dsn)
 	if err != nil {
 		return nil // unparseable DSN — let the normal Open fail with a clear error
@@ -116,13 +129,17 @@ func ensureDatabase(dsn string) error {
 		return nil // best-effort; let Open surface the real error
 	}
 	defer admin.Close()
-	if err := admin.Ping(); err != nil {
+	if err := admin.PingContext(ctx); err != nil {
 		return nil
 	}
 	var exists bool
-	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
+	_ = admin.QueryRowContext(ctx, `SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
 	if !exists {
-		if _, err := admin.Exec(`CREATE DATABASE "` + dbName + `"`); err != nil {
+		if _, err := admin.ExecContext(ctx, `CREATE DATABASE "`+strings.ReplaceAll(dbName, `"`, `""`)+`"`); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "42P04" {
+				return nil
+			}
 			return fmt.Errorf("create database %q: %w", dbName, err)
 		}
 	}
@@ -131,9 +148,50 @@ func ensureDatabase(dsn string) error {
 
 // Open connects, applies the schema (idempotent), and seeds builtin rows.
 func Open(dsn string) (*DB, error) {
-	if err := ensureDatabase(dsn); err != nil {
+	ctx := context.Background()
+	d, err := connectOrCreate(ctx, dsn)
+	if err != nil {
 		return nil, err
 	}
+	if err := d.initialize(ctx); err != nil {
+		d.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// OpenRuntime obtains runtime ownership before applying schema or seeding rows.
+func OpenRuntime(ctx context.Context, dsn string, lost func(error)) (*DB, *RuntimeLock, error) {
+	d, err := connectOrCreate(ctx, dsn)
+	if err != nil {
+		return nil, nil, err
+	}
+	lock, err := d.AcquireRuntimeLock(ctx, lost)
+	if err != nil {
+		d.Close()
+		return nil, nil, err
+	}
+	if err := d.initialize(ctx); err != nil {
+		lock.Close()
+		d.Close()
+		return nil, nil, err
+	}
+	return d, lock, nil
+}
+
+func connectOrCreate(ctx context.Context, dsn string) (*DB, error) {
+	d, err := connect(ctx, dsn)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "3D000" {
+		return d, err
+	}
+	if err := ensureDatabase(ctx, dsn); err != nil {
+		return nil, err
+	}
+	return connect(ctx, dsn)
+}
+
+func connect(ctx context.Context, dsn string) (*DB, error) {
 	sqlDB, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err
@@ -148,16 +206,19 @@ func Open(dsn string) (*DB, error) {
 	sqlDB.SetMaxIdleConns(maxOpenConns)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
-	if err := sqlDB.Ping(); err != nil {
+	if err := sqlDB.PingContext(ctx); err != nil {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
-	d := &DB{sqlDB}
+	return &DB{sqlDB}, nil
+}
+
+func (d *DB) initialize(ctx context.Context) error {
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.
-	err = withSchemaMigrationLock(context.Background(), sqlDB, func(conn *sql.Conn) error {
-		if err := applySchemaWithRetry(context.Background(), conn, time.Sleep); err != nil {
+	return withSchemaMigrationLock(ctx, d.DB, func(conn *sql.Conn) error {
+		if err := applySchemaWithRetry(ctx, conn, time.Sleep); err != nil {
 			return fmt.Errorf("apply schema: %w", err)
 		}
 		if err := d.seedBuiltins(); err != nil {
@@ -165,11 +226,6 @@ func Open(dsn string) (*DB, error) {
 		}
 		return nil
 	})
-	if err != nil {
-		sqlDB.Close()
-		return nil, err
-	}
-	return d, nil
 }
 
 // builtinAgent describes one of the fixed agents and its prompt-variable catalog.

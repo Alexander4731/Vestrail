@@ -78,6 +78,7 @@ function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null
 // agent is one "message".
 type Group =
   | { type: "user"; key: number; step: Activity; intent?: boolean }
+  | { type: "note"; key: number; step: Activity }
   | { type: "answer"; key: number; step: Activity }
   | { type: "round"; key: number; label: string }
   | { type: "tool"; key: number; worker: string; use?: Activity; result?: Activity }
@@ -95,6 +96,10 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
     }
     if (s.kind === "intercept_request") {
       out.push({ type: "intercept", key: s.seq, step: s });
+      continue;
+    }
+    if (s.kind === "operator_note") {
+      out.push({ type: "note", key: s.seq, step: s });
       continue;
     }
     if (s.kind === "user" || s.kind === "intent") {
@@ -707,6 +712,14 @@ function ExecView({
           </div>
         ) : g.type === "user" ? (
           <UserRow key={"u" + g.key} step={g.step} intent={g.intent} getDetail={getDetail} />
+        ) : g.type === "note" ? (
+          <div key={"n" + g.key} className="my-2 rounded-md border bg-muted/30 p-3 text-sm">
+            <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground">
+              <span>人工留言</span>
+              <ActivityTime ts={g.step.ts} />
+            </div>
+            <p className="whitespace-pre-wrap break-words">{g.step.summary}</p>
+          </div>
         ) : g.type === "answer" ? (
           <AnswerBlock key={"a" + g.key} step={g.step} getDetail={getDetail} />
         ) : g.type === "tool" ? (

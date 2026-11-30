@@ -58,6 +58,7 @@ function SidePanel({
 }) {
   const inlineComposer = composerLayout === "inline";
   const [confirm, setConfirm] = useState(false);
+  const [clearSnapshot, setClearSnapshot] = useState(false);
   const viewport = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const tail = side.items.at(-1);
@@ -206,7 +207,10 @@ function SidePanel({
       {inlineComposer && (
         <div className="shrink-0 truncate px-3 pt-0.5 pb-1 text-muted-foreground text-xs">独立问答 · 无工具执行</div>
       )}
-      <AlertDialog open={confirm} onOpenChange={setConfirm}>
+      <AlertDialog open={confirm} onOpenChange={(open) => {
+        setConfirm(open);
+        if (open) setClearSnapshot(false);
+      }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>清空旁路历史？</AlertDialogTitle>
@@ -214,9 +218,13 @@ function SidePanel({
               删除当前 Agent 的旁路问答，并停止正在生成的旁路回答。主会话和上下文快照会保留。
             </AlertDialogDescription>
           </AlertDialogHeader>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={clearSnapshot} onChange={(event) => setClearSnapshot(event.target.checked)} />
+            同时清除当前上下文快照
+          </label>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void side.clear()}>清空历史</AlertDialogAction>
+            <AlertDialogAction onClick={() => void side.clear(clearSnapshot)}>清空历史</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

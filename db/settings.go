@@ -1,9 +1,32 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"fmt"
 	"sort"
 )
+
+func (d *DB) CompareAndSetPassword(ctx context.Context, passwordKey, epochKey, oldHash, newHash, epoch string) (bool, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "UPDATE settings SET value=$1, updated_at=now() WHERE key=$2 AND value=$3", newHash, passwordKey, oldHash)
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil || rows == 0 {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES($1,$2)
+ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, epochKey, epoch); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
 
 // GetSettings reads a group of settings from a single database snapshot.
 func (d *DB) GetSettings(keys []string) (map[string]string, error) {
@@ -26,6 +49,21 @@ func (d *DB) GetSettings(keys []string) (map[string]string, error) {
 // SetSettings atomically replaces related settings. Stable lock order also
 // prevents concurrent updates of overlapping groups from deadlocking.
 func (d *DB) SetSettings(values map[string]string) error {
+	return d.SetSettingsAndAgentLimits(values, nil)
+}
+
+// AgentLimitsUpdate contains the optional agent columns in a settings update.
+type AgentLimitsUpdate struct {
+	Key        string
+	MaxTurns   *int
+	RunSeconds *int
+}
+
+// SetSettingsAndAgentLimits applies the settings and agent columns in one transaction.
+func (d *DB) SetSettingsAndAgentLimits(values map[string]string, limits []AgentLimitsUpdate) error {
+	if len(values) == 0 && len(limits) == 0 {
+		return nil
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -42,6 +80,21 @@ ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, key, val
 			return err
 		}
 	}
+	for _, limit := range limits {
+		result, err := tx.Exec(`UPDATE agents
+SET max_turns=COALESCE($2::integer, max_turns), run_seconds=COALESCE($3::integer, run_seconds)
+WHERE key=$1`, limit.Key, limit.MaxTurns, limit.RunSeconds)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return fmt.Errorf("agent %s 不存在", limit.Key)
+		}
+	}
 	return tx.Commit()
 }
 
@@ -50,7 +103,11 @@ ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, key, val
 
 // GetSetting returns the stored value and ok=false when the key is unset.
 func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
-	err = d.QueryRow(`SELECT value FROM settings WHERE key=$1`, key).Scan(&value)
+	return d.GetSettingContext(context.Background(), key)
+}
+
+func (d *DB) GetSettingContext(ctx context.Context, key string) (value string, ok bool, err error) {
+	err = d.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, key).Scan(&value)
 	if err == sql.ErrNoRows {
 		return "", false, nil
 	}

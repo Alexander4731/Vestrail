@@ -17,12 +17,31 @@ import (
 
 const (
 	TaskArchiveFormatVersion       = 5
+	TaskArchiveStreamingVersion    = 6
 	TaskArchiveLegacyFormatVersion = 1
 	TaskArchiveLLMRecordsPath      = "database/llm_records.ndjson"
 )
 
 func IsTaskArchiveFormatSupported(version int) bool {
-	return version >= TaskArchiveLegacyFormatVersion && version <= TaskArchiveFormatVersion
+	return version >= TaskArchiveLegacyFormatVersion && version <= TaskArchiveStreamingVersion
+}
+
+func TaskArchiveStreamPath(version int, table string) string {
+	if version >= 2 && table == "llm_records" {
+		return TaskArchiveLLMRecordsPath
+	}
+	if version == TaskArchiveStreamingVersion {
+		switch table {
+		case "exploration_nodes", "activity", "side_question_requests":
+			return "tables/" + table + ".ndjson"
+		}
+	}
+	return ""
+}
+
+type ArchiveStreamDigest struct {
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
 }
 
 const (
@@ -124,19 +143,22 @@ type ArchiveExecutionFile struct {
 }
 
 type TaskArchiveSnapshot struct {
-	ExecutionFiles    []ArchiveExecutionFile     `json:"execution_files,omitempty"`
-	FormatVersion     int                        `json:"format_version"`
-	CreatedAt         time.Time                  `json:"created_at"`
-	TaskID            int64                      `json:"task_id"`
-	ExplorationID     int64                      `json:"exploration_id"`
-	SourceTaskIDs     []int64                    `json:"source_task_ids"`
-	Hosts             []string                   `json:"hosts"`
-	ExclusiveHosts    []string                   `json:"exclusive_hosts"`
-	ExclusiveAssetIDs []int64                    `json:"exclusive_asset_ids"`
-	Tables            map[string]json.RawMessage `json:"tables"`
-	StreamedTables    map[string]string          `json:"streamed_tables,omitempty"`
-	DataCounts        map[string]int64           `json:"data_counts"`
-	AggregateStats    map[string]any             `json:"aggregate_stats"`
+	ExecutionFiles     []ArchiveExecutionFile         `json:"execution_files,omitempty"`
+	FormatVersion      int                            `json:"format_version"`
+	CreatedAt          time.Time                      `json:"created_at"`
+	TaskID             int64                          `json:"task_id"`
+	ExplorationID      int64                          `json:"exploration_id"`
+	SourceTaskIDs      []int64                        `json:"source_task_ids"`
+	Hosts              []string                       `json:"hosts"`
+	ExclusiveHosts     []string                       `json:"exclusive_hosts"`
+	ExclusiveAssetIDs  []int64                        `json:"exclusive_asset_ids"`
+	Tables             map[string]json.RawMessage     `json:"tables"`
+	StreamedTables     map[string]string              `json:"streamed_tables,omitempty"`
+	StreamDigests      map[string]ArchiveStreamDigest `json:"stream_digests,omitempty"`
+	archiveStreamGoals map[int64]bool
+	MinimumAppVersion  string           `json:"-"`
+	DataCounts         map[string]int64 `json:"data_counts"`
+	AggregateStats     map[string]any   `json:"aggregate_stats"`
 }
 
 func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
@@ -385,6 +407,26 @@ func (d *DB) RecoverTaskArchiveJobs() error {
 	return err
 }
 
+func (d *DB) RequeueInterruptedTaskArchiveJob(ctx context.Context, id int64, state string) error {
+	queued := map[string]string{Archiving: ArchiveQueued, Restoring: RestoreQueued, Deleting: DeleteQueued}[state]
+	if queued == "" {
+		return fmt.Errorf("unknown active archive state %q", state)
+	}
+	_, err := d.ExecContext(ctx, `UPDATE task_archives
+SET state=$1, phase='interrupted', progress=0, error='' WHERE id=$2 AND state=$3`, queued, id, state)
+	return err
+}
+
+func (d *DB) QuarantineTaskArchive(id int64, message string) error {
+	_, err := d.Exec(`UPDATE task_archives SET phase='recovery_failed', error=$2,
+  state=CASE
+    WHEN state IN ('delete_queued','deleting','delete_failed') THEN 'delete_failed'
+    WHEN archived_at IS NOT NULL THEN 'restore_failed'
+    ELSE 'archive_failed' END
+WHERE id=$1`, id, message)
+	return err
+}
+
 // ClaimTaskArchiveJob claims one persistent FIFO item for the single archive
 // worker. It returns nil when the queue is empty.
 func (d *DB) ClaimTaskArchiveJob(ctx context.Context) (*TaskArchive, error) {
@@ -559,21 +601,34 @@ UNION SELECT value::bigint FROM findings finding
 // writes are already quiescent at the server barrier; repeatable-read also keeps
 // the asset and accounting views mutually consistent during serialization.
 func (d *DB) SnapshotTaskArchive(taskID int64) (*TaskArchiveSnapshot, error) {
-	return d.snapshotTaskArchive(taskID, nil)
+	return d.snapshotTaskArchive(context.Background(), taskID, TaskArchiveFormatVersion, nil)
 }
 
 // SnapshotTaskArchiveWithLLMRecords streams the heavyweight record history to
 // llmRecords while all other task-owned data is read from the same repeatable
 // PostgreSQL snapshot.
 func (d *DB) SnapshotTaskArchiveWithLLMRecords(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
+	return d.SnapshotTaskArchiveWithLLMRecordsContext(context.Background(), taskID, llmRecords)
+}
+
+func (d *DB) SnapshotTaskArchiveWithLLMRecordsContext(ctx context.Context, taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
 	if llmRecords == nil {
 		return nil, errors.New("nil LLM record archive writer")
 	}
-	return d.snapshotTaskArchive(taskID, llmRecords)
+	return d.snapshotTaskArchive(ctx, taskID, TaskArchiveFormatVersion, map[string]io.Writer{"llm_records": llmRecords})
 }
 
-func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
-	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+func (d *DB) SnapshotTaskArchiveV6(ctx context.Context, taskID int64, streams map[string]io.Writer) (*TaskArchiveSnapshot, error) {
+	for _, table := range []string{"llm_records", "exploration_nodes", "activity", "side_question_requests"} {
+		if streams[table] == nil {
+			return nil, fmt.Errorf("missing archive stream writer for %s", table)
+		}
+	}
+	return d.snapshotTaskArchive(ctx, taskID, TaskArchiveStreamingVersion, streams)
+}
+
+func (d *DB) snapshotTaskArchive(ctx context.Context, taskID int64, version int, streams map[string]io.Writer) (*TaskArchiveSnapshot, error) {
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
@@ -582,7 +637,7 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		return nil, err
 	}
 	var expID int64
-	if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&expID); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&expID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrTaskArchiveNotFound
 		}
@@ -634,14 +689,14 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 	counts := make(map[string]int64, len(queries))
 	streamedTables := map[string]string{}
 	for _, query := range queries {
-		if query.name == "llm_records" && llmRecords != nil {
-			count, err := streamArchiveRows(tx, llmRecords, query.query, query.args...)
+		if writer := streams[query.name]; writer != nil {
+			count, err := streamArchiveRows(tx, writer, query.query, query.args...)
 			if err != nil {
 				return nil, fmt.Errorf("snapshot %s: %w", query.name, err)
 			}
 			tables[query.name] = json.RawMessage("[]")
 			counts[query.name] = count
-			streamedTables[query.name] = TaskArchiveLLMRecordsPath
+			streamedTables[query.name] = TaskArchiveStreamPath(version, query.name)
 			continue
 		}
 		raw, count, err := queryArchiveRows(tx, query.query, query.args...)
@@ -678,7 +733,7 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		return nil, err
 	}
 	snapshot := &TaskArchiveSnapshot{
-		FormatVersion: TaskArchiveFormatVersion, CreatedAt: time.Now().UTC(), TaskID: taskID,
+		FormatVersion: version, CreatedAt: time.Now().UTC(), TaskID: taskID,
 		ExplorationID: expID, SourceTaskIDs: sources, Hosts: hosts, ExclusiveHosts: exclusiveHosts,
 		ExclusiveAssetIDs: exclusiveAssetIDs, Tables: tables, StreamedTables: streamedTables,
 		DataCounts: counts, AggregateStats: stats,

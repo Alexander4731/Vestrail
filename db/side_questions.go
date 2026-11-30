@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Alexander4731/Vestrail/sidequestion"
 	"github.com/google/uuid"
@@ -74,6 +75,9 @@ func (d *DB) SideSnapshot(ctx context.Context, key string) (*sidequestion.Snapsh
 	}
 	var s sidequestion.Snapshot
 	err = json.Unmarshal(b, &s)
+	if err == nil && s.CapturedAt.IsZero() {
+		return nil, nil
+	}
 	return &s, err
 }
 
@@ -218,19 +222,40 @@ WHERE r.id=$1 AND r.status='running' AND r.sequence<$5 AND EXISTS(SELECT 1 FROM 
 	return n == 1, err
 }
 
-func (d *DB) ClearSideHistory(ctx context.Context, key string) error {
+func (d *DB) ClearSideHistory(ctx context.Context, key string, clearSnapshot ...bool) error {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `UPDATE side_question_sessions SET generation=generation+1,memory='{}' WHERE session_key=$1`, key); err != nil {
+	dropSnapshot := len(clearSnapshot) > 0 && clearSnapshot[0]
+	if _, err = tx.ExecContext(ctx, `UPDATE side_question_sessions SET generation=generation+1,memory='{}',
+snapshot=CASE WHEN $2 THEN '{}'::jsonb ELSE snapshot END WHERE session_key=$1`, key, dropSnapshot); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM side_question_requests WHERE session_key=$1`, key); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (d *DB) PruneSideSnapshots(ctx context.Context, before time.Time) (int64, error) {
+	res, err := d.ExecContext(ctx, `
+WITH expired AS (
+  SELECT s.session_key
+  FROM side_question_sessions s JOIN exploration_nodes n
+    ON n.id=s.intent_id AND n.exploration_id=s.exploration_id
+  WHERE n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped','deleted')
+    AND COALESCE(n.completed_at,n.updated_at) < $1 AND s.snapshot <> '{}'::jsonb
+    AND NOT EXISTS(SELECT FROM side_question_requests r WHERE r.session_key=s.session_key AND r.status='running')
+  ORDER BY COALESCE(n.completed_at,n.updated_at), s.session_key
+  LIMIT 500 FOR UPDATE OF n SKIP LOCKED
+)
+UPDATE side_question_sessions s SET snapshot='{}' FROM expired WHERE s.session_key=expired.session_key`, before)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (d *DB) SideMemory(ctx context.Context, e sidequestion.Exchange) (sidequestion.Memory, error) {

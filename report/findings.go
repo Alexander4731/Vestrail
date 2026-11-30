@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Alexander4731/Vestrail/db"
 )
@@ -143,7 +144,7 @@ func FindingFilename(f *db.DBFinding) string {
 
 // FindingsCSV 把一批 findings 渲染成 CSV(带 UTF-8 BOM,便于 Excel 正确识别中文)。
 // 不含大段 report/evidence 全文,只放摘要类字段;需要全文用 Markdown/JSON 导出。
-func FindingsCSV(fs []*db.DBFinding) []byte {
+func FindingsCSV(fs []*db.DBFinding, raw ...bool) []byte {
 	items := append([]*db.DBFinding(nil), fs...)
 	sortFindingsForExport(items)
 
@@ -152,7 +153,7 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	w := csv.NewWriter(&buf)
 	_ = w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID"})
 	for _, f := range items {
-		_ = w.Write([]string{
+		row := []string{
 			fmt.Sprintf("%d", f.ID),
 			findingTitle(f),
 			f.VulnClass,
@@ -162,10 +163,30 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 			f.CreatedAt.Format("2006-01-02 15:04:05"),
 			strings.TrimSpace(f.Summary),
 			fmt.Sprint(len(f.TrafficBindings)), findingTrafficIDs(f),
-		})
+		}
+		if len(raw) == 0 || !raw[0] {
+			for i, cell := range row {
+				row[i] = safeCSVCell(cell)
+			}
+		}
+		_ = w.Write(row)
 	}
 	w.Flush()
 	return buf.Bytes()
+}
+
+var csvNegativeNumber = regexp.MustCompile(`^-[0-9]+(?:\.[0-9]+)?$`)
+
+func safeCSVCell(cell string) string {
+	value := strings.TrimLeftFunc(cell, func(r rune) bool { return unicode.IsSpace(r) && r != '\t' && r != '\r' })
+	if value == "" {
+		return cell
+	}
+	if value[0] == '\t' || value[0] == '\r' ||
+		(strings.ContainsRune("=+-@", rune(value[0])) && !csvNegativeNumber.MatchString(strings.TrimSpace(value))) {
+		return "'" + cell
+	}
+	return cell
 }
 
 func findingTrafficIDs(f *db.DBFinding) string {

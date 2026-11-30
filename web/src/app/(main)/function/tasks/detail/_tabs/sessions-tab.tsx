@@ -1,5 +1,6 @@
 "use client";
 
+import { useSingleFlightPoll } from "@/lib/use-single-flight-poll";
 import * as React from "react";
 
 import {
@@ -110,6 +111,18 @@ function newWorkerMessageRequestID(): string {
 
 function workerMessageCharCount(value: string): number {
   return Array.from(value).length;
+}
+
+function useSessionDraft<T>(key: string, empty: T) {
+  const [drafts, setDrafts] = React.useState<Record<string, T>>({});
+  const setDraft = (update: React.SetStateAction<T>) => {
+    setDrafts((previous) => {
+      const current = previous[key] ?? empty;
+      const next = typeof update === "function" ? (update as (value: T) => T)(current) : update;
+      return { ...previous, [key]: next };
+    });
+  };
+  return [drafts[key] ?? empty, setDraft] as const;
 }
 
 // One session's lazily-loaded, reverse-paginated cache. `lastTs`/`unread` are kept
@@ -478,7 +491,10 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
   );
 }
 
-export function SessionsTab({ taskId }: { taskId: string }) {
+export function SessionsTab({ taskId, pendingIntercepts }: {
+  taskId: string;
+  pendingIntercepts: InterceptApprovalRow[];
+}) {
   const approvalFocus = useApprovalFocus({ taskId });
   const [selectedSessionId, setActiveId] = React.useState(MAIN_ID);
   const focusSession = React.useMemo<Session | undefined>(() => {
@@ -529,7 +545,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [olderIntentsHasMore, setOlderIntentsHasMore] = React.useState(false);
   const [hasLoadedOlderIntentsPage, setHasLoadedOlderIntentsPage] = React.useState(false);
   const [loadingOlderIntents, setLoadingOlderIntents] = React.useState(false);
-  const [input, setInput] = React.useState("");
+  const mainDraftKey = `${taskId}:${mainSessionKey(currentSeg)}`;
+  const [input, setInput] = useSessionDraft(mainDraftKey, "");
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
   const [mainChatRunning, setMainChatRunning] = React.useState<boolean | null>(null);
@@ -538,11 +555,12 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [cancelReason, setCancelReason] = React.useState("");
   // 删除模式:soft=假删除(默认,置 deleted + 记原因,保留数据)| hard=真删除(级联移除独占子孙)。
   const [deleteMode, setDeleteMode] = React.useState<"soft" | "hard">("soft");
-  const [workerMessage, setWorkerMessage] = React.useState("");
-  const [workerMessageRequestId, setWorkerMessageRequestId] = React.useState("");
+  const workerDraftKey = `${taskId}:${activeId}`;
+  const [workerMessage, setWorkerMessage] = useSessionDraft(workerDraftKey, "");
+  const [workerMessageRequestId, setWorkerMessageRequestId] = useSessionDraft(workerDraftKey, "");
   const [workerMessageSending, setWorkerMessageSending] = React.useState(false);
   // 方式1 文件上传:选好的附件(已落到任务工作目录 uploads/),随下条消息一起发。
-  const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
+  const [attachments, setAttachments] = useSessionDraft<ChatAttachment[]>(mainDraftKey, []);
   const [uploading, setUploading] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
@@ -574,7 +592,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       setStore((prev) => ({ ...prev, [mainSessionKey(r.seq)]: { ...emptyState(), loaded: true } }));
       setActiveId(mainSessionId(r.seq));
       setListOpen(false);
-      setInput("");
     } catch (e) {
       toast.error(`新建会话失败：${(e as Error).message}`);
     } finally {
@@ -639,7 +656,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [sessionTokens, setSessionTokens] = React.useState<Record<string, SessionTokenUsage>>({});
   const [llmResolutions, setLLMResolutions] = React.useState<TaskLLMResolutions | null>(null);
   // Pending intercept requests for this task — used to show warning icons on sessions.
-  const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
 
   // Refs backing SSE/loading without re-render churn.
   const snapshotRef = React.useRef(0); // task-level snapshot cursor → SSE since=
@@ -801,28 +817,12 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     };
   }, [taskId]);
 
-  React.useEffect(() => {
-    let alive = true;
-    setMainChatRunning(null);
-    const load = () => {
-      const request = ++chatStatusRequestRef.current;
-      return api
-        .chatStatus(taskId)
-        .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
-        })
-        .catch(() => {
-          // Keep the last authoritative value. Before the first success, recent
-          // activity remains a conservative fallback.
-        });
-    };
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+  const pollChatStatus = React.useCallback(async (signal: AbortSignal) => {
+    const request = ++chatStatusRequestRef.current;
+    const { running } = await api.chatStatus(taskId, signal);
+    if (!signal.aborted && chatStatusRequestRef.current === request) setMainChatRunning(running);
   }, [taskId]);
+  useSingleFlightPoll(pollChatStatus, 2000);
 
   React.useEffect(() => {
     let alive = true;
@@ -840,25 +840,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     return () => {
       alive = false;
       clearInterval(timer);
-    };
-  }, [taskId]);
-
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(taskId)
-        .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
     };
   }, [taskId]);
 
@@ -1273,7 +1254,25 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const activeIntent = active.intent_id ? allIntents.find((intent) => intent.id === active.intent_id) : undefined;
   const activeReceipt = activeIntent?.latest_receipt;
   const activeKey = keyForSession(active);
+  const [noteText, setNoteText] = useSessionDraft(`${taskId}:${activeKey}:note`, "");
+  const [noteRequest, setNoteRequest] = useSessionDraft(`${taskId}:${activeKey}:note-request`, "");
+  const [noteOpen, setNoteOpen] = React.useState(false);
+  const [noteBusy, setNoteBusy] = React.useState(false);
   const activeState = store[activeKey];
+  const [timingResult, setTimingResult] = React.useState<{
+    key: string;
+    queued_at: string;
+    started_at?: string;
+    ended_at?: string;
+  }>();
+  const timingKey = active.role === "worker" ? activeKey : "";
+  const pollWorkerTiming = React.useCallback(async (signal: AbortSignal) => {
+    if (!timingKey) return;
+    const timing = await api.workerSessionTiming(taskId, timingKey, signal);
+    if (!signal.aborted) setTimingResult({ key: timingKey, ...timing });
+  }, [taskId, timingKey]);
+  useSingleFlightPoll(pollWorkerTiming, 15_000);
+  const workerTiming = timingKey && timingResult?.key === timingKey ? timingResult : undefined;
   // A main turn is serialized per task (chat lock), so "busy" is task-wide: while any
   // main segment is mid-turn the active composer is disabled. Clear it the moment the
   // active session's terminal record (kind='result', or an error) lands, so the input
@@ -1419,7 +1418,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
   // Run duration = span from this session's first step to its last (for a live
   // session, "now" so it ticks up — the 1.5s setTick above re-renders it).
-  const runDuration = React.useMemo(() => {
+  const legacyRunDuration = React.useMemo(() => {
     let min = Infinity,
       max = 0;
     for (const a of activity) {
@@ -1432,6 +1431,15 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     const end = active.live ? Date.now() : max;
     return Math.max(0, end - min);
   }, [activity, active.live]);
+  const workerStarted = Date.parse(workerTiming?.started_at ?? "");
+  const workerQueued = Date.parse(workerTiming?.queued_at ?? "");
+  const workerEnded = workerTiming?.ended_at ? Date.parse(workerTiming.ended_at) : active.live ? Date.now() : NaN;
+  const queueDuration = Number.isFinite(workerQueued) && (Number.isFinite(workerStarted) || active.status === "pending")
+    ? Math.max(0, (Number.isFinite(workerStarted) ? workerStarted : Date.now()) - workerQueued)
+    : null;
+  const runDuration = active.role === "worker"
+    ? (Number.isFinite(workerStarted) && Number.isFinite(workerEnded) ? Math.max(0, workerEnded - workerStarted) : null)
+    : legacyRunDuration;
 
   // ---- transcript auto-scroll (open → bottom; stick to bottom unless scrolled up) ----
   const contentRef = React.useRef<HTMLDivElement | null>(null);
@@ -1487,6 +1495,23 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     ro.observe(el);
     return () => ro.disconnect();
   }, [activeId, viewport, approvalFocus.state]);
+
+  async function saveNote() {
+    if (!isMain || noteBusy || !noteText.trim()) return;
+    const request = noteRequest || newWorkerMessageRequestID();
+    setNoteRequest(request);
+    setNoteBusy(true);
+    try {
+      await api.saveOperatorNote(taskId, Number(activeKey.split(":")[1] || 0), request, noteText);
+      setNoteText("");
+      setNoteRequest("");
+      setNoteOpen(false);
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setNoteBusy(false);
+    }
+  }
 
   function stop() {
     if (stopping) return;
@@ -1697,8 +1722,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                             approvalFocus.close();
                             setActiveId(s.id);
                             setListOpen(false); // 手机端选完即收起，把高度还给会话记录
-                            setWorkerMessage("");
-                            setWorkerMessageRequestId("");
                           }}
                           controlling={controllingIntent === s.intent_id}
                           deleted={meta?.deleted}
@@ -1863,10 +1886,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                     </TooltipContent>
                   </Tooltip>
                 )}
+                {queueDuration != null && <span title="从意图创建到首条执行记录">排队 {fmtDuration(queueDuration)}</span>}
                 {runDuration != null && (
                   <span className="inline-flex items-center gap-1" title="运行时长（首步 → 末步）">
                     <ClockIcon className="size-3" />
-                    {fmtDuration(runDuration)}
+                    {active.role === "worker" ? "执行 " : ""}{fmtDuration(runDuration)}
                   </span>
                 )}
                 {isMain && <span>可交互</span>}
@@ -1950,6 +1974,28 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             </ScrollArea>
             {isMain ? (
               <div className="border-t p-3">
+                <Button type="button" variant="ghost" size="sm" aria-expanded={noteOpen} onClick={() => setNoteOpen((open) => !open)}>
+                  人工留言
+                </Button>
+                {noteOpen && (
+                  <div className="mb-2 space-y-2">
+                    <textarea
+                      aria-label="人工留言"
+                      className="w-full rounded-md border bg-background p-2 text-sm"
+                      rows={3}
+                      maxLength={4000}
+                      disabled={noteBusy}
+                      value={noteText}
+                      onChange={(event) => {
+                        setNoteText(event.target.value);
+                        setNoteRequest("");
+                      }}
+                    />
+                    <Button type="button" size="sm" disabled={noteBusy || !noteText.trim()} onClick={() => void saveNote()}>
+                      保存留言
+                    </Button>
+                  </div>
+                )}
                 {attachments.length > 0 && (
                   <div className="mb-2 flex flex-wrap gap-1.5">
                     {attachments.map((a) => (

@@ -18,9 +18,9 @@ import (
 
 func fixture(t *testing.T) (Service, int64) {
 	t.Helper()
-	dsn := os.Getenv("VESTRAIL_PG_DSN")
-	if dsn == "" {
-		t.Skip("VESTRAIL_PG_DSN required")
+	dsn, _, configErr := db.DSN()
+	if configErr != nil {
+		t.Skip("VESTRAIL_TEST_PG_DSN required")
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {

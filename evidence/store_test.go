@@ -21,9 +21,9 @@ import (
 
 func evidenceFixture(t *testing.T) (*Store, db.RecordFindingInput, string) {
 	t.Helper()
-	dsn := os.Getenv("VESTRAIL_PG_DSN")
-	if dsn == "" {
-		t.Skip("VESTRAIL_PG_DSN is required for evidence integration tests")
+	dsn, _, configErr := db.DSN()
+	if configErr != nil {
+		t.Skip("VESTRAIL_TEST_PG_DSN is required for evidence integration tests")
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {

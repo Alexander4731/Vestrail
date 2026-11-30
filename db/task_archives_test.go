@@ -99,12 +99,12 @@ func TestWriteArchiveRowsProducesJSONSequence(t *testing.T) {
 }
 
 func TestTaskArchiveFormatCompatibility(t *testing.T) {
-	for _, version := range []int{TaskArchiveLegacyFormatVersion, TaskArchiveFormatVersion} {
+	for _, version := range []int{TaskArchiveLegacyFormatVersion, TaskArchiveFormatVersion, TaskArchiveStreamingVersion} {
 		if !IsTaskArchiveFormatSupported(version) {
 			t.Fatalf("archive format %d should be supported", version)
 		}
 	}
-	for _, version := range []int{0, TaskArchiveFormatVersion + 1} {
+	for _, version := range []int{0, TaskArchiveStreamingVersion + 1} {
 		if IsTaskArchiveFormatSupported(version) {
 			t.Fatalf("archive format %d should be rejected", version)
 		}

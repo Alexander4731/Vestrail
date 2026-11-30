@@ -11,12 +11,21 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 
 export default function LoginPage() {
   const router = useRouter();
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [retryUntil, setRetryUntil] = useState(0);
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  useEffect(() => {
+    if (!retryUntil) return;
+    const update = () => setSecondsLeft(Math.max(0, Math.ceil((retryUntil - Date.now()) / 1000)));
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [retryUntil]);
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(true);
   const [agreed, setAgreed] = useState(false);
@@ -64,8 +73,15 @@ export default function LoginPage() {
     try {
       await api.login("Vestrail", password);
       window.location.replace("/function/tasks");
-    } catch {
-      setError("用户名或密码错误");
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 429) {
+        setRetryUntil(Date.now() + (error.retryAfter ?? 60) * 1000);
+        setError("登录尝试过于频繁");
+      } else if (error instanceof ApiError && error.status === 401) {
+        setError("用户名或密码错误");
+      } else {
+        setError("暂时无法登录，请稍后重试");
+      }
     } finally {
       setLoading(false);
     }
@@ -134,8 +150,8 @@ export default function LoginPage() {
                 </button>
               </Label>
             </div>
-            {error && <p className="text-sm text-destructive">{error}</p>}
-            <Button type="submit" className="w-full" disabled={loading || !password || !agreed}>
+            {error && <p className="text-sm text-destructive">{error}{secondsLeft > 0 && `（${secondsLeft} 秒后可重试）`}</p>}
+            <Button type="submit" className="w-full" disabled={loading || !password || !agreed || secondsLeft > 0}>
               {loading ? "登录中..." : "登录"}
             </Button>
           </form>

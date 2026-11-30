@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"iter"
-	"os"
 	"strconv"
 	"testing"
 
@@ -56,8 +55,8 @@ func (p *phaseFixtureProvider) Stream(ctx context.Context, req llm.CompletionReq
 }
 
 func TestAuditFix_PhaseAttribution(t *testing.T) {
-	dsn := os.Getenv("VESTRAIL_PG_DSN")
-	if dsn == "" {
+	dsn, _, configErr := db.DSN()
+	if configErr != nil {
 		t.Skip("isolated PostgreSQL required")
 	}
 	lock, err := sql.Open("pgx", dsn)

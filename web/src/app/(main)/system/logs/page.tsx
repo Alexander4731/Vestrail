@@ -73,6 +73,30 @@ function fmtTime(ts: string) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+function logKey(line: LogLine) {
+  return line.boot_id ? `${line.boot_id}:${line.seq}` : line.db_id ? `db:${line.db_id}` : `legacy:${line.seq}`;
+}
+
+function compareLogs(left: LogLine, right: LogLine) {
+  if (left.boot_id && left.boot_id === right.boot_id) return left.seq - right.seq;
+  if (left.db_id && right.db_id) return left.db_id - right.db_id;
+  return Date.parse(left.ts) - Date.parse(right.ts);
+}
+
+function mergeLogs(lines: LogLine[], sort = false, limit = 5000) {
+  const keys = new Set<string>();
+  const dbIds = new Set<number>();
+  const merged = lines.filter((line) => {
+    const key = logKey(line);
+    if (keys.has(key) || (line.db_id && dbIds.has(line.db_id))) return false;
+    keys.add(key);
+    if (line.db_id) dbIds.add(line.db_id);
+    return true;
+  });
+  if (sort) merged.sort(compareLogs);
+  return merged.slice(-limit);
+}
+
 export default function LogsPage() {
   const [lines, setLines] = React.useState<LogLine[]>([]);
   const [q, setQ] = React.useState("");
@@ -83,7 +107,18 @@ export default function LogsPage() {
   const bottom = React.useRef<HTMLDivElement>(null);
   const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
-  pausedRef.current = paused;
+  const pausedBuffer = React.useRef<LogLine[]>([]);
+
+  function togglePaused() {
+    const next = !pausedRef.current;
+    pausedRef.current = next;
+    if (!next) {
+      const buffered = pausedBuffer.current;
+      pausedBuffer.current = [];
+      setLines((prev) => mergeLogs([...buffered, ...prev], true));
+    }
+    setPaused(next);
+  }
 
   // Minimum db_id seen — used as the cursor for loading older history.
   const minDbId = React.useMemo(() => {
@@ -102,16 +137,68 @@ export default function LogsPage() {
       return;
     }
     const es = new EventSource(sseUrl("/api/logs/stream?since=0"), { withCredentials: true });
+    let gapFrom: number | undefined;
+    let fillingGap = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+
+    async function fillGap() {
+      if (fillingGap || gapFrom === undefined) return;
+      fillingGap = true;
+      clearTimeout(retry);
+      const after = gapFrom;
+      gapFrom = undefined;
+      let cursor = after;
+      try {
+        for (;;) {
+          const response = await fetch(sseUrl(`/api/logs/history?after=${cursor}&limit=500`), { signal: controller.signal });
+          if (!response.ok) throw new Error("log history unavailable");
+          const data = (await response.json()) as { items: LogLine[]; has_more: boolean };
+          if (!data.items.length) break;
+          if (pausedRef.current) {
+            pausedBuffer.current = mergeLogs([...data.items, ...pausedBuffer.current], true, 3000);
+          } else {
+            setLines((prev) => mergeLogs([...data.items, ...prev], true));
+          }
+          const next = data.items.at(-1)?.db_id ?? cursor;
+          if (!data.has_more || next <= cursor) break;
+          cursor = next;
+        }
+      } catch {
+        if (!controller.signal.aborted) gapFrom = Math.min(gapFrom ?? cursor, cursor);
+      } finally {
+        fillingGap = false;
+        if (gapFrom !== undefined && !controller.signal.aborted) retry = setTimeout(() => void fillGap(), 5000);
+      }
+    }
+    es.addEventListener("gap", (event: MessageEvent<string>) => {
+      const after = Number(event.data);
+      if (!Number.isSafeInteger(after) || after < 0) return;
+      gapFrom = Math.min(gapFrom ?? after, after);
+      void fillGap();
+    });
+    es.addEventListener("cursor", () => void fillGap());
+    es.onopen = () => void fillGap();
     es.onmessage = (e) => {
-      if (pausedRef.current) return;
       try {
         const l = JSON.parse(e.data) as LogLine;
-        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-3000)));
+        if (pausedRef.current) {
+          pausedBuffer.current.push(l);
+          if (pausedBuffer.current.length > 3000) {
+            pausedBuffer.current.shift();
+          }
+          return;
+        }
+        setLines((prev) => mergeLogs([...prev, l]));
       } catch {
         /* ignore malformed frame */
       }
     };
-    return () => es.close();
+    return () => {
+      controller.abort();
+      clearTimeout(retry);
+      es.close();
+    };
   }, []);
 
   // Mark "has more" once we have any db_id in view.
@@ -128,24 +215,7 @@ export default function LogsPage() {
       if (!res.ok) return;
       const data = (await res.json()) as { items: LogLine[]; has_more: boolean };
       if (data.items?.length) {
-        // Assign synthetic seq numbers below current minimum to keep dedup working.
-        setLines((prev) => {
-          const minSeq = prev.reduce((m, l) => Math.min(m, l.seq ?? 0), 0);
-          const older = data.items.map((l, i) => ({
-            ...l,
-            seq: minSeq - data.items.length + i,
-          }));
-          // Prepend, dedup by db_id, cap at 5000.
-          const merged = [...older, ...prev];
-          const seen = new Set<number>();
-          const deduped = merged.filter((l) => {
-            if (!l.db_id) return true;
-            if (seen.has(l.db_id)) return false;
-            seen.add(l.db_id);
-            return true;
-          });
-          return deduped.slice(-5000);
-        });
+        setLines((prev) => mergeLogs([...data.items, ...prev]));
       }
       setHasMore(data.has_more ?? false);
     } finally {
@@ -208,11 +278,14 @@ export default function LogsPage() {
             size="sm"
             variant={paused ? "default" : "outline"}
             className="h-8"
-            onClick={() => setPaused((p) => !p)}
+            onClick={togglePaused}
           >
             {paused ? "已暂停" : "暂停"}
           </Button>
-          <Button size="sm" variant="outline" className="h-8" onClick={() => setLines([])}>
+          <Button size="sm" variant="outline" className="h-8" onClick={() => {
+            pausedBuffer.current = [];
+            setLines([]);
+          }}>
             清空
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">
@@ -248,7 +321,7 @@ export default function LogsPage() {
               const body =
                 l.tag && l.text.startsWith("[" + l.tag + "]") ? l.text.slice(l.tag.length + 2).trimStart() : l.text;
               return (
-                <div key={l.seq} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
+                <div key={logKey(l)} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
                   <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", levelDot[l.level])} />
                   <span className="shrink-0 tabular-nums text-muted-foreground">{fmtTime(l.ts)}</span>
                   {l.tag && (

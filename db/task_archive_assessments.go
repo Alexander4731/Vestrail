@@ -3,13 +3,49 @@ package db
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strconv"
 )
 
 var archiveAssessmentTables = []string{
 	"goal_assessments", "coverage_plans", "coverage_checks", "coverage_attempts",
 	"finding_verification_attempts", "finding_retests",
+}
+
+type archiveNodeIdentity struct {
+	ID            int64  `json:"id"`
+	ExplorationID int64  `json:"exploration_id"`
+	Kind          string `json:"kind"`
+}
+
+func (s *TaskArchiveSnapshot) ReadArchiveStreamGoals(reader io.Reader) error {
+	goals := map[int64]bool{}
+	decoder := json.NewDecoder(reader)
+	var count int64
+	for {
+		var node archiveNodeIdentity
+		err := decoder.Decode(&node)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if node.ExplorationID != s.ExplorationID || node.ID <= 0 {
+			return fmt.Errorf("%w: streamed graph row ownership mismatch", ErrTaskArchiveFormatMismatch)
+		}
+		if node.Kind == KindGoal {
+			goals[node.ID] = true
+		}
+		count++
+	}
+	if count != s.DataCounts["exploration_nodes"] {
+		return fmt.Errorf("%w: streamed graph row count mismatch", ErrTaskArchiveFormatMismatch)
+	}
+	s.archiveStreamGoals = goals
+	return nil
 }
 
 // v5 promises these audit records. A missing section must stop compaction and
@@ -43,19 +79,20 @@ func validateArchiveAssessments(s *TaskArchiveSnapshot) error {
 	}
 
 	// Decode only identity columns from the potentially large graph/finding rows.
-	var nodes []struct {
-		ID            int64  `json:"id"`
-		ExplorationID int64  `json:"exploration_id"`
-		Kind          string `json:"kind"`
-	}
-	if err := json.Unmarshal(s.Tables["exploration_nodes"], &nodes); err != nil {
-		return err
-	}
-	goals := map[int64]bool{}
-	for _, n := range nodes {
-		if n.ExplorationID == s.ExplorationID && n.Kind == KindGoal {
-			goals[n.ID] = true
+	goals := s.archiveStreamGoals
+	if s.StreamedTables["exploration_nodes"] == "" {
+		var nodes []archiveNodeIdentity
+		if err := json.Unmarshal(s.Tables["exploration_nodes"], &nodes); err != nil {
+			return err
 		}
+		goals = map[int64]bool{}
+		for _, n := range nodes {
+			if n.ExplorationID == s.ExplorationID && n.Kind == KindGoal {
+				goals[n.ID] = true
+			}
+		}
+	} else if goals == nil {
+		return fmt.Errorf("%w: streamed graph has not been validated", ErrTaskArchiveFormatMismatch)
 	}
 	var findings []struct {
 		ID          int64  `json:"id"`

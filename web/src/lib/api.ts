@@ -119,6 +119,18 @@ import type {
   WorkspaceListing,
 } from "@/lib/types";
 
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly code?: string,
+    public readonly retryAfter?: number,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
 
@@ -130,26 +142,29 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers as Record<string, string> | undefined),
     },
   });
-  if (r.status === 401) {
+  if (r.status === 401 && path !== "/auth/login") {
     if (typeof window !== "undefined") {
       localStorage.removeItem("artex_token");
 
       window.location.href = "/login";
     }
-    throw new Error("未授权");
   }
   if (!r.ok) {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
     let message = fallback;
+    let code: string | undefined;
     try {
-      const payload = (await r.json()) as { error?: unknown };
+      const payload = (await r.json()) as { error?: unknown; code?: unknown };
       if (typeof payload.error === "string" && payload.error.trim()) {
         message = payload.error.trim();
       }
+      if (typeof payload.code === "string") code = payload.code;
     } catch {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
-    throw new Error(message);
+    const delay = r.headers.get("Retry-After");
+    const retryAfter = delay && /^\d+$/.test(delay) ? Number(delay) : undefined;
+    throw new ApiError(r.status, message, code, retryAfter);
   }
   if (r.status === 204) return undefined as T;
   return r.json();
@@ -833,6 +848,10 @@ export const api = {
     }));
   },
   // Paged worker (intent) session list — reaches past the legacy fixed 300 cap.
+  workerSessionTiming: (task: string, session: string, signal: AbortSignal) => {
+    const query = new URLSearchParams({ task, session });
+    return http<{queued_at: string; started_at?: string; ended_at?: string}>(`/exploration/session-timing?${query}`, { signal });
+  },
   // before=0 → newest page; before=<id> → older page. has_more = older intents exist.
   intentsPage: (task: string, before = 0, limit = 300) => {
     const q = new URLSearchParams({ limit: String(limit) });
@@ -854,6 +873,8 @@ export const api = {
   // Start a fresh main-agent session segment (does not touch the task's graph/assets/goal).
   newMainSession: (task: string) =>
     post<{ seq: number; created_at: string; current: number }>(`/exploration/main-session/new${tq(task)}`),
+  saveOperatorNote: (task: string, seg: number, request_id: string, text: string) =>
+    post<Activity>(`/exploration/main-session/note${tq(task)}`, { seg, request_id, text }),
 
   // ---- traffic / audit / report / chat ----
   audit: (task?: string) => get<Audit>(`/audit${tq(task)}`),
@@ -964,7 +985,8 @@ export const api = {
     ),
   chat: (message: string, task?: string, attachments?: ChatAttachment[], seg?: number) =>
     post<{ reply: string; mode: string }>(`/chat${tq(task)}`, { message, attachments, seg }),
-  chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${taskId}/chat/status`),
+  chatStatus: (taskId: string, signal?: AbortSignal) =>
+    http<{ running: boolean }>(`/tasks/${taskId}/chat/status`, { signal }),
   // 方式1 文件上传:落到会话/任务工作目录 uploads/，返回可供 agent Read 的相对路径。
   chatUpload: async (scope: "task" | "session" | "staging", id: string, files: File[]) => {
     if (MOCK)
@@ -1344,9 +1366,10 @@ export const api = {
 
   // ---- intercept pending (ask) ----
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
-  interceptActionable: (taskId?: string) =>
-    get<{ items: InterceptApprovalRow[] }>(
+  interceptActionable: (taskId?: string, signal?: AbortSignal) =>
+    http<{ items: InterceptApprovalRow[] }>(
       `/intercept/actionable${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`,
+      { signal },
     ).then((r) => arr(r.items)),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied") =>

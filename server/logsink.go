@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"io"
 	"log"
 	"os"
@@ -14,12 +15,13 @@ import (
 
 // LogLine is one captured backend log entry exposed by the /api/logs endpoints.
 type LogLine struct {
-	Seq   int64  `json:"seq"`
-	DBID  int64  `json:"db_id,omitempty"` // server_logs.id; 0 for pre-persistence entries
-	TS    string `json:"ts"`
-	Level string `json:"level"` // info | warn | error
-	Tag   string `json:"tag"`   // the leading [tag] (pg / planner / activity / …), if any
-	Text  string `json:"text"`
+	BootID string `json:"boot_id,omitempty"`
+	Seq    int64  `json:"seq"`
+	DBID   int64  `json:"db_id,omitempty"` // server_logs.id; 0 for pre-persistence entries
+	TS     string `json:"ts"`
+	Level  string `json:"level"` // info | warn | error
+	Tag    string `json:"tag"`   // the leading [tag] (pg / planner / activity / …), if any
+	Text   string `json:"text"`
 }
 
 // dbWriteReq carries a log line to the async DB writer.
@@ -32,18 +34,22 @@ type dbWriteReq struct {
 // lines out to SSE subscribers, so the UI can show a live backend log stream.
 // It still passes everything through to stderr (the terminal keeps working).
 type logSinkT struct {
-	mu   sync.Mutex
-	ring []LogLine
-	cap  int
-	seq  int64
-	subs map[chan LogLine]struct{}
-	out  io.Writer // passthrough (stderr)
+	mu     sync.Mutex
+	bootID string
+	ring   []LogLine
+	cap    int
+	seq    int64
+	subs   map[chan LogLine]struct{}
+	out    io.Writer // passthrough (stderr)
 
-	dbOnce sync.Once
-	dbCh   chan dbWriteReq // buffered async channel; nil until SetDB is called
+	dbOnce           sync.Once
+	dbCh             chan dbWriteReq // buffered async channel; nil until SetDB is called
+	previousBootDBID int64
+	persistedSeq     int64
+	persistedID      int64
 }
 
-var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.Stderr}
+var logSink = &logSinkT{bootID: rand.Text(), cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.Stderr}
 
 // StartLogCapture redirects the standard log package through the in-memory sink
 // (still writing to stderr). Call once at startup, as early as possible.
@@ -64,20 +70,13 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 		s.mu.Unlock()
 
 		// Restore last 100 rows from DB → prepend to ring as history context.
-		if logs, err := pg.RecentLogs(100); err == nil && len(logs) > 0 {
+		if logs, err := pg.RecentLogs(ctx, 100); err == nil && len(logs) > 0 {
 			s.mu.Lock()
 			restored := make([]LogLine, 0, len(logs))
 			for _, l := range logs {
-				s.seq++
-				restored = append(restored, LogLine{
-					Seq:   s.seq,
-					DBID:  l.ID,
-					TS:    l.CreatedAt.Format(time.RFC3339),
-					Level: l.Level,
-					Tag:   l.Tag,
-					Text:  l.Text,
-				})
+				restored = append(restored, persistedLogLine(l))
 			}
+			s.previousBootDBID = logs[len(logs)-1].ID
 			// Prepend history before any in-memory startup logs already in ring.
 			s.ring = append(restored, s.ring...)
 			if len(s.ring) > s.cap {
@@ -95,15 +94,18 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 					if !ok {
 						return
 					}
-					id, err := pg.InsertLog(req.ll.Level, req.ll.Tag, req.ll.Text)
+					writeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					id, err := pg.InsertLog(writeCtx, req.ll.Level, req.ll.Tag, req.ll.Text, req.ll.BootID, req.seq)
+					cancel()
 					if err != nil {
 						_, _ = os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n"))
 						continue
 					}
 					// Stamp DBID back into the ring entry so history pagination works.
 					s.mu.Lock()
+					s.persistedSeq, s.persistedID = req.seq, id
 					for i := range s.ring {
-						if s.ring[i].Seq == req.seq {
+						if s.ring[i].BootID == s.bootID && s.ring[i].Seq == req.seq {
 							s.ring[i].DBID = id
 							break
 						}
@@ -130,18 +132,19 @@ func (s *logSinkT) Write(p []byte) (int, error) {
 func (s *logSinkT) add(l LogLine) {
 	s.mu.Lock()
 	s.seq++
+	l.BootID = s.bootID
 	l.Seq = s.seq
 	s.ring = append(s.ring, l)
 	if len(s.ring) > s.cap {
 		s.ring = s.ring[len(s.ring)-s.cap:]
 	}
-	ch := s.dbCh
-	subs := make([]chan LogLine, 0, len(s.subs))
 	for sub := range s.subs {
-		subs = append(subs, sub)
+		select {
+		case sub <- l:
+		default:
+		}
 	}
-	s.mu.Unlock()
-
+	ch := s.dbCh
 	// Async DB write (non-blocking; drops if channel is full under extreme load).
 	if ch != nil {
 		select {
@@ -149,13 +152,7 @@ func (s *logSinkT) add(l LogLine) {
 		default:
 		}
 	}
-
-	for _, sub := range subs {
-		select {
-		case sub <- l:
-		default:
-		}
-	}
+	s.mu.Unlock()
 }
 
 // recent returns ring lines with Seq > since (capped to limit), and the latest seq.
@@ -167,7 +164,7 @@ func (s *logSinkT) recent(since int64, limit int) (lines []LogLine, cursor int64
 		limit = s.cap
 	}
 	for _, l := range s.ring {
-		if l.Seq > since {
+		if (l.BootID == s.bootID && l.Seq > since) || (since == 0 && l.BootID != s.bootID) {
 			lines = append(lines, l)
 		}
 	}
@@ -175,6 +172,25 @@ func (s *logSinkT) recent(since int64, limit int) (lines []LogLine, cursor int64
 		lines = lines[len(lines)-limit:]
 	}
 	return lines, cursor
+}
+
+func persistedLogLine(l *db.DBLog) LogLine {
+	return LogLine{BootID: l.BootID, Seq: l.BootSeq, DBID: l.ID, TS: l.CreatedAt.Format(time.RFC3339), Level: l.Level, Tag: l.Tag, Text: l.Text}
+}
+
+func (s *logSinkT) durableCursor(seq int64) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.persistedSeq <= seq && s.persistedID > 0 {
+		return s.persistedID
+	}
+	for i := len(s.ring) - 1; i >= 0; i-- {
+		line := s.ring[i]
+		if line.BootID == s.bootID && line.Seq <= seq && line.DBID > 0 {
+			return line.DBID
+		}
+	}
+	return s.previousBootDBID
 }
 
 func (s *logSinkT) subscribe() (<-chan LogLine, func()) {

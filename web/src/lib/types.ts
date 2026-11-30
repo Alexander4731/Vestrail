@@ -823,6 +823,7 @@ export type ActivityKind =
   | "thinking"
   | "result"
   | "user"
+  | "operator_note"
   | "intent" // LLM-generated exploration objective leading a worker session (UI-synthesized)
   | "round" // planner round boundary marker (engine-emitted)
   | "usage" // live cumulative token usage (per model turn); not rendered
@@ -958,6 +959,7 @@ export interface Conversation {
 // ---- Backend logs (/logs page) ----
 export interface LogLine {
   seq: number;
+  boot_id?: string;
   db_id?: number; // server_logs.id; present for DB-persisted lines
   ts: string;
   level: "info" | "warn" | "error";

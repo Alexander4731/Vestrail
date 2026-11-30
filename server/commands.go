@@ -1,6 +1,8 @@
 package server
 
 import (
+	"database/sql"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -132,12 +134,20 @@ func (s *Server) pgLLMTasks(w http.ResponseWriter, r *http.Request) {
 // pgDeleteLLMRecords removes all LLM records for one exact task_id (the same
 // match the task picker uses). Empty task → 400. Returns rows deleted.
 func (s *Server) pgDeleteLLMRecords(w http.ResponseWriter, r *http.Request) {
-	task := strings.TrimSpace(r.URL.Query().Get("task"))
-	if task == "" {
-		writeErr(w, 400, "missing task")
+	q := r.URL.Query()
+	task := strings.TrimSpace(q.Get("task"))
+	all := q.Get("all") == "true"
+	if (task == "" && !all) || (task != "" && all) {
+		writeErr(w, 400, "指定 task 或 all=true")
 		return
 	}
-	n, err := s.m.PG().DeleteLLMRecords(task)
+	var n int64
+	var err error
+	if all {
+		n, err = s.m.PG().DeleteAllLLMRecords()
+	} else {
+		n, err = s.m.PG().DeleteLLMRecords(task)
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -153,8 +163,12 @@ func (s *Server) pgGetLLMRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec, err := s.m.PG().GetLLMRecord(id)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, 404, "not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	writeJSON(w, 200, rec)

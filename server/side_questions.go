@@ -78,10 +78,24 @@ func (s *Server) initSideQuestions() {
 		defer close(s.side.done)
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()
+		retention := time.NewTimer(time.Minute)
+		defer retention.Stop()
 		for {
 			select {
 			case <-tick.C:
 				s.flushSideSnapshots()
+			case <-retention.C:
+				ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+				count, err := s.m.pg.PruneSideSnapshots(ctx, time.Now().AddDate(0, 0, -30))
+				cancel()
+				if err != nil && s.ctx.Err() == nil {
+					log.Printf("[btw] snapshot retention: %v", err)
+				}
+				if count == 500 {
+					retention.Reset(time.Minute)
+				} else {
+					retention.Reset(24 * time.Hour)
+				}
 			case <-s.ctx.Done():
 				s.flushSideSnapshots()
 				return
@@ -266,6 +280,13 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
 			return p, false
 		}
 		p.IntentID = iid
+	} else {
+		segment, err := t.Store.CurrentMainSeg()
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return p, false
+		}
+		p.MainSeg = segment
 	}
 	return p, true
 }
@@ -288,6 +309,7 @@ func (s *Server) registerSideRoutes(mux *http.ServeMux) {
 func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p sidequestion.Parent) {
 	key := p.Key()
 	if r.Method == "DELETE" {
+		clearSnapshot := r.URL.Query().Get("clear_snapshot") == "true"
 		s.side.commands.Lock()
 		defer s.side.commands.Unlock()
 		s.side.mu.Lock()
@@ -297,9 +319,15 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 			}
 		}
 		s.side.mu.Unlock()
-		if err := s.m.pg.ClearSideHistory(r.Context(), key); err != nil {
+		if err := s.m.pg.ClearSideHistory(r.Context(), key, clearSnapshot); err != nil {
 			writeErr(w, 500, err.Error())
 			return
+		}
+		if clearSnapshot {
+			s.side.mu.Lock()
+			delete(s.side.pending, key)
+			delete(s.side.latest, key)
+			s.side.mu.Unlock()
 		}
 		writeJSON(w, 200, map[string]bool{"cleared": true})
 		return
@@ -579,6 +607,9 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-tick.C:
 		case <-heartbeat.C:
+			if valid, err := s.validAuth(r); err == nil && !valid {
+				return
+			}
 			fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
 		}

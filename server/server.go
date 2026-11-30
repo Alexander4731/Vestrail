@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -50,18 +51,21 @@ type Server struct {
 	ctx           context.Context
 	browserNotify *BrowserNotifyHub
 
-	skillDir      string // root directory for skill subdirectories
-	jwtKey        []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
-	authMu        sync.Mutex
-	loginAttempts map[string]loginAttempts
+	skillDir        string // root directory for skill subdirectories
+	jwtKey          []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	authMu          sync.Mutex
+	revokedSessions map[[32]byte]time.Time
+	loginAttempts   map[string]loginAttempts
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
 
-	cfgMu     sync.Mutex
-	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
+	settingsMu sync.Mutex // serializes settings commits and their runtime effects
+	skillMu    sync.Mutex
+	cfgMu      sync.Mutex
+	chatAgent  *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
 	// installed by applyLLM. Task routers use it after an explicit chain is cleared.
 	llmProv   llm.Provider
@@ -128,9 +132,15 @@ type Server struct {
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
-	archiveWake chan struct{}
-	archiveWG   sync.WaitGroup
-	side        *sideQuestionState
+	archiveWake           chan struct{}
+	archiveWG             sync.WaitGroup
+	archiveMutationMu     sync.RWMutex
+	rollbackPending       bool // protected by archiveMutationMu
+	archiveReady          bool
+	archiveRecoveryFailed bool
+	archiveIsolated       map[int64]bool
+	archiveIsolatedTasks  map[int64]bool
+	side                  *sideQuestionState
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -165,6 +175,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
+	recoverSkillBackups(skillDir)
 	s := &Server{m: m, engine: newEngine(m, ctx), ctx: ctx, stop: stop, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
@@ -869,6 +880,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 
 	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/system/readiness", s.systemReadiness)
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
@@ -1002,6 +1014,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/activity", s.activity)
 	mux.HandleFunc("GET /api/exploration/activity/history", s.activityHistory)
 	mux.HandleFunc("GET /api/exploration/main-sessions", s.mainSessions)
+	mux.HandleFunc("GET /api/exploration/session-timing", s.sessionTiming)
+	mux.HandleFunc("POST /api/exploration/main-session/note", s.saveOperatorNote)
 	mux.HandleFunc("POST /api/exploration/main-session/new", s.newMainSession)
 	mux.HandleFunc("GET /api/exploration/activity/stream", s.streamActivity)
 	mux.HandleFunc("GET /api/exploration/activity/{seq}", s.activityDetail)
@@ -1185,7 +1199,11 @@ func (s *Server) Handler() http.Handler {
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
-	return root
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		root.ServeHTTP(w, r)
+	})
 }
 
 // --- handlers ---
@@ -1226,24 +1244,14 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	out["llm_configured"] = s.engine.ReadyFor(t)
 
-	st, _ := t.Store.Stats()
+	st, inFlight, goalsMet, err := t.Store.ProgressStats(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return
+	}
 	out["exploration"] = st
 
 	// per-task running state + heartbeat (distinct from "LLM configured").
-	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
-	inFlight := 0
-	for _, in := range intents {
-		if in.State == "running" {
-			inFlight++
-		}
-	}
-	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
-	goalsMet := 0
-	for _, g := range goals {
-		if g.State == "met" {
-			goalsMet++
-		}
-	}
 	last := s.engine.LastActivity(t.ID)
 	paused := s.engine.IsPaused(t.ID)
 	activeCalls := s.engine.ActiveLLMCalls(t.ID)
@@ -1276,7 +1284,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		"stalled":                 stalled,
 		"execution_phase":         phase,
 		"approval_paused_workers": s.engine.ApprovalPausedWorkers(t.ID),
-		"goals_total":             len(goals),
+		"goals_total":             st[string(db.KindGoal)],
 		"goals_met":               goalsMet,
 	}
 	writeJSON(w, 200, out)
@@ -2031,7 +2039,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	}
 	metrics, err := s.m.PG().TaskMetrics(tid)
 	if err != nil {
-		writeErr(w, 500, "task metrics unavailable")
+		writeErr(w, 503, "task metrics unavailable")
 		return
 	}
 	dto := s.enrichedTaskDTO(t)
@@ -2375,7 +2383,7 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 	}
 	f, err := s.m.pg.GetFinding(id)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	if f == nil {
@@ -2485,7 +2493,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "findings.zip", now, file)
 	case "csv":
 		setDownload("text/csv; charset=utf-8", "findings-"+stamp+".csv")
-		_, _ = w.Write(report.FindingsCSV(fs))
+		_, _ = w.Write(report.FindingsCSV(fs, q.Get("raw") == "1"))
 	case "json":
 		assets := s.resolveFindingAssets(fs)
 		out := make([]FindingDTO, 0, len(fs))
@@ -3203,6 +3211,9 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	before := int64(atoiDefault(r.URL.Query().Get("before"), 0))
 	limit := atoiDefault(r.URL.Query().Get("limit"), 200)
+	if limit < 1 {
+		limit = 200
+	}
 	if limit > 500 {
 		limit = 500
 	}
@@ -3211,24 +3222,27 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 		rows []*db.DBLog
 		err  error
 	)
-	if before <= 0 {
-		rows, err = s.m.pg.RecentLogs(limit)
+	queryCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if r.URL.Query().Has("after") {
+		after, parseErr := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+		if parseErr != nil || after < 0 || before > 0 {
+			writeErr(w, 400, "invalid history cursor")
+			return
+		}
+		rows, err = s.m.pg.ListLogsAfter(queryCtx, after, limit)
+	} else if before <= 0 {
+		rows, err = s.m.pg.RecentLogs(queryCtx, limit)
 	} else {
-		rows, err = s.m.pg.ListLogsBefore(before, limit)
+		rows, err = s.m.pg.ListLogsBefore(queryCtx, before, limit)
 	}
 	if err != nil {
-		writeErr(w, 500, "db: "+err.Error())
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	items := make([]LogLine, 0, len(rows))
 	for _, r := range rows {
-		items = append(items, LogLine{
-			DBID:  r.ID,
-			TS:    r.CreatedAt.Format(time.RFC3339),
-			Level: r.Level,
-			Tag:   r.Tag,
-			Text:  r.Text,
-		})
+		items = append(items, persistedLogLine(r))
 	}
 	writeJSON(w, 200, map[string]any{"items": items, "has_more": len(rows) == limit})
 }
@@ -3242,6 +3256,21 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
+	lastDBID := int64(0)
+	restarted := false
+	if boot, cursor, ok := strings.Cut(r.Header.Get("Last-Event-ID"), ":"); ok {
+		cursor, dbCursor, _ := strings.Cut(cursor, ":")
+		lastDBID, _ = strconv.ParseInt(dbCursor, 10, 64)
+		lastDBID = max(0, lastDBID)
+		if boot == logSink.bootID {
+			if seq, err := strconv.ParseInt(cursor, 10, 64); err == nil && seq >= 0 {
+				since = seq
+			}
+		} else {
+			since = 0
+			restarted = true
+		}
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
@@ -3249,18 +3278,37 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 
 	ch, unsub := logSink.subscribe()
 	defer unsub()
+	lastSentDBID := lastDBID
+	writeCursor := func(seq int64) {
+		lastSentDBID = max(lastSentDBID, logSink.durableCursor(seq))
+		fmt.Fprintf(w, "id: %s:%d:%d\n", logSink.bootID, seq, lastSentDBID)
+	}
+	sendGap := func() {
+		fmt.Fprintf(w, "event: gap\ndata: %d\n\n", lastSentDBID)
+		flusher.Flush()
+	}
 	send := func(l LogLine) {
 		b, _ := json.Marshal(l)
+		if l.BootID == logSink.bootID {
+			writeCursor(l.Seq)
+		}
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
-	lines, cursor := logSink.recent(since, 1000)
-	for _, l := range lines {
-		send(l)
+	replay := func() {
+		lines, cursor := logSink.recent(since, 0)
+		if restarted || (since > 0 && len(lines) > 0 && lines[0].Seq > since+1) {
+			sendGap()
+		}
+		restarted = false
+		for _, l := range lines {
+			send(l)
+		}
+		if cursor > since {
+			since = cursor
+		}
 	}
-	if cursor > since {
-		since = cursor
-	}
+	replay()
 	flusher.Flush()
 
 	ctx := r.Context()
@@ -3274,12 +3322,25 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			if l.Seq > since+1 {
+				replay()
+			}
 			if l.Seq <= since {
 				continue
 			}
 			since = l.Seq
 			send(l)
 		case <-ping.C:
+			if valid, err := s.validAuth(r); err == nil && !valid {
+				return
+			}
+			if lines, _ := logSink.recent(since, 1); len(lines) != 0 && lines[0].Seq > since {
+				replay()
+			}
+			if since > 0 && logSink.durableCursor(since) > lastSentDBID {
+				writeCursor(since)
+				fmt.Fprint(w, "event: cursor\ndata: {}\n\n")
+			}
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		}
@@ -3321,7 +3382,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 
 	// Subscribe BEFORE replaying history so events in between aren't lost; dedup the
 	// overlap by skipping channel events whose id was already replayed.
-	ch, unsub := s.engine.Broadcaster().Subscribe(t.ID)
+	ch, overflow, unsub := s.engine.Broadcaster().SubscribeWithOverflow(t.ID)
 	defer unsub()
 
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
@@ -3340,21 +3401,26 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// DB is the source of truth). The Broadcaster keeps buffering live events meanwhile;
 	// the id<=since skip below drops any that this replay already covered.
 	const replayBatch = 500
-	for {
-		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
-		if err != nil {
-			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
-			return
+	replay := func() bool {
+		for {
+			items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
+			if err != nil {
+				log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
+				return false
+			}
+			for _, a := range items {
+				sendSSE(a)
+			}
+			if cursor > since {
+				since = cursor
+			}
+			if len(items) < replayBatch {
+				return true
+			}
 		}
-		for _, a := range items {
-			sendSSE(a)
-		}
-		if cursor > since {
-			since = cursor
-		}
-		if len(items) < replayBatch {
-			break
-		}
+	}
+	if !replay() {
+		return
 	}
 	flusher.Flush()
 
@@ -3369,6 +3435,9 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			if overflow.Swap(false) && !replay() {
+				return
+			}
 			if a.ID <= since {
 				continue // already replayed
 			}
@@ -3378,6 +3447,12 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			since = a.ID
 			sendSSE(a)
 		case <-ping.C:
+			if valid, err := s.validAuth(r); err == nil && !valid {
+				return
+			}
+			if overflow.Swap(false) && !replay() {
+				return
+			}
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		}
@@ -3561,6 +3636,7 @@ func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
 // an "@blob sha256:<hash>" pointer — so this is how the UI fetches them whole.
 // Streamed rather than buffered: these are the bodies too large to hold in memory.
 func (s *Server) getTrafficBlob(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, 404, "traffic disabled")
@@ -3728,9 +3804,32 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		OASTEnabled         *bool   `json:"oast_enabled"`
 		OASTServerURL       *string `json:"oast_server_url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	values := make(map[string]string)
+	for _, field := range []struct {
+		key   string
+		value *bool
+	}{
+		{settingTrafficCapture, req.TrafficCapture},
+		{settingAgentTrafficBinding, req.AgentTrafficBinding},
+		{settingLLMRecord, req.LLMRecord},
+		{settingWebSearchOn, req.WebSearchEnabled},
+		{settingConcurrencyOn, req.ConcurrencyEnabled},
+		{settingLLMPoolOn, req.LLMPoolEnabled},
+		{settingLLMPoolBindFallback, req.LLMPoolBindFallback},
+		{settingConstraintsInjectPlanner, req.ConstraintsInjectPlanner},
+		{settingConstraintsInjectWorker, req.ConstraintsInjectWorker},
+		{settingNoaCompaction, req.NoaCompaction},
+		{settingNotifyEnabled, req.NotifyEnabled},
+		{settingIgnoreIntentToolCap, req.IgnoreIntentToolCap},
+		{settingOASTEnabled, req.OASTEnabled},
+	} {
+		if field.value != nil {
+			values[field.key] = strconv.FormatBool(*field.value)
+		}
 	}
 	if req.NotifyHTTPRoute != nil {
 		route := strings.TrimSpace(*req.NotifyHTTPRoute)
@@ -3738,260 +3837,185 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]any{"error": "未知通知 HTTP 路由", "code": "invalid_enum", "field": "notify_http_route"})
 			return
 		}
-		if err := s.m.pg.SetSetting("notify_http_route", route); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.ConstraintsInjectPlanner != nil {
-		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.ConstraintsInjectWorker != nil {
-		if err := s.m.pg.SetBool(settingConstraintsInjectWorker, *req.ConstraintsInjectWorker); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.NoaCompaction != nil {
-		// 每 run 读的解析器,切换即时对之后启动的 run 生效,无需 applyLLM 重建。
-		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	// 推送全局项:投递引擎每轮重新读取,所以即时生效、无需重启。
-	if req.NotifyEnabled != nil {
-		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		values["notify_http_route"] = route
 	}
 	if req.NotifyBaseURL != nil {
-		// 统一裁掉尾部斜杠:回链拼接用的是 fmt.Sprintf("%s/function/..."),
-		// 留着尾部斜杠会产出 "//function/..." 这种双斜杠路径。
 		base := trimTrailingSlash(strings.TrimSpace(*req.NotifyBaseURL))
 		if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 			writeErr(w, 400, "回链地址需以 http:// 或 https:// 开头")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingNotifyPublicBaseURL, base); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		values[settingNotifyPublicBaseURL] = base
 	}
 	if req.NotifyDigestMins != nil {
-		// 下限 1 分钟:更短的周期等于实时推送,那样应该直接把渠道改成 realtime 模式。
 		if *req.NotifyDigestMins < 1 || *req.NotifyDigestMins > 24*60 {
 			writeErr(w, 400, "汇总周期需在 1 到 1440 分钟之间")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingNotifyDigestMinutes, strconv.Itoa(*req.NotifyDigestMins)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		values[settingNotifyDigestMinutes] = strconv.Itoa(*req.NotifyDigestMins)
 	}
 	if req.Workers != nil {
-		if err := s.m.SetWorkers(*req.Workers); err != nil {
-			writeErr(w, 400, err.Error())
+		if *req.Workers <= 0 {
+			writeErr(w, 400, "workers 必须 >0")
 			return
 		}
-		s.engine.OnGlobalBudgetUpdated()
+		values[settingWorkers] = strconv.Itoa(*req.Workers)
 	}
-	budgetChanged := false
-	if req.WorkerMaxTurns != nil {
-		if *req.WorkerMaxTurns < 0 {
-			writeErr(w, 400, "worker_max_turns 不能为负数")
-			return
+	if req.ConcurrencyLimit != nil {
+		limit := *req.ConcurrencyLimit
+		if limit < 1 {
+			limit = defaultConcurrencyLimit
 		}
-		if err := s.m.pg.SetAgentMaxTurns("worker", *req.WorkerMaxTurns); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		budgetChanged = true
+		values[settingConcurrencyLimit] = strconv.Itoa(limit)
 	}
-	if req.WorkerRunSeconds != nil {
-		if *req.WorkerRunSeconds < 0 {
-			writeErr(w, 400, "worker_run_seconds 不能为负数")
-			return
+	limits := make([]db.AgentLimitsUpdate, 0, 2)
+	for _, limit := range []db.AgentLimitsUpdate{
+		{Key: "planner", MaxTurns: req.PlannerMaxTurns, RunSeconds: req.PlannerRunSeconds},
+		{Key: "worker", MaxTurns: req.WorkerMaxTurns, RunSeconds: req.WorkerRunSeconds},
+	} {
+		if limit.MaxTurns == nil && limit.RunSeconds == nil {
+			continue
 		}
-		if err := s.m.pg.SetAgentRunBudget("worker", req.WorkerRunSeconds, nil); err != nil {
-			writeErr(w, 500, err.Error())
-			return
+		for _, field := range []struct {
+			name  string
+			value *int
+		}{{"max_turns", limit.MaxTurns}, {"run_seconds", limit.RunSeconds}} {
+			if field.value != nil && (*field.value < 0 || int64(*field.value) > math.MaxInt32) {
+				writeErr(w, 400, fmt.Sprintf("%s_%s 必须在 0 到 %d 之间", limit.Key, field.name, math.MaxInt32))
+				return
+			}
 		}
-		budgetChanged = true
+		limits = append(limits, limit)
 	}
-	if req.PlannerMaxTurns != nil {
-		if *req.PlannerMaxTurns < 0 {
-			writeErr(w, 400, "planner_max_turns 不能为负数")
-			return
-		}
-		if err := s.m.pg.SetAgentMaxTurns("planner", *req.PlannerMaxTurns); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		budgetChanged = true
-	}
-	if req.PlannerRunSeconds != nil {
-		if *req.PlannerRunSeconds < 0 {
-			writeErr(w, 400, "planner_run_seconds 不能为负数")
-			return
-		}
-		if err := s.m.pg.SetAgentRunBudget("planner", req.PlannerRunSeconds, nil); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		budgetChanged = true
-	}
-	if req.WorkerMaxToolCalls != nil {
-		if err := s.m.SetWorkerMaxToolCalls(*req.WorkerMaxToolCalls); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		budgetChanged = true
-	}
-	if req.WorkerTokenBudget != nil {
-		if err := s.m.SetWorkerTokenBudget(*req.WorkerTokenBudget); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		budgetChanged = true
-	}
-	if req.TaskTokenBudget != nil {
-		if err := s.m.SetTaskTokenBudget(*req.TaskTokenBudget); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		budgetChanged = true
-	}
-	if req.GoalsMaxTurns != nil {
-		if err := s.m.SetGoalsMaxTurns(*req.GoalsMaxTurns); err != nil {
-			writeErr(w, 400, err.Error())
-			return
+	for _, field := range []struct {
+		key   string
+		value *int
+	}{{settingWorkerMaxToolCalls, req.WorkerMaxToolCalls}, {settingGoalsMaxTurns, req.GoalsMaxTurns}} {
+		if field.value != nil {
+			if *field.value < 0 {
+				writeErr(w, 400, field.key+" 不能为负数")
+				return
+			}
+			values[field.key] = strconv.Itoa(*field.value)
 		}
 	}
-	if req.IgnoreIntentToolCap != nil {
-		if err := s.m.SetIgnoreIntentToolCap(*req.IgnoreIntentToolCap); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		budgetChanged = true
-	}
-	if req.OASTEnabled != nil {
-		if err := s.m.SetOASTEnabled(*req.OASTEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
+	for _, field := range []struct {
+		key   string
+		value *int64
+	}{{settingWorkerTokenBudget, req.WorkerTokenBudget}, {settingTaskTokenBudget, req.TaskTokenBudget}} {
+		if field.value != nil {
+			if *field.value < 0 {
+				writeErr(w, 400, field.key+" 不能为负数")
+				return
+			}
+			values[field.key] = strconv.FormatInt(*field.value, 10)
 		}
 	}
 	if req.OASTServerURL != nil {
-		if err := s.m.SetOASTServerURL(*req.OASTServerURL); err != nil {
-			writeErr(w, 400, err.Error())
+		address := strings.TrimSpace(*req.OASTServerURL)
+		if address != "" && !strings.HasPrefix(address, "http://") && !strings.HasPrefix(address, "https://") {
+			writeErr(w, 400, "oast_server_url 需以 http:// 或 https:// 开头")
 			return
 		}
-	}
-	if budgetChanged {
-		s.invalidateTaskAgents()
-		s.engine.OnGlobalBudgetUpdated()
-	}
-	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
-		// 部分 PUT:未给的字段用当前值兜底,避免只改一个把另一个重置。
-		curOn, curLimit := s.m.ConcurrencyLimit()
-		if curLimit == 0 {
-			curLimit = defaultConcurrencyLimit
-		}
-		on, limit := curOn, curLimit
-		if req.ConcurrencyEnabled != nil {
-			on = *req.ConcurrencyEnabled
-		}
-		if req.ConcurrencyLimit != nil {
-			limit = *req.ConcurrencyLimit
-		}
-		if err := s.m.SetConcurrency(on, limit); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		// 立即协调一次:关闭时放行全部排队,调高上限时补位启动,不必等下一个 tick。
-		s.background(s.reconcileConcurrency)
-	}
-	if req.PythonInterp != nil {
-		if err := s.m.pg.SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.LLMRecord != nil {
-		// 录制器每次调用读取该标志，切换即时生效，无需 applyLLM 重建。
-		if err := s.m.SetLLMRecordEnabled(*req.LLMRecord); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	changed := false
-	if req.LLMPoolEnabled != nil {
-		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true // the provider chain itself changes shape → rebuild
-	}
-	if req.LLMPoolBindFallback != nil {
-		if err := s.m.SetLLMPoolBindFallback(*req.LLMPoolBindFallback); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true
-	}
-	if req.LLMPoolEnabled != nil || req.LLMPoolBindFallback != nil {
-		// Pinned tasks' planner/worker and per-profile chat agents hold providers
-		// built under the OLD switch state — drop them so they pick up the new one.
-		s.invalidateProfileAgents()
-	}
-	if req.AgentTrafficBinding != nil {
-		if err := s.m.pg.SetBool(settingAgentTrafficBinding, *req.AgentTrafficBinding); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.TrafficCapture != nil {
-		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true
+		values[settingOASTServerURL] = address
 	}
 	if req.GlobalProxy != nil {
-		// Validation failure (bad scheme/host) is a client error, not a 500.
-		if err := s.m.SetGlobalProxy(*req.GlobalProxy); err != nil {
-			writeErr(w, 400, err.Error())
+		proxy := strings.TrimSpace(*req.GlobalProxy)
+		if proxy != "" {
+			if _, err := traffic.ValidateProxyURL(proxy); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
+		values[settingGlobalProxy] = proxy
+	}
+	if req.PythonInterp != nil {
+		values[settingPythonInterp] = strings.TrimSpace(*req.PythonInterp)
+	}
+	if req.WebSearchBackend != nil {
+		backend := strings.TrimSpace(*req.WebSearchBackend)
+		if backend == "" {
+			backend = defaultWebSearchBackend
+		}
+		values[settingWebSearchBackend] = backend
+	}
+	if req.BraveKey != nil {
+		values[settingBraveKey] = *req.BraveKey
+	}
+	if req.TavilyKey != nil {
+		values[settingTavilyKey] = *req.TavilyKey
+	}
+	if req.WebSearchProxy != nil {
+		values[settingWebSearchProxy] = strings.TrimSpace(*req.WebSearchProxy)
+	}
+
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	if err := s.m.pg.SetSettingsAndAgentLimits(values, limits); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+
+	s.m.mu.Lock()
+	if req.TrafficCapture != nil {
+		s.m.trafficOn = *req.TrafficCapture
+	}
+	if req.LLMRecord != nil {
+		s.m.llmRecOn = *req.LLMRecord
+	}
+	if req.GlobalProxy != nil {
+		s.m.globalProxy = values[settingGlobalProxy]
+	}
+	if req.WebSearchEnabled != nil {
+		s.m.webSearchOn = *req.WebSearchEnabled
+	}
+	if req.WebSearchBackend != nil {
+		s.m.webSearchBackend = values[settingWebSearchBackend]
+	}
+	if req.BraveKey != nil {
+		s.m.braveKey = *req.BraveKey
+	}
+	if req.TavilyKey != nil {
+		s.m.tavilyKey = *req.TavilyKey
+	}
+	if req.WebSearchProxy != nil {
+		s.m.webSearchProxy = values[settingWebSearchProxy]
+	}
+	s.m.mu.Unlock()
+
+	if req.GlobalProxy != nil && s.m.traffic != nil {
+		if err := s.m.traffic.SetUpstreamProxy(values[settingGlobalProxy]); err != nil {
+			writeErr(w, 500, "设置已保存，流量代理更新失败："+err.Error())
 			return
 		}
-		changed = true // capture-off egress is baked into agents at build time → rebuild
 	}
-	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
-		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
-		on, backend, _, _, _ := s.m.WebSearch()
-		if req.WebSearchEnabled != nil {
-			on = *req.WebSearchEnabled
-		}
-		if req.WebSearchBackend != nil {
-			backend = *req.WebSearchBackend
-		}
-		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true
+	if req.TrafficCapture != nil || req.GlobalProxy != nil {
+		s.m.syncBrowserMCPProxy()
 	}
-	if changed {
-		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
+	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
+		s.background(s.reconcileConcurrency)
+	}
+	budgetChanged := len(limits) != 0 || req.WorkerMaxToolCalls != nil || req.WorkerTokenBudget != nil ||
+		req.TaskTokenBudget != nil || req.IgnoreIntentToolCap != nil
+	if budgetChanged {
+		s.invalidateTaskAgents()
+	}
+	if budgetChanged || req.Workers != nil {
+		s.engine.OnGlobalBudgetUpdated()
+	}
+	poolChanged := req.LLMPoolEnabled != nil || req.LLMPoolBindFallback != nil
+	if poolChanged {
+		s.invalidateProfileAgents()
+	}
+	webSearchChanged := req.WebSearchEnabled != nil || req.WebSearchBackend != nil ||
+		req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil
+	if poolChanged || req.TrafficCapture != nil || req.GlobalProxy != nil || webSearchChanged {
 		s.cfgMu.Lock()
 		cfg, on := s.llmCfg, s.llmOn
 		s.cfgMu.Unlock()
 		if on {
 			if err := s.applyLLM(cfg); err != nil {
-				writeErr(w, 500, err.Error())
+				writeErr(w, 500, "设置已保存，运行时配置更新失败："+err.Error())
 				return
 			}
 		}

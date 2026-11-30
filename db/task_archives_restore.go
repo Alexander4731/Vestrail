@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Alexander4731/Vestrail/selfupdate"
 )
 
 // CompleteTaskArchive performs the hot-store compaction only after the external
@@ -21,7 +24,14 @@ func (d *DB) CompleteTaskArchive(
 	archivePath, sha256 string,
 	originalSize, compressedSize int64,
 ) error {
-	if snapshot == nil || snapshot.FormatVersion != TaskArchiveFormatVersion {
+	return d.CompleteTaskArchivePrepared(context.Background(), archiveID, snapshot, archivePath, sha256, originalSize, compressedSize, nil)
+}
+
+func (d *DB) CompleteTaskArchivePrepared(
+	ctx context.Context, archiveID int64, snapshot *TaskArchiveSnapshot,
+	archivePath, sha256 string, originalSize, compressedSize int64, prepareTraffic func([]string) error,
+) error {
+	if snapshot == nil || (snapshot.FormatVersion != TaskArchiveFormatVersion && snapshot.FormatVersion != TaskArchiveStreamingVersion) {
 		return ErrTaskArchiveFormatMismatch
 	}
 	if err := ValidateArchiveExecutions(snapshot); err != nil {
@@ -29,6 +39,11 @@ func (d *DB) CompleteTaskArchive(
 	}
 	if err := validateArchiveAssessments(snapshot); err != nil {
 		return err
+	}
+	if snapshot.FormatVersion == TaskArchiveStreamingVersion {
+		if _, valid := selfupdate.CompareVersions(snapshot.MinimumAppVersion, snapshot.MinimumAppVersion); !valid {
+			return errors.New("archive v6 requires a versioned build")
+		}
 	}
 	countsRaw, err := json.Marshal(snapshot.DataCounts)
 	if err != nil {
@@ -38,7 +53,7 @@ func (d *DB) CompleteTaskArchive(
 	if err != nil {
 		return err
 	}
-	tx, err := d.Begin()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -72,6 +87,15 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	}
 	if err := lockArchiveExecutions(tx, snapshot); err != nil {
 		return err
+	}
+	if prepareTraffic != nil {
+		hosts, err := hostsForTaskDeletion(tx, taskID, expID)
+		if err != nil {
+			return err
+		}
+		if err := prepareTraffic(hosts); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(taskID, 10)); err != nil {
 		return err
@@ -146,14 +170,39 @@ WHERE id=$1`, archiveID, ArchiveReady, archivePath, sha256, originalSize, compre
 		string(countsRaw), string(statsRaw), snapshot.FormatVersion); err != nil {
 		return err
 	}
+	if snapshot.FormatVersion == TaskArchiveStreamingVersion {
+		if err := recordArchiveRollbackFloor(tx, snapshot.MinimumAppVersion); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+func recordArchiveRollbackFloor(tx *sql.Tx, version string) error {
+	var floor string
+	err := tx.QueryRow("SELECT value FROM settings WHERE key=$1 FOR UPDATE", selfupdate.RollbackFloorSetting).Scan(&floor)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if floor != "" {
+		order, valid := selfupdate.CompareVersions(version, floor)
+		if !valid {
+			return errors.New("invalid archive rollback floor")
+		}
+		if order <= 0 {
+			return nil
+		}
+	}
+	_, err = tx.Exec(`INSERT INTO settings(key,value) VALUES($1,$2)
+ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()`, selfupdate.RollbackFloorSetting, version)
+	return err
 }
 
 // RestoreTaskArchive restores PostgreSQL rows from a verified manifest. It is
 // idempotent for accounting/traffic retry scenarios and returns non-fatal
 // warnings for global objects that intentionally are not recreated.
 func (d *DB) RestoreTaskArchive(archiveID int64, snapshot *TaskArchiveSnapshot, remainingTimeoutSeconds int64) ([]string, error) {
-	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds, nil)
+	return d.RestoreTaskArchiveContext(context.Background(), archiveID, snapshot, remainingTimeoutSeconds, nil)
 }
 
 // RestoreTaskArchiveWithLLMRecords restores a v2 package whose heavyweight LLM
@@ -167,15 +216,20 @@ func (d *DB) RestoreTaskArchiveWithLLMRecords(
 	if llmRecords == nil {
 		return nil, errors.New("nil streamed LLM record reader")
 	}
-	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds, llmRecords)
+	return d.RestoreTaskArchiveContext(context.Background(), archiveID, snapshot, remainingTimeoutSeconds, llmRecords)
 }
 
-func (d *DB) restoreTaskArchive(
+func (d *DB) RestoreTaskArchiveContext(
+	ctx context.Context,
 	archiveID int64,
 	snapshot *TaskArchiveSnapshot,
 	remainingTimeoutSeconds int64,
 	llmRecords io.Reader,
 ) ([]string, error) {
+	return d.RestoreTaskArchiveStreams(ctx, archiveID, snapshot, remainingTimeoutSeconds, map[string]io.Reader{"llm_records": llmRecords})
+}
+
+func (d *DB) RestoreTaskArchiveStreams(ctx context.Context, archiveID int64, snapshot *TaskArchiveSnapshot, remainingTimeoutSeconds int64, streams map[string]io.Reader) ([]string, error) {
 	if snapshot == nil || !IsTaskArchiveFormatSupported(snapshot.FormatVersion) {
 		return nil, ErrTaskArchiveFormatMismatch
 	}
@@ -185,16 +239,12 @@ func (d *DB) restoreTaskArchive(
 	if err := validateArchiveAssessments(snapshot); err != nil {
 		return nil, err
 	}
-	streamedLLMRecords := snapshot.StreamedTables["llm_records"]
-	if (len(snapshot.StreamedTables) > 0 && snapshot.FormatVersion < 2) ||
-		len(snapshot.StreamedTables) > 1 ||
-		(len(snapshot.StreamedTables) == 1 && streamedLLMRecords != TaskArchiveLLMRecordsPath) {
-		return nil, fmt.Errorf("%w: unsupported streamed table metadata", ErrTaskArchiveFormatMismatch)
+	for table, path := range snapshot.StreamedTables {
+		if path == "" || path != TaskArchiveStreamPath(snapshot.FormatVersion, table) || streams[table] == nil {
+			return nil, fmt.Errorf("%w: archive stream %s is invalid or missing", ErrTaskArchiveFormatMismatch, table)
+		}
 	}
-	if streamedLLMRecords != "" && llmRecords == nil {
-		return nil, fmt.Errorf("%w: streamed LLM records are missing", ErrTaskArchiveFormatMismatch)
-	}
-	tx, err := d.Begin()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -258,10 +308,27 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if err != nil {
 		return nil, err
 	}
+	insertTable := func(table string) error {
+		if snapshot.StreamedTables[table] == "" {
+			return insertArchiveRows(tx, table, remappedTables[table])
+		}
+		var transform func(json.RawMessage) (json.RawMessage, error)
+		if table == "exploration_nodes" {
+			transform = func(batch json.RawMessage) (json.RawMessage, error) {
+				remapped, err := remapArchiveAssetReferences(map[string]json.RawMessage{table: batch}, assetMap)
+				return remapped[table], err
+			}
+		}
+		count, err := insertArchiveJSONSequenceRows(tx, table, streams[table], transform)
+		if err == nil && count != snapshot.DataCounts[table] {
+			return fmt.Errorf("archive row count %d does not match manifest %d", count, snapshot.DataCounts[table])
+		}
+		return err
+	}
 	// Insert graph rows in foreign-key order. The archived stub has no graph rows,
 	// so an ID conflict signals external corruption and must stop the restore.
 	for _, table := range []string{"exploration_nodes", "intent_run_receipts", "goal_assessments", "coverage_plans", "coverage_checks", "coverage_attempts", "exploration_edges", "exploration_anchors", "task_constraints", "activity"} {
-		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+		if err := insertTable(table); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
@@ -271,7 +338,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		warnings = append(warnings, warning...)
 	}
 	for _, table := range []string{"side_question_sessions", "side_question_requests"} {
-		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+		if err := insertTable(table); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
@@ -293,15 +360,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if err := restoreFindingTrafficTx(tx, snapshot); err != nil {
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
 	}
-	if streamedLLMRecords != "" {
-		count, err := insertArchiveJSONSequenceRows(tx, "llm_records", llmRecords)
-		if err != nil {
-			return nil, fmt.Errorf("restore llm_records: %w", err)
-		}
-		if expected := snapshot.DataCounts["llm_records"]; count != expected {
-			return nil, fmt.Errorf("restore llm_records: row count %d does not match manifest %d", count, expected)
-		}
-	} else if err := insertArchiveRows(tx, "llm_records", remappedTables["llm_records"]); err != nil {
+	if err := insertTable("llm_records"); err != nil {
 		return nil, fmt.Errorf("restore llm_records: %w", err)
 	}
 	for _, table := range []string{"llm_usage", "skill_usage", "tool_usage"} {
@@ -391,6 +450,53 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 }
 
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('[') {
+		return fmt.Errorf("invalid archived %s rows", table)
+	}
+	batch := make([]json.RawMessage, 0, 500)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		encoded, err := json.Marshal(batch)
+		if err != nil {
+			return err
+		}
+		if err := insertArchiveRowBatch(tx, table, encoded); err != nil {
+			return err
+		}
+		clear(batch)
+		batch = batch[:0]
+		return nil
+	}
+	for decoder.More() {
+		var row json.RawMessage
+		if err := decoder.Decode(&row); err != nil {
+			return err
+		}
+		batch = append(batch, row)
+		if len(batch) == cap(batch) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	if end, err := decoder.Token(); err != nil || end != json.Delim(']') {
+		return fmt.Errorf("unterminated archived %s rows", table)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("unexpected data after archived %s rows", table)
+	}
+	return flush()
+}
+
+func insertArchiveRowBatch(tx *sql.Tx, table string, raw json.RawMessage) error {
 	if table == "finding_retests" && len(raw) > 0 {
 		rows, err := decodeArchiveRows(raw)
 		if err != nil {
@@ -469,23 +575,38 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	if !allowed[table] {
 		return fmt.Errorf("archive restore table %q is not allowed", table)
 	}
-	if rawRowCount(raw) == 0 {
-		return nil
-	}
 	_, err := tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(raw))
 	return err
 }
 
-func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (int64, error) {
-	if table != "llm_records" {
+func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader, transforms ...func(json.RawMessage) (json.RawMessage, error)) (int64, error) {
+	if TaskArchiveStreamPath(TaskArchiveStreamingVersion, table) == "" {
 		return 0, fmt.Errorf("archive streamed restore table %q is not allowed", table)
 	}
-	statement, err := tx.Prepare(`INSERT INTO llm_records SELECT * FROM json_populate_record(NULL::llm_records,$1::json)`)
-	if err != nil {
-		return 0, err
-	}
-	defer statement.Close()
 	decoder := json.NewDecoder(reader)
+	batch := make([]json.RawMessage, 0, 500)
+	var batchBytes int
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		raw, err := json.Marshal(batch)
+		if err != nil {
+			return err
+		}
+		for _, transform := range transforms {
+			if transform != nil {
+				raw, err = transform(raw)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		clear(batch)
+		batch = batch[:0]
+		batchBytes = 0
+		return insertArchiveRowBatch(tx, table, raw)
+	}
 	var count int64
 	for {
 		var raw json.RawMessage
@@ -498,12 +619,16 @@ func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			return 0, errors.New("streamed archive row must be a JSON object")
 		}
-		if _, err := statement.Exec(string(trimmed)); err != nil {
-			return 0, err
-		}
+		batch = append(batch, trimmed)
+		batchBytes += len(trimmed)
 		count++
+		if len(batch) == cap(batch) || batchBytes >= 4<<20 {
+			if err := flush(); err != nil {
+				return 0, err
+			}
+		}
 	}
-	return count, nil
+	return count, flush()
 }
 
 func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[int64]int64, []string, error) {
@@ -831,7 +956,11 @@ func nilIfEmptyString(value string) any {
 // CompleteTaskArchiveRestore removes compact metadata after every external
 // component has been verified and the package has been consumed.
 func (d *DB) CompleteTaskArchiveRestore(archiveID int64) error {
-	res, err := d.Exec(`DELETE FROM task_archives archive USING tasks task
+	return d.CompleteTaskArchiveRestoreContext(context.Background(), archiveID)
+}
+
+func (d *DB) CompleteTaskArchiveRestoreContext(ctx context.Context, archiveID int64) error {
+	res, err := d.ExecContext(ctx, `DELETE FROM task_archives archive USING tasks task
 WHERE archive.id=$1 AND archive.task_id=task.id AND task.deleted_at IS NULL AND task.archived_at IS NULL`, archiveID)
 	if err != nil {
 		return err

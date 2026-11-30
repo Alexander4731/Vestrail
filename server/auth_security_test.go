@@ -107,6 +107,28 @@ func TestRebrandSessionCompatibility(t *testing.T) {
 	}
 }
 
+func TestLogoutRevokesOnlyCurrentSession(t *testing.T) {
+	s := &Server{jwtKey: []byte(strings.Repeat("k", 32))}
+	first, err := signJWT(s.jwtKey, "epoch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := signJWT(s.jwtKey, "epoch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second || !s.validSession(first, "epoch") || !s.validSession(second, "epoch") {
+		t.Fatal("expected two distinct valid sessions")
+	}
+	r := httptest.NewRequest(http.MethodPost, "https://example.com/api/auth/logout", nil)
+	r.AddCookie(&http.Cookie{Name: authCookieName, Value: first})
+	w := httptest.NewRecorder()
+	s.authLogout(w, r)
+	if w.Code != http.StatusOK || s.validSession(first, "epoch") || !s.validSession(second, "epoch") {
+		t.Fatal("logout must revoke only the current session")
+	}
+}
+
 func TestAuthRejectsQueryTokenAndCrossSiteWrite(t *testing.T) {
 	r := httptest.NewRequest("GET", "http://example.com/api/events?token=long-secret", nil)
 	if extractToken(r) != "" {

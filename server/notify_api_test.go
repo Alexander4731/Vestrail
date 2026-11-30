@@ -624,6 +624,21 @@ func TestNotifyDeliveriesHistoryAndRetry(t *testing.T) {
 	}
 }
 
+func TestPutSettingsRejectsInvalidMixedPatchBeforeDatabaseAccess(t *testing.T) {
+	s := &Server{}
+	for _, patch := range []string{
+		`{"notify_public_base_url":"https://new.example.com","notify_digest_interval_min":0}`,
+		`{"notify_public_base_url":"https://new.example.com","llm_record":true,"worker_run_seconds":-1}`,
+		`{"notify_public_base_url":"https://new.example.com","global_proxy":"not-a-proxy"}`,
+	} {
+		w := httptest.NewRecorder()
+		s.putSettings(w, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(patch)))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("invalid patch returned %d: %s", w.Code, w.Body)
+		}
+	}
+}
+
 func TestNotifyMetaAndSettingsRoundTrip(t *testing.T) {
 	f := newNotifyFixture(t)
 	r := f.request("GET", "/api/notify/meta", "")
@@ -664,6 +679,23 @@ func TestNotifyMetaAndSettingsRoundTrip(t *testing.T) {
 	}
 	if payload["notify_digest_interval_min"] != 15 {
 		t.Fatalf("汇总周期未生效: %v", payload["notify_digest_interval_min"])
+	}
+
+	// Invalid fields must not persist valid fields or change in-memory state.
+	for _, patch := range []string{
+		`{"notify_public_base_url":"https://new.example.com","notify_digest_interval_min":0}`,
+		`{"notify_public_base_url":"https://new.example.com","llm_record":true,"worker_run_seconds":-1}`,
+		`{"notify_public_base_url":"https://new.example.com","global_proxy":"not-a-proxy"}`,
+	} {
+		wasRecording := f.s.m.LLMRecordEnabled()
+		r := f.request("PUT", "/api/settings", patch)
+		if r.Code != http.StatusBadRequest {
+			t.Fatalf("invalid patch returned %d: %s", r.Code, r.Body)
+		}
+		saved, _, err := f.pg.GetSetting(settingNotifyPublicBaseURL)
+		if err != nil || saved != "https://vestrail.example.com" || f.s.m.LLMRecordEnabled() != wasRecording {
+			t.Fatalf("failed validation changed settings: saved=%q err=%v", saved, err)
+		}
 	}
 
 	// 非法值应被拒。

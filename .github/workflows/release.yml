@@ -27,12 +27,12 @@ jobs:
           - { goos: darwin, goarch: amd64 }
           - { goos: darwin, goarch: arm64 }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: web-dist
           path: server/webui/dist
@@ -42,6 +42,7 @@ jobs:
           VESTRAIL_TARGET_ARCH: ${{ matrix.goarch }}
           VESTRAIL_BUILD_VERSION: ${{ github.ref_name }}
           VESTRAIL_UPDATE_REPO: ${{ github.repository }}
+          VESTRAIL_RELEASE_PUBLIC_KEY: ${{ vars.VESTRAIL_RELEASE_PUBLIC_KEY }}
           VESTRAIL_SKIP_FRONTEND: "1"
           VESTRAIL_SKIP_NPM_CI: "1"
           # UPX 自解压 ELF 在部分 Linux 内核、虚拟化和安全策略下会崩溃。
@@ -54,13 +55,20 @@ jobs:
       - name: Smoke test Linux amd64 binary
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: dist/vestrail-linux-amd64/vestrail -h
-      - uses: actions/upload-artifact@v4
+      - name: Scan packaged application
+        env:
+          GOTOOLCHAIN: local
+          BUILD_TARGET: ${{ matrix.goos }}-${{ matrix.goarch }}
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          "$(go env GOPATH)/bin/govulncheck" -mode=binary "dist/vestrail-$BUILD_TARGET/vestrail"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
           path: "dist/*.zip"
       # Linux 生二进制单独上传，供 docker job 复用（免在镜像里重编前端+Go）
       - if: matrix.goos == 'linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bin-linux-${{ matrix.goarch }}
           path: dist/vestrail-linux-${{ matrix.goarch }}/vestrail
@@ -72,12 +80,12 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: web-dist
           path: server/webui/dist
@@ -85,6 +93,8 @@ jobs:
         shell: pwsh
         env:
           VESTRAIL_BUILD_VERSION: ${{ github.ref_name }}
+          VESTRAIL_UPDATE_REPO: ${{ github.repository }}
+          VESTRAIL_RELEASE_PUBLIC_KEY: ${{ vars.VESTRAIL_RELEASE_PUBLIC_KEY }}
         run: |
           ./packaging/windows/release.ps1 -Version $env:VESTRAIL_BUILD_VERSION -WorkDirectory "$env:RUNNER_TEMP/portable-build" -OutputDirectory "$env:GITHUB_WORKSPACE/dist"
       - name: Smoke test the packaged release in a clean Unicode path
@@ -100,13 +110,27 @@ jobs:
           if ($result.health.version -ne $env:VESTRAIL_BUILD_VERSION.TrimStart('v')) { throw 'The package contains the wrong application version.' }
           if ($result.health.service -ne 'vestrail') { throw 'The package contains the wrong application.' }
           if ($result.browser.title -notlike 'Vestrail*') { throw 'The package contains an outdated frontend.' }
-      - uses: actions/upload-artifact@v4
+      - name: Scan packaged application and launcher
+        shell: pwsh
+        env:
+          GOTOOLCHAIN: local
+          VESTRAIL_BUILD_VERSION: ${{ github.ref_name }}
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          if ($LASTEXITCODE -ne 0) { throw 'Installing govulncheck failed.' }
+          $scanner = Join-Path (go env GOPATH) 'bin/govulncheck.exe'
+          $name = "vestrail-$($env:VESTRAIL_BUILD_VERSION.TrimStart('v'))-windows-amd64"
+          foreach ($binary in @('vestrail.exe', 'vestrail-launcher.exe')) {
+            & $scanner -mode=binary "dist/$name/$binary"
+            if ($LASTEXITCODE -ne 0) { throw "The vulnerability scan for $binary failed." }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: windows-portable-smoke
           path: ${{ runner.temp }}/portable-smoke
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pkg-windows-amd64
           path: dist/*.zip
@@ -117,9 +141,13 @@ jobs:
   release:
     needs: [checks, binaries, windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: pkg-*
           merge-multiple: true
@@ -127,13 +155,64 @@ jobs:
       - name: Generate checksums
         working-directory: dist
         run: sha256sum *.zip > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - name: Sign release checksums when a release key is configured
+        id: signature
+        shell: bash
+        working-directory: dist
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_PUBLIC_KEY: ${{ vars.VESTRAIL_RELEASE_PUBLIC_KEY }}
+          RELEASE_PRIVATE_KEY: ${{ secrets.VESTRAIL_RELEASE_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$RELEASE_PUBLIC_KEY" && -z "$RELEASE_PRIVATE_KEY" ]]; then
+            exit 0
+          fi
+          if [[ -z "$RELEASE_PUBLIC_KEY" || -z "$RELEASE_PRIVATE_KEY" ]]; then
+            echo "::error::Configure both release signing keys"
+            exit 1
+          fi
+          umask 077
+          key_file="$(mktemp)"
+          manifest_file="$(mktemp)"
+          trap 'rm -f -- "$key_file" "$manifest_file"' EXIT
+          printf '%s\n' "$RELEASE_PRIVATE_KEY" > "$key_file"
+          public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 -w 0)"
+          if [[ "$public_key" != "$RELEASE_PUBLIC_KEY" ]]; then
+            echo "::error::Release signing public and private keys do not match"
+            exit 1
+          fi
+          python3 - <<'PY' >> SHA256SUMS
+          import hashlib
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+
+          for path in sorted(Path(".").glob("*.zip")):
+              executable = "vestrail.exe" if "-windows-" in path.name else "vestrail"
+              with ZipFile(path) as archive:
+                  entries = [entry for entry in archive.infolist()
+                             if not entry.is_dir() and PurePosixPath(entry.filename).name == executable]
+                  if len(entries) != 1:
+                      raise SystemExit(f"{path} must contain exactly one {executable}")
+                  with archive.open(entries[0]) as binary:
+                      print(f"# vestrail-binary {hashlib.file_digest(binary, 'sha256').hexdigest()}  {path.name}")
+          PY
+          printf 'vestrail-release-v1\n%s\n%s\n' "$GITHUB_REPOSITORY" "$RELEASE_TAG" > "$manifest_file"
+          cat SHA256SUMS >> "$manifest_file"
+          openssl pkeyutl -sign -rawin -inkey "$key_file" -in "$manifest_file" | base64 -w 0 > SHA256SUMS.sig
+          echo 'path=dist/SHA256SUMS.sig' >> "$GITHUB_OUTPUT"
+      - name: Attest release packages
+        if: github.event.repository.visibility == 'public' || vars.VESTRAIL_PUBLISH_ATTESTATIONS == 'true'
+        uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
+        with:
+          subject-path: dist/*.zip
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           body_path: RELEASE_NOTES.md
           fail_on_unmatched_files: true
           files: |
             dist/*.zip
             dist/SHA256SUMS
+            ${{ steps.signature.outputs.path }}
           generate_release_notes: true
           draft: false
           prerelease: false
@@ -147,29 +226,29 @@ jobs:
     needs: binaries
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4 # 取 Dockerfile 与 skills/
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 # 取 Dockerfile 与 skills/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: bin-linux-amd64
           path: dist/amd64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: bin-linux-arm64
           path: dist/arm64
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
+      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         id: meta
         with:
           images: ${{ vars.DOCKER_IMAGE }}
           tags: |
             type=ref,event=tag
             type=raw,value=latest
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64

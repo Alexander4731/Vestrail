@@ -66,7 +66,7 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 	name = asset.Name
 
 	prog(PhaseDownload, 0, "获取校验和清单…")
-	sums, err := fetchSums(ctx, c, rel)
+	sums, proof, err := fetchSums(ctx, c, rel)
 	if err != nil {
 		return err
 	}
@@ -78,11 +78,7 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 	// 临时文件全部落在目标目录里，保证最后的 rename 是同一文件系统内的原子操作
 	// （跨设备 rename 会失败，而 /tmp 常常是独立挂载点）。
 	zipPath := p.New + ".zip.part"
-	binPath := p.New + ".part"
-	defer func() {
-		_ = os.Remove(zipPath)
-		_ = os.Remove(binPath)
-	}()
+	defer os.Remove(zipPath)
 
 	prog(PhaseDownload, 0, fmt.Sprintf("下载 %s（%s）…", name, humanSize(asset.Size)))
 	got, err := download(ctx, c, asset, zipPath, prog)
@@ -95,31 +91,56 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 		return fmt.Errorf("SHA256 不匹配：期望 %s，实际 %s（下载损坏或被篡改）", short(want), short(got))
 	}
 
+	if proof != nil {
+		proof.Archive = name
+	}
+	return stageVerifiedArchive(p, zipPath, currentVersion, rel.TagName, proof, prog)
+}
+
+func stageVerifiedArchive(p Paths, zipPath, currentVersion, tag string, proof *signedRelease, prog Progress) error {
+	if _, err := os.Stat(p.New); err == nil {
+		return fmt.Errorf("已有待安装的升级包")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	binPath := p.New + ".part"
+	defer os.Remove(binPath)
 	prog(PhaseExtract, -1, "解压并冒烟测试…")
 	if err := extractBinary(zipPath, binPath); err != nil {
 		return err
 	}
-	if err := smokeTest(binPath); err != nil {
-		return fmt.Errorf("新版本无法在当前系统上运行: %w", err)
-	}
-
 	// 暂存件自己的 sha256 单独存一份：下次启动换装前还要再校验一次，
 	// 防止暂存后到重启前这段时间里文件被改动或写坏。
 	binSum, err := fileSHA256(binPath)
 	if err != nil {
 		return fmt.Errorf("计算新二进制校验和: %w", err)
 	}
+	if proof != nil {
+		if err := proof.verifyBinary(binSum); err != nil {
+			return err
+		}
+	}
+	if err := smokeTest(binPath); err != nil {
+		return fmt.Errorf("新版本无法在当前系统上运行: %w", err)
+	}
 	if err := os.WriteFile(p.Sum, []byte(binSum), 0o644); err != nil {
 		return fmt.Errorf("写入校验和: %w", err)
 	}
+	if proof != nil {
+		if err := storeStagedSignature(p, proof); err != nil {
+			_ = os.Remove(p.Sum)
+			return err
+		}
+	}
 	if err := os.Rename(binPath, p.New); err != nil {
 		_ = os.Remove(p.Sum)
+		_ = os.Remove(p.New + ".release.json")
 		return fmt.Errorf("暂存新版本: %w", err)
 	}
 
 	if err := writeMarker(p.Marker, marker{
 		From:     currentVersion,
-		To:       strings.TrimPrefix(rel.TagName, "v"),
+		To:       strings.TrimPrefix(tag, "v"),
 		StagedAt: time.Now().Unix(),
 	}); err != nil {
 		// 标记只影响自动回滚能力，暂存件本身已就位，不因此中断升级。
@@ -131,26 +152,27 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 }
 
 // fetchSums 下载并解析 SHA256SUMS，返回 文件名 → 十六进制摘要。
-func fetchSums(ctx context.Context, c *http.Client, rel *Release) (map[string]string, error) {
-	asset, ok := rel.FindAsset(sumsAsset)
-	if !ok {
-		return nil, fmt.Errorf("该 Release 没有 %s，无法校验完整性，拒绝升级", sumsAsset)
-	}
-	body, err := get(ctx, c, asset.downloadURL())
+func fetchSums(ctx context.Context, c *http.Client, rel *Release) (map[string]string, *signedRelease, error) {
+	raw, err := readReleaseAsset(ctx, c, rel, sumsAsset, maxReleaseManifestBytes)
 	if err != nil {
-		return nil, fmt.Errorf("下载 %s: %w", sumsAsset, err)
+		return nil, nil, err
 	}
-	defer body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("读取 %s: %w", sumsAsset, err)
+	var proof *signedRelease
+	if ReleasePublicKey != "" {
+		signature, err := readReleaseAsset(ctx, c, rel, signatureAsset, 256)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := verifyReleaseSignature(Repo, rel.TagName, raw, signature); err != nil {
+			return nil, nil, err
+		}
+		proof = &signedRelease{Tag: rel.TagName, Manifest: raw, Signature: signature}
 	}
 	out := parseSums(string(raw))
 	if len(out) == 0 {
-		return nil, fmt.Errorf("%s 内容为空或格式无法识别", sumsAsset)
+		return nil, nil, fmt.Errorf("%s 内容为空或格式无法识别", sumsAsset)
 	}
-	return out, nil
+	return out, proof, nil
 }
 
 // parseSums 解析 sha256sum 风格的清单，返回 文件名 → 十六进制摘要。

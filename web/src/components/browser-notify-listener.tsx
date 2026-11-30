@@ -89,29 +89,42 @@ export function BrowserNotifyListener() {
     }
 
     let stopped = false;
+    let inFlight = false;
+    let pendingResync = false;
     let timer: number | undefined;
 
     const poll = async () => {
       if (stopped) return;
+      if (inFlight) {
+        pendingResync = true;
+        return;
+      }
+      inFlight = true;
       let nextDelay = 3000;
       try {
         const res = await api.notifyBrowserEvents(lastSeqRef.current);
         if (stopped) return;
         if (lastSeqRef.current !== undefined && res.enabled && res.items.length > 0) {
           for (const item of res.items) {
-            showBrowserNotification(item);
+            if (item.seq > lastSeqRef.current) {
+              showBrowserNotification(item);
+              lastSeqRef.current = item.seq;
+            }
           }
         }
-        lastSeqRef.current = res.latest_seq;
-        window.sessionStorage.setItem(CURSOR_STORAGE_KEY, String(res.latest_seq));
+        lastSeqRef.current = Math.max(lastSeqRef.current ?? 0, res.latest_seq);
+        window.sessionStorage.setItem(CURSOR_STORAGE_KEY, String(lastSeqRef.current));
         if (!res.enabled) {
           nextDelay = 15000;
         }
       } catch {
         nextDelay = 10000;
-      }
-      if (!stopped) {
-        timer = window.setTimeout(() => { void poll(); }, nextDelay);
+      } finally {
+        inFlight = false;
+        if (!stopped) {
+          timer = window.setTimeout(() => { void poll(); }, pendingResync ? 0 : nextDelay);
+        }
+        pendingResync = false;
       }
     };
 

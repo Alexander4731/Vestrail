@@ -1149,11 +1149,40 @@ ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.descriptio
 }
 
 func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
+	return d.SaveMCPPrepared(m, nil)
+}
+
+func (d *DB) SaveMCPPrepared(m *MCPServer, prepare func(previous *MCPServer) error) (int64, error) {
 	transport, validationErr := NormalizeMCPTransport(m.Transport)
 	if validationErr != nil {
 		return 0, validationErr
 	}
 	m.Transport = transport
+	var tx *sql.Tx
+	if prepare != nil {
+		var previous *MCPServer
+		if m.ID != 0 {
+			var err error
+			tx, err = d.Begin()
+			if err != nil {
+				return 0, err
+			}
+			defer tx.Rollback()
+			previous = &MCPServer{ID: m.ID}
+			var args, env []byte
+			err = tx.QueryRow(`SELECT transport,COALESCE(command,''),args,env,COALESCE(url,''),insecure
+FROM mcp_servers WHERE id=$1 FOR UPDATE`, m.ID).Scan(
+				&previous.Transport, &previous.Command, &args, &env, &previous.URL, &previous.Insecure,
+			)
+			if err != nil {
+				return 0, err
+			}
+			previous.Args, previous.Env = args, env
+		}
+		if err := prepare(previous); err != nil {
+			return 0, err
+		}
+	}
 	args, env := string(m.Args), string(m.Env)
 	if args == "" {
 		args = "[]"
@@ -1167,8 +1196,17 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id)
 		return id, err
 	}
-	_, err := d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
+	var exec interface {
+		Exec(string, ...any) (sql.Result, error)
+	} = d
+	if tx != nil {
+		exec = tx
+	}
+	_, err := exec.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
 		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID)
+	if err == nil && tx != nil {
+		err = tx.Commit()
+	}
 	return m.ID, err
 }
 

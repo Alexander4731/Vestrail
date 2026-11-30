@@ -79,10 +79,12 @@ func ResolvePaths() (Paths, error) {
 
 // marker 记录一次换装的进度，用来在新版起不来时触发自动回滚。
 type marker struct {
-	From     string `json:"from"`     // 升级前的版本
-	To       string `json:"to"`       // 目标版本
-	Attempts int    `json:"attempts"` // 换装后已尝试启动的次数
-	StagedAt int64  `json:"staged_at"`
+	From          string   `json:"from"`     // 升级前的版本
+	To            string   `json:"to"`       // 目标版本
+	Attempts      int      `json:"attempts"` // 换装后已尝试启动的次数
+	StagedAt      int64    `json:"staged_at"`
+	BootConfirmed bool     `json:"boot_confirmed,omitempty"`
+	Degraded      []string `json:"degraded,omitempty"`
 }
 
 func readMarker(path string) (marker, bool) {
@@ -110,6 +112,7 @@ func writeMarker(path string, m marker) error {
 func cleanStaged(p Paths) {
 	_ = os.Remove(p.New)
 	_ = os.Remove(p.Sum)
+	_ = os.Remove(p.New + ".release.json")
 }
 
 // CompareVersions 比较两个版本号，返回 -1/0/1（a<b / a==b / a>b）。

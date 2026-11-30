@@ -55,7 +55,7 @@ export const sideAPI = {
   },
   ask: (parent: string, question: string, client_request_id: string) =>
     request<SideExchange>(`${parent}/side-questions`, "POST", { question, client_request_id }),
-  clear: (parent: string) => request(`${parent}/side-questions`, "DELETE"),
+  clear: (parent: string, snapshot: boolean) => request(`${parent}/side-questions${snapshot ? "?clear_snapshot=true" : ""}`, "DELETE"),
   cancel: (id: string) => request(`/api/side-questions/${id}/cancel`, "POST"),
 };
 

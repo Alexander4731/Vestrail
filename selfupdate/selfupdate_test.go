@@ -130,7 +130,7 @@ func TestVerifyStagedRejectsTamperedBinary(t *testing.T) {
 
 	// 校验和写好之后再改动文件，模拟下载损坏 / 被掉包。
 	fakeBin(t, p.New, "tampered", 0)
-	if err := verifyStaged(p); err == nil {
+	if err := verifyStaged(p, "0.3.35"); err == nil {
 		t.Fatal("期望 SHA256 不匹配被拒绝，却通过了")
 	}
 }
@@ -140,7 +140,7 @@ func TestVerifyStagedRejectsUnrunnableBinary(t *testing.T) {
 	p := testPaths(t)
 	stage(t, p, "broken", 1) // 能执行但退出码非 0
 
-	if err := verifyStaged(p); err == nil {
+	if err := verifyStaged(p, "0.3.35"); err == nil {
 		t.Fatal("期望冒烟测试失败被拒绝，却通过了")
 	}
 }
@@ -154,7 +154,7 @@ func TestApplyStagedHappyPath(t *testing.T) {
 		t.Fatalf("写标记: %v", err)
 	}
 
-	action, st := applyStaged(p)
+	action, st := applyStaged(p, "0.3.35")
 	if action != Restart {
 		t.Fatalf("期望 Restart，得到 %v", action)
 	}
@@ -186,7 +186,7 @@ func TestApplyStagedKeepsCurrentWhenVerifyFails(t *testing.T) {
 	stage(t, p, "new", 0)
 	fakeBin(t, p.New, "tampered", 0) // 破坏校验和
 
-	action, st := applyStaged(p)
+	action, st := applyStaged(p, "0.3.35")
 	if action != Continue {
 		t.Fatalf("校验失败时期望 Continue，得到 %v", action)
 	}
@@ -455,5 +455,23 @@ func TestSettleIsNoopWithoutMarker(t *testing.T) {
 	settle(p) // 普通启动路径，不该 panic 也不该动任何文件
 	if _, err := os.Stat(p.Current); err != nil {
 		t.Error("无标记时 settle 不应影响任何文件")
+	}
+}
+
+func TestDegradedBootStopsCrashRetries(t *testing.T) {
+	p := testPaths(t)
+	if err := writeMarker(p.Marker, marker{Attempts: 1}); err != nil {
+		t.Fatal(err)
+	}
+	confirmBoot(p, []string{"archive_recovery_failed"})
+	for range maxAttempts + 2 {
+		m, ok := readMarker(p.Marker)
+		if !ok || !m.BootConfirmed || m.Attempts != 1 {
+			t.Fatalf("unexpected boot marker: %+v", m)
+		}
+		action, state := confirmOrRollback(p, m)
+		if action != Continue || state.Pending || len(state.Degraded) != 1 || state.Degraded[0] != "archive_recovery_failed" {
+			t.Fatalf("unexpected boot result: action=%v state=%+v", action, state)
+		}
 	}
 }

@@ -1,17 +1,22 @@
 package traffic
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 )
+
+const ArchiveStreamName = "exchanges.ndjson"
 
 // ArchiveSnapshot is the portable traffic subset embedded in one task archive.
 // Large content-addressed bodies are copied alongside this manifest rather than
@@ -45,6 +50,20 @@ type ArchiveExchange struct {
 // lock while reading SQLite and blobs, so each body and its index row come from
 // one consistent point in time.
 func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
+	return t.exportHosts(hosts, dir, nil, false)
+}
+
+func (t *Traffic) ExportHostsWithIDs(hosts []string, dir string) (int64, map[string][]string, error) {
+	return t.ExportArchiveHosts(hosts, dir, false)
+}
+
+func (t *Traffic) ExportArchiveHosts(hosts []string, dir string, streamed bool) (int64, map[string][]string, error) {
+	exported := make(map[string][]string)
+	count, err := t.exportHosts(hosts, dir, exported, streamed)
+	return count, exported, err
+}
+
+func (t *Traffic) exportHosts(hosts []string, dir string, exported map[string][]string, streamed bool) (int64, error) {
 	if t == nil || len(hosts) == 0 {
 		return 0, nil
 	}
@@ -67,6 +86,20 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 	}
 	defer rows.Close()
 	snapshot := ArchiveSnapshot{Version: 1}
+	var file *os.File
+	var buffered *bufio.Writer
+	var stream *json.Encoder
+	if streamed {
+		file, err = os.OpenFile(filepath.Join(dir, ArchiveStreamName), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		defer file.Close()
+		buffered = bufio.NewWriterSize(file, 256<<10)
+		stream = json.NewEncoder(buffered)
+		snapshot.Version = 2
+	}
+	var count int64
 	blobs := map[string]struct{}{}
 	for rows.Next() {
 		var item ArchiveExchange
@@ -97,10 +130,26 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 				blobs[hash] = struct{}{}
 			}
 		}
-		snapshot.Exchanges = append(snapshot.Exchanges, item)
+		if stream == nil {
+			snapshot.Exchanges = append(snapshot.Exchanges, item)
+		} else if err := stream.Encode(item); err != nil {
+			return 0, err
+		}
+		count++
+		if exported != nil {
+			exported[item.Host] = append(exported[item.Host], item.ID)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return 0, err
+	}
+	if file != nil {
+		if err := buffered.Flush(); err != nil {
+			return 0, err
+		}
+		if err := errors.Join(file.Sync(), file.Close()); err != nil {
+			return 0, err
+		}
 	}
 	for hash := range blobs {
 		source, err := t.blobPath(hash)
@@ -124,17 +173,71 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 	if err := os.WriteFile(filepath.Join(dir, "traffic.json"), raw, 0o600); err != nil {
 		return 0, err
 	}
-	return int64(len(snapshot.Exchanges)), nil
+	return count, nil
+}
+
+// ArchiveHasTraffic checks the extracted legacy traffic manifest before a
+// restore can consume a package on an instance without a traffic store.
+func ArchiveHasTraffic(dir string) (bool, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "traffic.json"))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var contents struct {
+		Version   int        `json:"version"`
+		Exchanges []struct{} `json:"exchanges"`
+		Blobs     []string   `json:"blobs"`
+	}
+	if err := json.Unmarshal(raw, &contents); err != nil {
+		return false, err
+	}
+	if contents.Version == 2 {
+		info, err := os.Stat(filepath.Join(dir, ArchiveStreamName))
+		if err != nil {
+			return false, err
+		}
+		return info.Size() > 0 || len(contents.Blobs) > 0, nil
+	}
+	if contents.Version != 1 {
+		return false, fmt.Errorf("unsupported traffic archive version %d", contents.Version)
+	}
+	return len(contents.Exchanges) > 0 || len(contents.Blobs) > 0, nil
 }
 
 // ImportArchive imports only missing exchange IDs. Current hot rows always win,
 // and repeated restore attempts are safe after a partial external failure.
 func (t *Traffic) ImportArchive(dir string) (int64, error) {
+	return t.importArchive(dir, "", false, 0)
+}
+
+// ImportArchiveJournaled records which new IDs the SQLite transaction inserts
+// before committing. Recovery can repeat deletion of those IDs after a crash.
+func (t *Traffic) ImportArchiveJournaled(dir, journal string) (int64, error) {
+	return t.importArchive(dir, journal, false, 0)
+}
+
+func (t *Traffic) RestoreArchiveTraffic(dir, journal string, expected int64, streamed bool) error {
+	_, err := t.importArchive(dir, journal, streamed, expected)
+	return err
+}
+
+type archiveImportJournal struct {
+	Version int      `json:"version"`
+	IDs     []string `json:"inserted_ids"`
+}
+
+func (t *Traffic) importArchive(dir, journal string, streamed bool, expected int64) (int64, error) {
 	if t == nil {
 		return 0, nil
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "traffic.json"))
 	if os.IsNotExist(err) {
+		if streamed && expected != 0 {
+			return 0, errors.New("missing traffic stream metadata")
+		}
 		return 0, nil
 	}
 	if err != nil {
@@ -144,11 +247,13 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
 		return 0, err
 	}
-	if snapshot.Version != 1 {
+	if (!streamed && snapshot.Version != 1) || (streamed && (snapshot.Version != 2 || len(snapshot.Exchanges) != 0)) {
 		return 0, fmt.Errorf("unsupported traffic archive version %d", snapshot.Version)
 	}
+	exchanges := archiveExchangeRows(dir, snapshot)
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	validBlobs := make(map[string]bool, len(snapshot.Blobs))
 	for _, hash := range snapshot.Blobs {
 		if !blobHashRe.MatchString(hash) {
 			return 0, fmt.Errorf("invalid archived traffic blob %q", hash)
@@ -161,6 +266,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 		if hex.EncodeToString(sum[:]) != hash {
 			return 0, fmt.Errorf("traffic blob checksum mismatch: %s", hash)
 		}
+		validBlobs[hash] = true
 		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
 		if _, err := os.Stat(destination); os.IsNotExist(err) {
 			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
@@ -171,51 +277,293 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 			}
 		}
 	}
+	var indexed *json.Decoder
+	var indexEncoder *json.Encoder
+	if t.fts {
+		temp, err := os.CreateTemp(dir, ".fts-*")
+		if err != nil {
+			return 0, err
+		}
+		defer func() {
+			_ = temp.Close()
+			_ = os.Remove(temp.Name())
+		}()
+		indexed = json.NewDecoder(temp)
+		indexEncoder = json.NewEncoder(temp)
+		if err := writeArchiveIndex(dir, exchanges, validBlobs, indexEncoder); err != nil {
+			return 0, err
+		}
+		if _, err := temp.Seek(0, io.SeekStart); err != nil {
+			return 0, err
+		}
+	}
 	tx, err := t.db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	var imported int64
-	for _, item := range snapshot.Exchanges {
+	var inserted []string
+	var count int64
+	for item, err := range exchanges {
+		if err != nil {
+			return 0, err
+		}
+		count++
+		if !t.fts {
+			if err := validateArchiveExchangeBlobs(item, validBlobs); err != nil {
+				return 0, err
+			}
+		}
+		var indexEntry string
+		if indexed != nil {
+			if err := indexed.Decode(&indexEntry); err != nil {
+				return 0, err
+			}
+		}
 		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
 			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen)
 		if err != nil {
-			return imported, err
+			return 0, err
 		}
-		n, _ := res.RowsAffected()
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
 		if n == 0 {
 			continue
 		}
 		if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.ReqBlob),
 			item.RespHead, item.RespBody, nullIfEmpty(item.RespBlob)); err != nil {
-			return imported, err
+			return 0, err
 		}
 		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
 			if hash != "" {
 				if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, item.ID); err != nil {
-					return imported, err
+					return 0, err
 				}
 			}
 		}
 		if t.fts {
-			var rowID int64
-			if err := tx.QueryRow(`SELECT rowid FROM exchanges WHERE id=?`, item.ID).Scan(&rowID); err != nil {
-				return imported, err
+			rowID, err := res.LastInsertId()
+			if err != nil {
+				return 0, err
 			}
-			content := strings.Join([]string{item.URL, item.ReqHead, string(item.ReqBody), item.RespHead, string(item.RespBody)}, "\n")
-			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowID, content); err != nil {
-				return imported, err
+			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowID, indexEntry); err != nil {
+				return 0, err
 			}
 		}
-		imported++
+		inserted = append(inserted, item.ID)
+	}
+	if streamed && expected != count {
+		return 0, fmt.Errorf("traffic stream has %d rows, expected %d", count, expected)
+	}
+	if journal != "" && len(inserted) != 0 {
+		if err := writeHostDeleteStageJournal(journal, archiveImportJournal{Version: 1, IDs: inserted}); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return imported, err
+		return 0, err
 	}
-	return imported, nil
+	return int64(len(inserted)), nil
+}
+
+func archiveExchangeRows(dir string, snapshot ArchiveSnapshot) iter.Seq2[ArchiveExchange, error] {
+	return func(yield func(ArchiveExchange, error) bool) {
+		if snapshot.Version == 1 {
+			for _, item := range snapshot.Exchanges {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			return
+		}
+		file, err := os.Open(filepath.Join(dir, ArchiveStreamName))
+		if err != nil {
+			yield(ArchiveExchange{}, err)
+			return
+		}
+		defer file.Close()
+		decoder := json.NewDecoder(file)
+		for {
+			var item ArchiveExchange
+			err := decoder.Decode(&item)
+			if errors.Is(err, io.EOF) {
+				return
+			}
+			if err == nil && (item.ID == "" || item.Host == "") {
+				err = errors.New("traffic stream entry has no identity")
+			}
+			if !yield(item, err) || err != nil {
+				return
+			}
+		}
+	}
+}
+
+func validateArchiveExchangeBlobs(item ArchiveExchange, blobs map[string]bool) error {
+	for _, hash := range []string{item.ReqBlob, item.RespBlob} {
+		if hash != "" && !blobs[hash] {
+			return fmt.Errorf("missing archived traffic blob %q", hash)
+		}
+	}
+	return nil
+}
+
+func writeArchiveIndex(dir string, exchanges iter.Seq2[ArchiveExchange, error], blobs map[string]bool, out *json.Encoder) error {
+	for item, err := range exchanges {
+		if err != nil {
+			return err
+		}
+		if err := validateArchiveExchangeBlobs(item, blobs); err != nil {
+			return err
+		}
+		request, err := archiveBodyIndexText(dir, item.ReqBlob, item.ReqBody, archiveContentType(item.ReqHead))
+		if err != nil {
+			return err
+		}
+		response, err := archiveBodyIndexText(dir, item.RespBlob, item.RespBody, item.ContentType)
+		if err != nil {
+			return err
+		}
+		if err := out.Encode(strings.Join([]string{item.URL, item.ReqHead, request, item.RespHead, response}, "\n")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func archiveContentType(head string) string {
+	for line := range strings.SplitSeq(head, "\n") {
+		if name, value, ok := strings.Cut(line, ":"); ok && strings.EqualFold(name, "Content-Type") {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func archiveBodyIndexText(dir, hash string, data []byte, contentType string) (string, error) {
+	if hash != "" {
+		file, err := os.Open(filepath.Join(dir, "blobs", hash+".bin"))
+		if err != nil {
+			return "", err
+		}
+		defer file.Close()
+		data, err = io.ReadAll(io.LimitReader(file, maxIndexBody))
+		if err != nil {
+			return "", err
+		}
+	}
+	if isBinaryBody(contentType, data) {
+		return "", nil
+	}
+	return string(clipBytes(data, maxIndexBody)), nil
+}
+
+// RollbackArchiveImport removes only IDs recorded by the import transaction.
+func (t *Traffic) RollbackArchiveImport(path string) error {
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if t == nil {
+		return errors.New("traffic store unavailable for archive rollback")
+	}
+	var journal archiveImportJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		return err
+	}
+	if journal.Version != 1 {
+		return fmt.Errorf("unsupported traffic restore journal version %d", journal.Version)
+	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	tx, err := t.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := t.deleteExchangeIDs(tx, journal.IDs); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if err := t.gcBlobs(); err != nil {
+		return err
+	}
+	return os.Remove(path)
+}
+
+func (t *Traffic) deleteExchangeIDs(tx *sql.Tx, ids []string) (int64, error) {
+	var deleted int64
+	for offset := 0; offset < len(ids); offset += 500 {
+		batch := ids[offset:min(offset+500, len(ids))]
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		count, err := t.deleteWhere(tx, "id IN (?"+strings.Repeat(",?", len(args)-1)+")", args...)
+		if err != nil {
+			return 0, err
+		}
+		deleted += count
+	}
+	return deleted, nil
+}
+
+// StageDeleteExchangeIDsForArchive limits deletion to confirmed package rows.
+func (t *Traffic) StageDeleteExchangeIDsForArchive(ids []string, archiveID, taskID int64) (*HostDeleteStage, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if archiveID <= 0 || taskID <= 0 {
+		return nil, errors.New("archive and task ids must be positive")
+	}
+	t.wmu.Lock()
+	stage := &HostDeleteStage{traffic: t, exactArchive: true}
+	fail := func(err error) (*HostDeleteStage, error) {
+		return nil, errors.Join(err, stage.rollbackLocked())
+	}
+	parent := filepath.Join(t.dir, "_delete_staging")
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		return fail(err)
+	}
+	var err error
+	stage.stageDir, err = os.MkdirTemp(parent, "exchanges-")
+	if err != nil {
+		return fail(err)
+	}
+	journal := hostDeleteStageJournal{Version: 2, ArchiveID: archiveID, TaskID: taskID, ExchangeIDs: ids}
+	if err := writeHostDeleteStageJournal(filepath.Join(stage.stageDir, hostDeleteStageJournalName), journal); err != nil {
+		return fail(err)
+	}
+	stage.tx, err = t.db.Begin()
+	if err != nil {
+		return fail(err)
+	}
+	stage.deleted, err = t.deleteExchangeIDs(stage.tx, ids)
+	if err != nil {
+		return fail(err)
+	}
+	return stage, nil
+}
+
+func (t *Traffic) replayArchiveExchangeDelete(ids []string) error {
+	tx, err := t.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := t.deleteExchangeIDs(tx, ids); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func uniqueArchiveHosts(hosts []string) []string {

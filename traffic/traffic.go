@@ -141,6 +141,8 @@ type Traffic struct {
 	wmu            sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
 	seq            atomic.Int64
 	proxy          *mproxy.Proxy
+	proxyMu        sync.Mutex
+	listener       net.Listener
 	slotMu         sync.Mutex
 	requestBuckets map[string]*requestBucket
 	requestCap     int
@@ -180,9 +182,22 @@ type Traffic struct {
 	passive  *passiveEngine
 }
 
-// Open initializes the traffic tree, blob store and SQLite index under dir.
+// Open prepares a recording proxy without opening a listener.
 func Open(dir, addr string) (*Traffic, error) {
-	for _, d := range []string{dir, filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs"), filepath.Join(dir, "_ca")} {
+	t, err := OpenStore(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.configureProxy(addr); err != nil {
+		_ = t.Close()
+		return nil, err
+	}
+	return t, nil
+}
+
+// OpenStore opens the SQLite index and blob store independently of the proxy.
+func OpenStore(dir string) (*Traffic, error) {
+	for _, d := range []string{dir, filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
 		}
@@ -207,7 +222,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("VESTRAIL_SHARED_CHANNEL_CAP"))); err == nil && n > 0 {
 		capTotal = n
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), requestBuckets: map[string]*requestBucket{}, requestCap: capTotal, tunnelSlots: make(chan struct{}, 32), passive: newPassiveEngine()}
+	t := &Traffic{dir: dir, db: db, closed: make(chan struct{}), requestBuckets: map[string]*requestBucket{}, requestCap: capTotal, tunnelSlots: make(chan struct{}, 32), passive: newPassiveEngine()}
 	t.passive.writeMu = &t.wmu
 	if err := t.initIndex(); err != nil {
 		t.passive.close()
@@ -219,18 +234,23 @@ func Open(dir, addr string) (*Traffic, error) {
 		db.Close()
 		return nil, err
 	}
+	return t, nil
+}
 
+func (t *Traffic) configureProxy(addr string) error {
+	caDir := filepath.Join(t.dir, "_ca")
+	if err := os.MkdirAll(caDir, 0o755); err != nil {
+		return err
+	}
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:                  addr,
 		SslInsecure:           true,
 		DialTimeout:           15 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
-		CaRootPath:            filepath.Join(dir, "_ca"),
+		CaRootPath:            caDir,
 	})
 	if err != nil {
-		t.passive.close()
-		db.Close()
-		return nil, err
+		return err
 	}
 	// Upstream selection. By default (no global egress proxy set) targets are
 	// dialed DIRECTLY: go-mitmproxy's own default upstream uses
@@ -249,8 +269,8 @@ func Open(dir, addr string) (*Traffic, error) {
 		return !tunnel
 	})
 	p.AddAddon(&sink{t: t})
-	t.proxy = p
-	return t, nil
+	t.proxy, t.addr = p, addr
+	return nil
 }
 
 // initIndex applies the schema on a single pinned connection. Pinning is what
@@ -325,6 +345,22 @@ func hostOnly(hostport string) string {
 // ProxyAddr returns the address workers should set as HTTP(S)_PROXY. A bare
 // ":port" means "bind all interfaces" (legacy default), so map it to loopback.
 func (t *Traffic) ProxyAddr() string {
+	t.proxyMu.Lock()
+	defer t.proxyMu.Unlock()
+	if t.listener != nil {
+		if host, port, err := net.SplitHostPort(t.listener.Addr().String()); err == nil && t.addr != "" {
+			configuredHost, _, err := net.SplitHostPort(t.addr)
+			if err == nil && configuredHost != "" {
+				host = configuredHost
+			} else if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+				host = "127.0.0.1"
+			}
+			return "http://" + net.JoinHostPort(host, port)
+		}
+	}
+	if t.addr == "" {
+		return ""
+	}
 	if strings.HasPrefix(t.addr, ":") {
 		return "http://127.0.0.1" + t.addr
 	}
@@ -377,8 +413,83 @@ func (t *Traffic) CACertPath() string {
 	return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
 }
 
-// Start runs the proxy (blocking); run in a goroutine.
-func (t *Traffic) Start() error { return t.proxy.Start() }
+// Start runs the configured proxy (blocking).
+func (t *Traffic) Start() error {
+	ln, err := t.bindProxy(t.addr)
+	if err != nil {
+		return err
+	}
+	return t.serveProxy(ln)
+}
+
+// StartProxy binds the configured address before starting the serving goroutine.
+func (t *Traffic) StartProxy(addr string) error {
+	ln, err := t.bindProxy(addr)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if err := t.serveProxy(ln); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[traffic] proxy stopped: %v", err)
+		}
+	}()
+	return nil
+}
+
+func (t *Traffic) bindProxy(addr string) (net.Listener, error) {
+	t.proxyMu.Lock()
+	defer t.proxyMu.Unlock()
+	if t.listener != nil || t.stopping() {
+		return nil, errors.New("traffic proxy is already listening or closing")
+	}
+	if t.proxy == nil {
+		if err := t.configureProxy(addr); err != nil {
+			return nil, err
+		}
+	}
+	bindAddr := addr
+	if bindAddr == "" {
+		bindAddr = ":http"
+	}
+	ln, err := net.Listen("tcp", bindAddr)
+	if err != nil {
+		return nil, err
+	}
+	t.addr, t.listener = addr, ln
+	return ln, nil
+}
+
+func (t *Traffic) serveProxy(ln net.Listener) error {
+	defer func() {
+		t.proxyMu.Lock()
+		defer t.proxyMu.Unlock()
+		if t.listener == ln {
+			t.listener = nil
+		}
+	}()
+	return t.proxy.Serve(ln)
+}
+
+func (t *Traffic) ProxyListening() bool {
+	t.proxyMu.Lock()
+	defer t.proxyMu.Unlock()
+	return t.listener != nil
+}
+
+// CloseProxy stops accepting new connections while keeping the store open.
+func (t *Traffic) CloseProxy() error {
+	t.proxyMu.Lock()
+	defer t.proxyMu.Unlock()
+	if t.listener == nil {
+		return nil
+	}
+	err := t.listener.Close()
+	t.listener = nil
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
 
 // Close waits for background tree reclamation to finish before closing the
 // index, so shutdown never leaves a goroutine unlinking files out from under a
@@ -389,12 +500,12 @@ func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
+	proxyErr := t.CloseProxy()
+	if t.proxy != nil {
+		proxyErr = errors.Join(proxyErr, t.proxy.Close())
+	}
 	t.passive.close()
 	t.reaping.Wait()
-	var proxyErr error
-	if t.proxy != nil {
-		proxyErr = t.proxy.Close()
-	}
 	return errors.Join(proxyErr, t.db.Close())
 }
 
@@ -1406,11 +1517,12 @@ type stagedTrafficPath struct {
 }
 
 type hostDeleteStageJournal struct {
-	Version   int                   `json:"version"`
-	ArchiveID int64                 `json:"archive_id,omitempty"`
-	TaskID    int64                 `json:"task_id,omitempty"`
-	Hosts     []string              `json:"hosts,omitempty"`
-	Moves     []hostDeleteStageMove `json:"moves"`
+	Version     int                   `json:"version"`
+	ArchiveID   int64                 `json:"archive_id,omitempty"`
+	TaskID      int64                 `json:"task_id,omitempty"`
+	Hosts       []string              `json:"hosts,omitempty"`
+	Moves       []hostDeleteStageMove `json:"moves"`
+	ExchangeIDs []string              `json:"exchange_ids,omitempty"`
 }
 
 type hostDeleteStageMove struct {
@@ -1480,7 +1592,7 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 	return stageDir, moves, nil
 }
 
-func writeHostDeleteStageJournal(path string, journal hostDeleteStageJournal) error {
+func writeHostDeleteStageJournal(path string, journal any) error {
 	raw, err := json.Marshal(journal)
 	if err != nil {
 		return err
@@ -1566,13 +1678,14 @@ func (t *Traffic) DeleteHostsExact(hosts []string) (int64, error) {
 // reference for a host that is mid-deletion. Rolling back is just a transaction
 // rollback now that nothing is moved on disk.
 type HostDeleteStage struct {
-	traffic  *Traffic
-	tx       *sql.Tx
-	hosts    []string
-	stageDir string
-	moves    []stagedTrafficPath
-	deleted  int64
-	done     bool
+	exactArchive bool
+	traffic      *Traffic
+	tx           *sql.Tx
+	hosts        []string
+	stageDir     string
+	moves        []stagedTrafficPath
+	deleted      int64
+	done         bool
 }
 
 // Deleted reports the number of exchange rows selected by this stage.
@@ -1657,6 +1770,15 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 // SQLite rolls open transactions back on restart, while the supplied callback
 // identifies task archives whose PostgreSQL compaction already committed.
 func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (bool, error)) error {
+	return t.recoverHostDeleteStages(archiveCommitted, true)
+}
+
+// RecoverExactArchiveDeleteStages preserves hot rows for legacy host-only archive journals.
+func (t *Traffic) RecoverExactArchiveDeleteStages(archiveCommitted func(int64, int64) (bool, error)) error {
+	return t.recoverHostDeleteStages(archiveCommitted, false)
+}
+
+func (t *Traffic) recoverHostDeleteStages(archiveCommitted func(int64, int64) (bool, error), replayLegacyArchiveHosts bool) error {
 	if t == nil {
 		return nil
 	}
@@ -1692,8 +1814,26 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 			errs = append(errs, fmt.Errorf("读取流量暂存日志 %s: %w", stageDir, err))
 			continue
 		}
-		if journal.Version != 1 {
+		if journal.Version != 1 && journal.Version != 2 {
 			errs = append(errs, fmt.Errorf("流量暂存日志 %s 的版本 %d 不受支持", stageDir, journal.Version))
+			continue
+		}
+		if journal.Version == 2 {
+			if journal.ArchiveID <= 0 || journal.TaskID <= 0 || archiveCommitted == nil {
+				errs = append(errs, fmt.Errorf("invalid exact archive delete journal: %s", stageDir))
+				continue
+			}
+			committed, err := archiveCommitted(journal.ArchiveID, journal.TaskID)
+			if err == nil && committed {
+				err = t.replayArchiveExchangeDelete(journal.ExchangeIDs)
+			}
+			if err == nil {
+				err = os.RemoveAll(stageDir)
+			}
+			if err != nil {
+				errs = append(errs, err)
+			}
+			needsGC = needsGC || committed
 			continue
 		}
 		moves := make([]stagedTrafficPath, 0, len(journal.Moves))
@@ -1716,6 +1856,12 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 		committed := false
 		if journal.ArchiveID > 0 {
+			if !replayLegacyArchiveHosts {
+				if err := restoreTrees(stageDir, moves); err != nil {
+					errs = append(errs, err)
+				}
+				continue
+			}
 			if archiveCommitted == nil {
 				errs = append(errs, fmt.Errorf("流量归档 %d 无状态解析器", journal.ArchiveID))
 				continue
@@ -1832,7 +1978,10 @@ func (s *HostDeleteStage) Commit() error {
 	if err := s.tx.Commit(); err != nil {
 		// A failed SQLite commit normally rolls the transaction back. Restore the
 		// trees so the traffic store remains internally consistent and recoverable.
-		restoreErr := restoreTrees(s.stageDir, s.moves)
+		var restoreErr error
+		if !s.exactArchive {
+			restoreErr = restoreTrees(s.stageDir, s.moves)
+		}
 		s.done = true
 		s.traffic.wmu.Unlock()
 		return errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreErr)

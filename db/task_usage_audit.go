@@ -72,7 +72,32 @@ WITH ranked_usage AS (
  WHERE task_id=$1
 ), usage AS (
  SELECT * FROM ranked_usage WHERE ($2::timestamptz IS NULL OR ts >= $2)
-)
+)` + taskUsageAuditProjection
+
+const taskUsageAuditWindowSQL = `
+WITH window_rows AS MATERIALIZED (
+ SELECT id, ts, NULLIF(btrim(call_id),'') call_id, attempt_id, status,
+        NULLIF(btrim(session_id),'') session_id,
+        COALESCE(NULLIF(btrim(worker),''),'(unknown)') worker,
+        COALESCE(NULLIF(btrim(purpose),''),'(unknown)') purpose,
+        COALESCE(NULLIF(btrim(model),''),'(unknown)') model,
+        input_tokens::bigint input_tokens, output_tokens::bigint output_tokens,
+        cache_read::bigint cache_read, cache_write::bigint cache_write
+ FROM llm_usage WHERE task_id=$1 AND ts >= $2
+), first_runs AS (
+ SELECT sessions.session_id, first_row.id
+ FROM (SELECT DISTINCT session_id FROM window_rows WHERE session_id IS NOT NULL) sessions
+ CROSS JOIN LATERAL (
+   SELECT id FROM llm_usage history
+   WHERE history.task_id=$1 AND NULLIF(btrim(history.session_id),'')=sessions.session_id
+   ORDER BY ts,id LIMIT 1
+ ) first_row
+), usage AS (
+ SELECT window_rows.*, CASE WHEN first_runs.id=window_rows.id THEN 1 ELSE 0 END session_row
+ FROM window_rows LEFT JOIN first_runs USING (session_id)
+)` + taskUsageAuditProjection
+
+const taskUsageAuditProjection = `
 SELECT GROUPING(worker,purpose,model), COALESCE(worker,purpose,model,''),
        count(*), count(DISTINCT call_id), count(*) FILTER (WHERE call_id IS NULL),
        count(*) FILTER (WHERE attempt_id > 1), count(*) FILTER (WHERE status='error'),
@@ -105,18 +130,25 @@ func (d *DB) TaskUsageAudit(ctx context.Context, taskID int64, since *time.Time)
 	}
 	defer tx.Rollback() //nolint:errcheck
 	var status string
-	var archivedAt sql.NullTime
-	if err := tx.QueryRowContext(ctx, `SELECT status, archived_at FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&status, &archivedAt); err != nil {
+	var archivedAt, deletedAt sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT status, archived_at, deleted_at FROM tasks WHERE id=$1`, taskID).Scan(&status, &archivedAt, &deletedAt); err != nil {
 		return nil, err
 	}
 	if archivedAt.Valid || status == "archived" {
 		return nil, ErrUsageAuditArchived
 	}
+	if deletedAt.Valid {
+		return nil, sql.ErrNoRows
+	}
 	out := &TaskUsageAudit{
 		TaskID: strconv.FormatInt(taskID, 10), Source: "llm_usage", Since: since,
 		ByWorker: []UsageAuditGroup{}, ByPurpose: []UsageAuditGroup{}, ByModel: []UsageAuditGroup{},
 	}
-	rows, err := tx.QueryContext(ctx, taskUsageAuditSQL, out.TaskID, since)
+	query := taskUsageAuditSQL
+	if since != nil {
+		query = taskUsageAuditWindowSQL
+	}
+	rows, err := tx.QueryContext(ctx, query, out.TaskID, since)
 	if err != nil {
 		return nil, err
 	}

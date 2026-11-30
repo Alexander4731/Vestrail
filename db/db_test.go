@@ -51,8 +51,7 @@ func TestApplySchemaRetriesOnlyDeadlocks(t *testing.T) {
 	}
 }
 
-// testDSN returns the configured DSN, skipping the test when neither the env var
-// nor a config file supplies one (DSN no longer has a built-in default).
+// testDSN returns the explicitly configured integration test database.
 func testDSN(t *testing.T) string {
 	t.Helper()
 	dsn, _, err := DSN()

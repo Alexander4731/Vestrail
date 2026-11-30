@@ -340,6 +340,8 @@ CREATE INDEX IF NOT EXISTS idx_act_result_usage ON activity(exploration_id)
     INCLUDE (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
     WHERE kind='result';
 CREATE INDEX IF NOT EXISTS idx_act_latest ON activity(exploration_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_act_operator_note_request
+    ON activity(exploration_id, (metadata->>'request_id')) WHERE kind='operator_note';
 
 -- main_sessions records the resettable main-agent conversation segments of a task.
 -- Segment 0 (the original session) is implicit and never stored; this table holds
@@ -1242,6 +1244,8 @@ CREATE TABLE IF NOT EXISTS server_logs (
     tag        TEXT NOT NULL DEFAULT '',
     text       TEXT NOT NULL DEFAULT ''
 );
+ALTER TABLE server_logs ADD COLUMN IF NOT EXISTS boot_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE server_logs ADD COLUMN IF NOT EXISTS boot_seq BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_server_logs_id ON server_logs(id DESC);
 
 -- Independent /btw history and the latest provider-ready main checkpoint.

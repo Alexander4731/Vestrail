@@ -48,7 +48,7 @@ export default function NotifyPage() {
   const [testing, setTesting] = React.useState(false);
 
   const [globalSaving, setGlobalSaving] = React.useState(false);
-  const [httpRoute, setHTTPRoute] = React.useState("direct");
+  const [httpRoute, setHTTPRoute] = React.useState<NotificationMeta["http_route"]>("direct");
   const [baseURL, setBaseURL] = React.useState("");
   const [digestMin, setDigestMin] = React.useState("");
   const [browserPerm, setBrowserPerm] = React.useState<NotificationPermission | "unsupported">("default");
@@ -277,12 +277,18 @@ export default function NotifyPage() {
   }
 
   async function saveGlobal() {
+    const n = Number(digestMin);
+    if (!digestMin.trim() || !Number.isInteger(n) || n < 1 || n > 1440) {
+      toast.error("汇总周期须为 1 到 1440 分钟的整数");
+      return;
+    }
     setGlobalSaving(true);
     try {
-      const patch: Record<string, unknown> = { notify_public_base_url: baseURL.trim(), notify_http_route: httpRoute };
-      const n = Number(digestMin);
-      if (Number.isFinite(n) && n > 0) patch.notify_digest_interval_min = n;
-      await api.setSettings(patch);
+      await api.setSettings({
+        notify_public_base_url: baseURL.trim(),
+        notify_http_route: httpRoute,
+        notify_digest_interval_min: n,
+      });
       toast.success("已保存");
       load();
     } catch (e) {
@@ -395,7 +401,12 @@ export default function NotifyPage() {
           </div>
           <div className="grid gap-2">
             <Label htmlFor="n-route">通知 HTTP 路由</Label>
-            <Select value={httpRoute} onValueChange={setHTTPRoute}>
+            <Select
+              value={httpRoute}
+              onValueChange={(value) => {
+                if (value === "direct" || value === "legacy_environment") setHTTPRoute(value);
+              }}
+            >
               <SelectTrigger id="n-route">
                 <SelectValue />
               </SelectTrigger>

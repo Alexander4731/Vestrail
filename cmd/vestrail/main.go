@@ -5,9 +5,12 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,9 +21,13 @@ import (
 
 	"github.com/Alexander4731/Vestrail/agent"
 	"github.com/Alexander4731/Vestrail/config"
+	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Alexander4731/Vestrail/selfupdate"
 	"github.com/Alexander4731/Vestrail/server"
+	"github.com/jackc/pgx/v5/pgconn"
 )
+
+const exitRuntimeLockHeld = 78
 
 // version is the build version, injected at release time via
 // -ldflags "-X main.version=<tag>". Defaults to "dev" for local builds.
@@ -49,11 +56,25 @@ func main() {
 
 func run() int {
 	var (
-		addr    = flag.String("addr", ":8787", "HTTP listen address")
-		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
-		proxy   = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
+		addr     = flag.String("addr", ":8787", "HTTP listen address")
+		dataDir  = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
+		proxy    = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
+		stageZip = flag.String("stage-update", "", "stage a signed local release zip while the engine is stopped")
+		stageTag = flag.String("release-tag", "", "exact release tag for -stage-update")
 	)
 	flag.Parse()
+	if *stageZip != "" || *stageTag != "" {
+		if *stageZip == "" || *stageTag == "" {
+			log.Print("-stage-update and -release-tag must be supplied together")
+			return 2
+		}
+		if err := selfupdate.StageLocal(*stageZip, *stageTag, version); err != nil {
+			log.Printf("离线暂存失败: %v", err)
+			return 1
+		}
+		log.Print("发布包已验签并暂存，下次启动时换装")
+		return 0
+	}
 
 	// hand the build version to the server package so GET /api/health can report it
 	// to the frontend top bar.
@@ -69,7 +90,9 @@ func run() int {
 	// attempt and roll back if the new build keeps dying. Must run before we open
 	// the stores or bind a port — this may end with "exit and let the start script
 	// relaunch me", and there is no point paying for either first.
-	action, upState := selfupdate.Bootstrap()
+	action, upState := selfupdate.Bootstrap(version, func(target string) error {
+		return selfupdate.CheckRollbackData(*dataDir, target, readRollbackFloor)
+	})
 	server.SetBootUpdateState(upState)
 	if action == selfupdate.Restart {
 		return selfupdate.ExitRestart
@@ -92,23 +115,35 @@ func run() int {
 	ctx, shutdown := shutdownContext(sigCtx)
 	defer shutdown(agent.AbortShutdown)
 
-	mgr, err := server.NewManager(*dataDir, *proxy)
-	if err != nil {
-		log.Fatalf("open stores: %v", err)
+	var retryUntil time.Time
+	if upState.Pending {
+		retryUntil = time.Now().Add(15 * time.Second)
 	}
-	defer mgr.Close()
-	runtimeLock, err := mgr.AcquireRuntime(ctx, shutdown)
+	mgr, runtimeLock, err := server.OpenRuntimeManager(ctx, *dataDir, *proxy, shutdown)
+	for retryableDatabaseStartup(err) && time.Now().Before(retryUntil) && ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+			mgr, runtimeLock, err = server.OpenRuntimeManager(ctx, *dataDir, *proxy, shutdown)
+		}
+	}
 	if err != nil {
-		log.Printf("获取运行实例锁失败: %v", err)
+		log.Printf("初始化运行实例失败: %v", err)
+		if errors.Is(err, db.ErrRuntimeLockHeld) {
+			return exitRuntimeLockHeld
+		}
 		return 1
 	}
+	defer mgr.Close()
 	defer runtimeLock.Close()
+	defer mgr.CloseProxy()
 
-	// Surviving this long means a freshly swapped-in build actually works, so drop
-	// the upgrade marker and stop counting attempts. Until it fires, every boot
-	// increments the count and a build that keeps dying gets rolled back.
-	settle := time.AfterFunc(selfupdate.SettleDelay, selfupdate.Settle)
-	defer settle.Stop()
+	listener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Printf("监听 HTTP 失败: %v", err)
+		return 1
+	}
+	defer listener.Close()
 
 	skillDir := config.SkillDir()
 	if abs, err := filepath.Abs(skillDir); err == nil {
@@ -122,12 +157,16 @@ func run() int {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	go func() {
-		log.Printf("Vestrail %s backend listening on %s (data=%s, workers=%d)", version, *addr, *dataDir, mgr.Workers())
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("serve: %v", err)
-		}
-	}()
+	log.Printf("Vestrail %s backend listening on %s (data=%s, workers=%d)", version, listener.Addr(), *dataDir, mgr.Workers())
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- httpSrv.Serve(listener) }()
+	var settle *time.Timer
+	if upState.Pending {
+		settle = time.AfterFunc(selfupdate.SettleDelay, func() {
+			selfupdate.ConfirmBoot(srv.UpdateDegradation())
+		})
+		defer settle.Stop()
+	}
 
 	// Two ways out: a signal (normal stop → exit 0, the start script stops looping)
 	// or a staged update / rollback (→ exit 75, the script relaunches us and the
@@ -135,11 +174,19 @@ func run() int {
 	code := 0
 	select {
 	case <-ctx.Done():
+		if settle != nil && settle.Stop() && sigCtx.Err() != nil {
+			selfupdate.ConfirmBoot(srv.UpdateDegradation())
+		}
 	case <-server.RestartRequested():
 		code = selfupdate.ExitRestart
 		shutdown(agent.AbortShutdown)
+	case err := <-serveErr:
+		log.Printf("HTTP 服务退出: %v", err)
+		code = 1
+		shutdown(err)
 	}
 
+	mgr.CloseProxy()
 	log.Println("shutting down...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -150,6 +197,32 @@ func run() int {
 		log.Printf("后台执行尚未完成关闭: %v", err)
 	}
 	return code
+}
+
+func readRollbackFloor() (string, error) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		return "", errors.New("database configuration unavailable")
+	}
+	conn, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return "", errors.New("database connection unavailable")
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var floor string
+	err = conn.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=$1", selfupdate.RollbackFloorSetting).Scan(&floor)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", errors.New("database compatibility metadata unavailable")
+	}
+	return floor, nil
+}
+
+func retryableDatabaseStartup(err error) bool {
+	var networkErr *net.OpError
+	var pgErr *pgconn.PgError
+	return errors.As(err, &networkErr) || (errors.As(err, &pgErr) && pgErr.Code == "57P03")
 }
 
 // shutdownContext deliberately does not derive from signalCtx. If it did, the

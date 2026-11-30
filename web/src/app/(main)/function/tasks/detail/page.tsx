@@ -40,8 +40,9 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
-import type { LLMProfile, Task } from "@/lib/types";
+import { api, ApiError } from "@/lib/api";
+import { useSingleFlightPoll } from "@/lib/use-single-flight-poll";
+import type { InterceptApprovalRow, LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
@@ -214,7 +215,11 @@ function TaskDetailInner() {
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState("sessions");
-  const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
+  const [approvals, setApprovals] = React.useState<{ taskId: string; rows: InterceptApprovalRow[] }>();
+  const pendingIntercepts = approvals?.taskId === id ? approvals.rows : [];
+  const interceptPendingCount = pendingIntercepts.length;
+  const [readError, setReadError] = React.useState<string | null>(null);
+  const [lastLoaded, setLastLoaded] = React.useState<number>();
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
 
@@ -225,29 +230,19 @@ function TaskDetailInner() {
       .catch(() => setProfiles([]));
   }, []);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptActionable(id)
-        .then((rows) => {
-          if (alive) setInterceptPendingCount(rows.length);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const pollApprovals = React.useCallback(async (signal: AbortSignal) => {
+    if (!id) return;
+    const rows = await api.interceptActionable(id, signal);
+    if (!signal.aborted) setApprovals({ taskId: id, rows: rows.filter((row) => row.status === "pending") });
   }, [id]);
+  useSingleFlightPoll(pollApprovals, 5000);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: A route change must clear the previous task before its replacement loads.
   React.useEffect(() => {
     setTask(null);
     setLoaded(false);
+    setReadError(null);
+    setLastLoaded(undefined);
   }, [id]);
 
   const taskRevision = React.useRef(0);
@@ -284,9 +279,17 @@ function TaskDetailInner() {
           base.paused = active.paused;
         }
         setTask(base);
+        setReadError(null);
+        setLastLoaded(Date.now());
         setPaused(active?.paused ?? base.paused ?? false);
-      } catch {
-        // Preserve the last state; the next poll retries without resubmitting controls.
+      } catch (error) {
+        if (!alive || revision !== taskRevision.current) return;
+        if (error instanceof ApiError && error.status === 404) {
+          setTask(null);
+          setReadError(null);
+        } else {
+          setReadError("暂时无法读取任务数据");
+        }
       } finally {
         clearTimeout(timeout);
         request = null;
@@ -347,7 +350,8 @@ function TaskDetailInner() {
   if (!task) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
-        <p className="text-muted-foreground">{loaded ? `任务 ${id} 已被删除、归档或不存在` : "加载中…"}</p>
+        <p className="text-muted-foreground">{readError ?? (loaded ? `任务 ${id} 已被删除、归档或不存在` : "加载中…")}</p>
+        {readError && <Button onClick={reloadTask}>重试</Button>}
         {loaded && (
           <Button asChild variant="outline">
             <Link href="/function/tasks">
@@ -535,7 +539,13 @@ function TaskDetailInner() {
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
         <TabsContent value="sessions" className="mt-0">
-          <SessionsTab taskId={id} />
+          {readError && (
+            <div role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
+              {readError}{lastLoaded && " · 上次更新 " + new Date(lastLoaded).toLocaleTimeString()}
+              <Button size="sm" variant="outline" onClick={reloadTask}>重试</Button>
+            </div>
+          )}
+          <SessionsTab key={id} taskId={id} pendingIntercepts={pendingIntercepts} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />

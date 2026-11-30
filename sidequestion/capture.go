@@ -20,6 +20,7 @@ type Parent struct {
 	TaskID         int64 `json:"task_id,omitempty"`
 	ExplorationID  int64 `json:"exploration_id,omitempty"`
 	IntentID       int64 `json:"intent_id,omitempty"`
+	MainSeg        int   `json:"main_seg,omitempty"`
 }
 
 func (p Parent) Key() string {
@@ -28,6 +29,9 @@ func (p Parent) Key() string {
 	}
 	if p.IntentID > 0 {
 		return fmt.Sprintf("task-%d-exp-%d-worker-i%d", p.TaskID, p.ExplorationID, p.IntentID)
+	}
+	if p.MainSeg > 0 {
+		return fmt.Sprintf("task-%d-exp-%d-main-%d", p.TaskID, p.ExplorationID, p.MainSeg)
 	}
 	return fmt.Sprintf("task-%d-exp-%d-main", p.TaskID, p.ExplorationID)
 }

@@ -23,6 +23,11 @@ if "!code!"=="0" (
 	exit /b 0
 )
 
+if "!code!"=="78" (
+	echo [vestrail] 已有运行实例 1>&2
+	exit /b 78
+)
+
 if "!code!"=="%RESTART_CODE%" (
 	echo [vestrail] 请求重启（应用新版本）…
 	set /a delay=1

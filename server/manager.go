@@ -31,6 +31,7 @@ import (
 // sharing the process-wide asset store. ID is the PG task id as a string; ExpID
 // is the exploration the task owns.
 type Task struct {
+	activityMu   sync.Mutex
 	ID           string `json:"id"`
 	ExpID        int64  `json:"exploration_id"`
 	Name         string `json:"name"` // 可选任务名称;空=未命名
@@ -245,12 +246,14 @@ type DeleteTaskResult struct {
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
-	dir         string
-	pg          *pgdb.DB
-	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	dir                   string
+	pg                    *pgdb.DB
+	assets                *pgdb.AssetStore
+	traffic               *traffic.Traffic // process-wide recording proxy (may be nil)
+	proxyAddr             string
+	trafficRecoveryFailed bool
+	enrich                *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
+	interceptor           *intercept.Interceptor // user-configured tool-call interception rules
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -374,8 +377,8 @@ func (m *Manager) SetWorkers(n int) error {
 // Enrich returns the asset auto-completion engine (may be nil if init failed).
 func (m *Manager) Enrich() *enrich.Engine { return m.enrich }
 
-// NewManager connects to PostgreSQL and, if proxyAddr is non-empty, starts the
-// traffic-recording proxy. PostgreSQL is required (it is the single data source).
+// NewManager initializes a standalone manager. The executable uses
+// OpenRuntimeManager so initialization follows runtime ownership.
 func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// Resolve the data dir to an ABSOLUTE path up front. Every data path derives
 	// from it — notably the MITM CA cert, whose path is injected into worker shells
@@ -398,29 +401,41 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := pg.EnsureLLMRecordsTable(); err != nil {
-		log.Printf("[llmrec] create table: %v", err)
+	return newManager(dir, proxyAddr, pg), nil
+}
+
+// OpenRuntimeManager acquires the database lock before initializing any runtime service.
+func OpenRuntimeManager(ctx context.Context, dir, proxyAddr string, lost func(error)) (*Manager, *pgdb.RuntimeLock, error) {
+	dsn, source, err := pgdb.DSN()
+	if err != nil {
+		return nil, nil, err
 	}
-	if err := pg.EnsureLLMUsageTable(); err != nil {
-		log.Printf("[llmusage] create table: %v", err)
+	log.Printf("[pg] 数据库配置来源: %s", source)
+	pg, lock, err := pgdb.OpenRuntime(ctx, dsn, lost)
+	if err != nil {
+		return nil, nil, err
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
-	if proxyAddr != "" {
-		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
-		if err != nil {
-			log.Printf("[traffic] disabled: %v", err)
-		}
-		if tr != nil {
-			tr.SetHTTPGate(m.interceptor.EvaluateHTTPRequest)
-			m.traffic = tr
-			go func() {
-				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
-				if err := tr.Start(); err != nil {
-					log.Printf("[traffic] proxy stopped: %v", err)
-				}
-			}()
-		}
+	dir, err = filepath.Abs(dir)
+	if err == nil {
+		err = os.MkdirAll(dir, 0o755)
 	}
+	if err != nil {
+		lock.Close()
+		pg.Close()
+		return nil, nil, err
+	}
+	m := newManager(dir, proxyAddr, pg)
+	if err := m.startRuntime(ctx); err != nil {
+		m.CloseProxy()
+		lock.Close()
+		m.Close()
+		return nil, nil, err
+	}
+	return m, lock, nil
+}
+
+func newManager(dir, proxyAddr string, pg *pgdb.DB) *Manager {
+	m := &Manager{dir: dir, proxyAddr: proxyAddr, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
 	// Asset auto-completion engine (§5): HTTP probes routed through the recording
 	// proxy (via m.ProxyAddr, which honors the traffic-capture toggle).
 	m.trafficOn = pg.GetBool(settingTrafficCapture, false)
@@ -448,16 +463,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
 		m.globalProxy = strings.TrimSpace(v)
 	}
-	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
-		}
-	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
-	// Reconcile the seeded browser MCP with the persisted capture state, so a
-	// restart with capture already on keeps Playwright routed through the proxy.
-	m.syncBrowserMCPProxy()
-	return m, nil
+	return m
 }
 
 // TrafficEnabled reports whether traffic capture is on (default off). When off,
@@ -760,7 +767,7 @@ func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 // So the global proxy takes effect in both modes: at the MITM's upstream when
 // capturing, in the agent's own bash env / WebFetch when not.
 func (m *Manager) ProxyAddr() string {
-	if m.traffic != nil && m.TrafficEnabled() {
+	if m.traffic != nil && m.traffic.ProxyListening() && m.TrafficEnabled() {
 		return m.traffic.ProxyAddr()
 	}
 	m.mu.RLock()
@@ -774,7 +781,7 @@ func (m *Manager) ProxyAddr() string {
 // preserves real target certs, so no custom CA is needed there. Its emptiness is
 // also the worker's "recording off" signal (see workerSystem).
 func (m *Manager) ProxyCACert() string {
-	if m.traffic == nil || !m.TrafficEnabled() {
+	if m.traffic == nil || !m.traffic.ProxyListening() || !m.TrafficEnabled() {
 		return ""
 	}
 	return m.traffic.CACertPath()
@@ -823,54 +830,100 @@ func (m *Manager) Close() error {
 	return m.pg.Close()
 }
 
+// CloseProxy stops new proxy connections while request and archive shutdown drain.
+func (m *Manager) CloseProxy() {
+	if m.traffic != nil {
+		if err := m.traffic.CloseProxy(); err != nil {
+			log.Printf("[traffic] close listener: %v", err)
+		}
+	}
+}
+
 // AcquireRuntime must precede recovery or starting any server execution loops.
 func (m *Manager) AcquireRuntime(ctx context.Context, lost func(error)) (*pgdb.RuntimeLock, error) {
 	lock, err := m.pg.AcquireRuntimeLock(ctx, lost)
 	if err != nil {
 		return nil, err
 	}
-	if m.traffic != nil {
-		err := m.traffic.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
-			if taskID <= 0 {
-				return false, errors.New("归档流量暂存日志缺少任务 ID")
-			}
-			task, err := m.pg.GetTask(taskID)
-			return task == nil, err
-		})
-		if err != nil {
-			lock.Close()
-			return nil, fmt.Errorf("recover traffic delete staging: %w", err)
-		}
-	}
-	if err := m.pg.RecoverFindingRetests(); err != nil {
-		lock.Close()
-		return nil, err
-	}
-	if err := m.pg.InterruptVerifications(ctx); err != nil {
-		lock.Close()
-		return nil, fmt.Errorf("recover finding verifications: %w", err)
-	}
-	if err := intercept.ReplayExecutionReceipts(ctx, m.pg, filepath.Join(m.dir, "transcripts")); err != nil {
-		lock.Close()
-		return nil, err
-	}
-	if err := m.pg.RecoverExecutionLedger(ctx); err != nil {
-		lock.Close()
-		return nil, err
-	}
-	if err := m.interceptor.RecoverExecutions(ctx, transcript.NewStore(filepath.Join(m.dir, "transcripts")), ""); err != nil {
-		lock.Close()
-		return nil, err
-	}
-	if err := m.pg.RecoverIntercepts(); err != nil {
-		lock.Close()
-		return nil, err
-	}
-	if err := m.pg.RecoverTriggerRuns(); err != nil {
+	if err := m.startRuntime(ctx); err != nil {
 		lock.Close()
 		return nil, err
 	}
 	return lock, nil
+}
+
+func (m *Manager) startRuntime(ctx context.Context) error {
+	if m.traffic == nil {
+		tr, err := traffic.OpenStore(filepath.Join(m.dir, "traffic"))
+		if err != nil {
+			log.Printf("[traffic] storage unavailable: %v", err)
+		} else {
+			m.traffic = tr
+			tr.SetHTTPGate(m.interceptor.EvaluateHTTPRequest)
+		}
+	}
+	if m.traffic != nil {
+		err := m.traffic.RecoverExactArchiveDeleteStages(func(archiveID, taskID int64) (bool, error) {
+			if taskID <= 0 {
+				return false, errors.New("归档流量暂存日志缺少任务 ID")
+			}
+			archive, err := m.pg.GetTaskArchive(archiveID)
+			if err != nil {
+				return false, err
+			}
+			if archive == nil {
+				return true, nil
+			}
+			if archive.TaskID != taskID {
+				return false, errors.New("归档流量暂存日志与任务不匹配")
+			}
+			return archive.ArchivedAt != nil, nil
+		})
+		if err != nil {
+			m.trafficRecoveryFailed = true
+			log.Printf("[traffic] recover delete staging: %v", err)
+		}
+	}
+	if err := recoverTaskFileDeleteStages(ctx, m.dir, m.pg); err != nil {
+		return fmt.Errorf("recover task file delete staging: %w", err)
+	}
+	if err := m.pg.RecoverFindingRetests(); err != nil {
+		return err
+	}
+	if err := m.pg.InterruptVerifications(ctx); err != nil {
+		return fmt.Errorf("recover finding verifications: %w", err)
+	}
+	if err := intercept.ReplayExecutionReceipts(ctx, m.pg, filepath.Join(m.dir, "transcripts")); err != nil {
+		return err
+	}
+	if err := m.pg.RecoverExecutionLedger(ctx); err != nil {
+		return err
+	}
+	if err := m.interceptor.RecoverExecutions(ctx, transcript.NewStore(filepath.Join(m.dir, "transcripts")), ""); err != nil {
+		return err
+	}
+	if err := m.pg.RecoverIntercepts(); err != nil {
+		return err
+	}
+	if err := m.pg.RecoverTriggerRuns(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.traffic != nil && !m.trafficRecoveryFailed {
+		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
+			log.Printf("[proxy] 全局代理配置无效，已忽略")
+		}
+		if m.proxyAddr != "" {
+			if err := m.traffic.StartProxy(m.proxyAddr); err != nil {
+				log.Printf("[traffic] bind proxy: %v", err)
+			}
+			context.AfterFunc(ctx, m.CloseProxy)
+		}
+	}
+	m.syncBrowserMCPProxy()
+	return nil
 }
 
 func (m *Manager) hasUnknownTaskExecution(taskID string) (bool, error) {
@@ -1581,7 +1634,11 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 
 	var fileStage *taskFileDeleteStage
 	if opts.DeleteFiles {
-		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID)
+		executionIDs, err := m.pg.ArchiveExecutionIDs(n)
+		if err != nil {
+			return result, err
+		}
+		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID, executionIDs...)
 		if err != nil {
 			return result, err
 		}
@@ -1689,8 +1746,8 @@ func (m *Manager) forgetTask(id string, numericID int64) {
 }
 
 type stagedTaskPath struct {
-	source string
-	staged string
+	Source string `json:"source"`
+	Staged string `json:"staged"`
 }
 
 type taskFileDeleteStage struct {
@@ -1703,7 +1760,11 @@ type taskFileDeleteStage struct {
 // stageTaskFiles atomically renames the task workspace and owned transcripts to
 // a same-filesystem staging directory. The trailing dash in the transcript
 // prefix is significant: exploration 12 must not match exploration 123.
-func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDeleteStage, error) {
+func stageTaskFiles(dataDir, taskID string, explorationID int64, executionIDs ...int64) (*taskFileDeleteStage, error) {
+	numericID, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || numericID <= 0 || strconv.FormatInt(numericID, 10) != taskID {
+		return nil, errors.New("invalid task file deletion ID")
+	}
 	stage := &taskFileDeleteStage{}
 	var targets []string
 	taskDir := filepath.Join(dataDir, "tasks", taskID)
@@ -1729,6 +1790,21 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDelet
 		}
 		targets = append(targets, filepath.Join(transcriptDir, name))
 	}
+	for _, executionID := range executionIDs {
+		name := strconv.FormatInt(executionID, 10)
+		executionDir := filepath.Join(transcriptDir, "execution-receipts")
+		source := filepath.Join(executionDir, name)
+		if _, err := os.Lstat(source); err == nil {
+			targets = append(targets, source)
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+		pending, err := filepath.Glob(filepath.Join(executionDir, name+"-*.pending.json"))
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, pending...)
+	}
 	if len(targets) == 0 {
 		stage.done = true
 		return stage, nil
@@ -1744,14 +1820,21 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDelet
 	}
 	for _, source := range targets {
 		staged := filepath.Join(stage.stageDir, fmt.Sprintf("%d-%s", len(stage.moves), filepath.Base(source)))
-		if err := os.Rename(source, staged); err != nil {
-			cause := fmt.Errorf("stage task file %s: %w", source, err)
+		stage.moves = append(stage.moves, stagedTaskPath{Source: source, Staged: staged})
+	}
+	if err := writeArchiveJournal(filepath.Join(stage.stageDir, "journal.json"), taskFileDeleteJournal{
+		Version: 1, TaskID: numericID, Moves: stage.moves,
+	}); err != nil {
+		return nil, errors.Join(err, stage.rollback())
+	}
+	for _, move := range stage.moves {
+		if err := os.Rename(move.Source, move.Staged); err != nil {
+			cause := fmt.Errorf("stage task file %s: %w", move.Source, err)
 			if restoreErr := stage.rollback(); restoreErr != nil {
 				return nil, errors.Join(cause, fmt.Errorf("restore partially staged task files: %w", restoreErr))
 			}
 			return nil, cause
 		}
-		stage.moves = append(stage.moves, stagedTaskPath{source: source, staged: staged})
 	}
 	stage.deleted = true
 	return stage, nil
@@ -1787,19 +1870,25 @@ func (s *taskFileDeleteStage) rollback() error {
 	var errs []error
 	for i := len(s.moves) - 1; i >= 0; i-- {
 		move := s.moves[i]
-		if _, err := os.Lstat(move.source); err == nil {
-			errs = append(errs, fmt.Errorf("restore destination already exists: %s", move.source))
+		if _, err := os.Lstat(move.Staged); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if _, err := os.Lstat(move.Source); err == nil {
+			errs = append(errs, fmt.Errorf("restore destination already exists: %s", move.Source))
 			continue
 		} else if !os.IsNotExist(err) {
-			errs = append(errs, fmt.Errorf("inspect restore destination %s: %w", move.source, err))
+			errs = append(errs, fmt.Errorf("inspect restore destination %s: %w", move.Source, err))
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(move.source), 0o755); err != nil {
-			errs = append(errs, fmt.Errorf("create restore parent for %s: %w", move.source, err))
+		if err := os.MkdirAll(filepath.Dir(move.Source), 0o755); err != nil {
+			errs = append(errs, fmt.Errorf("create restore parent for %s: %w", move.Source, err))
 			continue
 		}
-		if err := os.Rename(move.staged, move.source); err != nil {
-			errs = append(errs, fmt.Errorf("restore %s: %w", move.source, err))
+		if err := os.Rename(move.Staged, move.Source); err != nil {
+			errs = append(errs, fmt.Errorf("restore %s: %w", move.Source, err))
 		}
 	}
 	if len(errs) == 0 && s.stageDir != "" {

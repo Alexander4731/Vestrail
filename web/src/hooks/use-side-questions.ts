@@ -191,13 +191,13 @@ export function useSideQuestions(parent: string | null) {
     return true;
   };
 
-  const clear = async () => {
+  const clear = async (snapshot = false) => {
     if (!parent || submitting.current) return;
     submitting.current = true;
     setBusy(true);
     const version = ++epoch.current;
     try {
-      await sideAPI.clear(parent);
+      await sideAPI.clear(parent, snapshot);
       if (version !== epoch.current) return;
       setItems([]);
       setNextCursor(0);

@@ -1228,21 +1228,31 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id
 
 // Stats returns node counts grouped by kind (for dashboard).
 func (s *ExplorationStore) Stats() (map[string]int, error) {
-	rows, err := s.db.Query(`SELECT kind, count(*) FROM exploration_nodes WHERE exploration_id=$1 GROUP BY kind`, s.expID)
+	counts, _, _, err := s.ProgressStats(context.Background())
+	return counts, err
+}
+
+func (s *ExplorationStore) ProgressStats(ctx context.Context) (counts map[string]int, running, met int, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT kind, count(*),
+count(*) FILTER (WHERE kind='intent' AND state='running'),
+count(*) FILTER (WHERE kind='goal' AND state='met')
+FROM exploration_nodes WHERE exploration_id=$1 GROUP BY kind`, s.expID)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	defer rows.Close()
 	out := map[string]int{}
 	for rows.Next() {
 		var k string
-		var c int
-		if err := rows.Scan(&k, &c); err != nil {
-			return nil, err
+		var c, active, done int
+		if err := rows.Scan(&k, &c, &active, &done); err != nil {
+			return nil, 0, 0, err
 		}
 		out[k] = c
+		running += active
+		met += done
 	}
-	return out, rows.Err()
+	return out, running, met, rows.Err()
 }
 
 // --- activity (poll by global id cursor) ---

@@ -40,6 +40,7 @@ type State struct {
 	RolledBack  bool   // 本次启动刚刚执行过自动回滚
 	FailedStage bool   // 暂存件校验/冒烟未通过，已丢弃
 	Detail      string // 面向用户的一句话说明
+	Degraded    []string
 }
 
 // Bootstrap 在 main 的最开头运行，必须在任何监听端口、打开数据库之前调用。
@@ -49,7 +50,7 @@ type State struct {
 //	① 存在暂存件 vestrail.new  → 校验 + 冒烟，通过则换装并要求重启；不通过则丢弃继续跑旧版
 //	② 只剩标记文件          → 说明刚换装完，累计一次尝试；连续失败够多次则回滚
 //	③ 什么都没有            → 正常启动
-func Bootstrap() (Action, State) {
+func Bootstrap(currentVersion string, guards ...RollbackGuard) (Action, State) {
 	if env.Get(smokeEnv) != "" {
 		return Continue, State{}
 	}
@@ -60,14 +61,14 @@ func Bootstrap() (Action, State) {
 	}
 
 	if _, err := os.Stat(p.New); err == nil {
-		return applyStaged(p)
+		return applyStaged(p, currentVersion)
 	}
 
 	m, ok := readMarker(p.Marker)
 	if !ok {
 		return Continue, State{}
 	}
-	return confirmOrRollback(p, m)
+	return confirmOrRollback(p, m, guards...)
 }
 
 // applyStaged 处理"存在暂存件"的局面：校验通过就换装，失败就丢弃。
@@ -75,25 +76,34 @@ func Bootstrap() (Action, State) {
 // 这里是整个升级链路唯一会覆盖可执行文件的地方，也是最后一道闸门——冒烟测试挡掉
 // 下载损坏、架构选错、动态链接缺失这类问题。一旦放行一个跑不起来的二进制，
 // 守护脚本会不知疲倦地反复拉起它，而 Go 代码根本没机会运行，自动回滚也就无从谈起。
-func applyStaged(p Paths) (Action, State) {
+func applyStaged(p Paths, currentVersion string) (Action, State) {
 	m, _ := readMarker(p.Marker)
 
-	if err := verifyStaged(p); err != nil {
+	if err := verifyStaged(p, currentVersion); err != nil {
 		log.Printf("[update] 暂存的新版本未通过校验，已丢弃，继续运行当前版本：%v", err)
 		cleanStaged(p)
 		_ = os.Remove(p.Marker)
 		return Continue, State{FailedStage: true, Detail: "新版本校验失败，已丢弃：" + err.Error()}
 	}
 
+	if err := removeBackupVersion(p); err != nil {
+		return Continue, State{FailedStage: true, Detail: "清除旧备份版本信息失败：" + err.Error()}
+	}
 	if err := swap(p); err != nil {
 		log.Printf("[update] 换装失败，继续运行当前版本：%v", err)
 		cleanStaged(p)
 		_ = os.Remove(p.Marker)
 		return Continue, State{FailedStage: true, Detail: "换装失败：" + err.Error()}
 	}
+	if err := os.WriteFile(p.Old+".version", []byte(currentVersion), 0o600); err != nil {
+		log.Printf("[update] 保存回滚版本失败：%v", err)
+	}
 
 	// 换装成功。保留标记，交给下一次启动（跑的就是新版）确认是否稳定。
 	m.Attempts = 0
+	m.From = currentVersion
+	m.BootConfirmed = false
+	m.Degraded = nil
 	if m.StagedAt == 0 {
 		m.StagedAt = time.Now().Unix()
 	}
@@ -109,9 +119,18 @@ func applyStaged(p Paths) (Action, State) {
 // 计数只在 Go 代码跑起来后才递增，所以它覆盖的是"能执行但初始化时崩溃"
 // （配置不兼容、端口被占、DB 迁移炸了）这类故障；"根本无法 exec" 由换装前的
 // 冒烟测试挡住，两者合起来才是完整的。
-func confirmOrRollback(p Paths, m marker) (Action, State) {
+func confirmOrRollback(p Paths, m marker, guards ...RollbackGuard) (Action, State) {
+	if m.BootConfirmed {
+		return Continue, State{Degraded: m.Degraded}
+	}
 	m.Attempts++
 	if m.Attempts > maxAttempts {
+		for _, guard := range guards {
+			if err := guard(backupVersion(p)); err != nil {
+				log.Printf("[update] 已阻止自动回滚：%v", err)
+				return Continue, State{Pending: true, Detail: err.Error()}
+			}
+		}
 		if err := rollback(p); err != nil {
 			// 回滚都失败了就别再重启了，否则会陷入无限重启。清掉标记，
 			// 让进程按当前状态起——起不来的话用户至少能在日志里看到原因。
@@ -122,6 +141,7 @@ func confirmOrRollback(p Paths, m marker) (Action, State) {
 		log.Printf("[update] 新版本连续 %d 次启动失败，已回滚到 %s，退出以重启（exit %d）",
 			maxAttempts, orUnknown(m.From), ExitRestart)
 		_ = os.Remove(p.Marker)
+		_ = os.Remove(p.Old + ".version")
 		return Restart, State{RolledBack: true, Detail: fmt.Sprintf("新版本启动失败，已回滚到 %s", orUnknown(m.From))}
 	}
 	if err := writeMarker(p.Marker, m); err != nil {
@@ -137,11 +157,32 @@ func confirmOrRollback(p Paths, m marker) (Action, State) {
 // 由 main 在 HTTP 监听起来之后延迟调用：活过这段时间才算数，否则标记留在原地，
 // 下次启动继续累计尝试次数，直到触发回滚。
 func Settle() {
+	ConfirmBoot(nil)
+}
+
+// ConfirmBoot records component degradation separately from crash protection.
+func ConfirmBoot(degraded []string) {
 	p, err := ResolvePaths()
 	if err != nil {
 		return
 	}
-	settle(p)
+	confirmBoot(p, degraded)
+}
+
+func confirmBoot(p Paths, degraded []string) {
+	m, ok := readMarker(p.Marker)
+	if !ok || m.Attempts == 0 || m.BootConfirmed {
+		return
+	}
+	if len(degraded) == 0 {
+		settle(p)
+		return
+	}
+	m.BootConfirmed = true
+	m.Degraded = degraded
+	if err := writeMarker(p.Marker, m); err != nil {
+		log.Printf("[update] 保存启动确认失败：%v", err)
+	}
 }
 
 func settle(p Paths) {
@@ -159,7 +200,7 @@ func settle(p Paths) {
 const SettleDelay = 30 * time.Second
 
 // verifyStaged 校验暂存件：先比对 SHA256，再真正把它拉起来跑一次。
-func verifyStaged(p Paths) error {
+func verifyStaged(p Paths, currentVersion string) error {
 	want, err := os.ReadFile(p.Sum)
 	if err != nil {
 		return fmt.Errorf("读取校验和: %w", err)
@@ -170,6 +211,11 @@ func verifyStaged(p Paths) error {
 	}
 	if !strings.EqualFold(strings.TrimSpace(string(want)), got) {
 		return errors.New("SHA256 不匹配（下载损坏或被篡改）")
+	}
+	if ReleasePublicKey != "" {
+		if err := verifyStagedSignature(p, currentVersion, got); err != nil {
+			return fmt.Errorf("暂存版本签名: %w", err)
+		}
 	}
 	return smokeTest(p.New)
 }
@@ -219,6 +265,7 @@ func swap(p Paths) error {
 		return fmt.Errorf("装入新版本: %w", err)
 	}
 	_ = os.Remove(p.Sum)
+	_ = os.Remove(p.New + ".release.json")
 	return nil
 }
 
@@ -241,7 +288,7 @@ func rollback(p Paths) error {
 
 // Rollback 是 /api/update/rollback 的实现：主动退回上一版本。
 // 只做换装，重启同样交给守护脚本（调用方随后以 ExitRestart 退出）。
-func Rollback() error {
+func Rollback(currentVersion string, guard RollbackGuard) error {
 	p, err := ResolvePaths()
 	if err != nil {
 		return err
@@ -249,9 +296,15 @@ func Rollback() error {
 	if _, err := os.Stat(p.Old); err != nil {
 		return errors.New("没有可回滚的上一版本（" + p.Old + " 不存在）")
 	}
+	if err := guard(backupVersion(p)); err != nil {
+		return err
+	}
 	cleanStaged(p)
 	if err := smokeTest(p.Old); err != nil {
 		return fmt.Errorf("上一版本无法执行，拒绝回滚: %w", err)
+	}
+	if err := removeBackupVersion(p); err != nil {
+		return err
 	}
 	// 交换当前与备份：回滚之后还能再滚回来。
 	tmp := p.Current + ".swap"
@@ -265,6 +318,8 @@ func Rollback() error {
 	}
 	if err := os.Rename(tmp, p.Old); err != nil {
 		log.Printf("[update] 回滚后整理备份失败（不影响运行）：%v", err)
+	} else if err := os.WriteFile(p.Old+".version", []byte(currentVersion), 0o600); err != nil {
+		log.Printf("[update] 保存回滚版本失败：%v", err)
 	}
 	_ = os.Remove(p.Marker)
 	return nil

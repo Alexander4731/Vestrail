@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,116 @@ import (
 
 	"github.com/Alexander4731/Vestrail/internal/testutil"
 )
+
+func BenchmarkTrafficArchive12000Rows(b *testing.B) {
+	store, err := OpenStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+	payload := strings.Repeat("x", 4096)
+	tx, err := store.DB().Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := range 12000 {
+		id := fmt.Sprint(i)
+		if _, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?, 'fixture.example','GET','/fixture','https://fixture.example/fixture',200,'text/plain',0,4096,'')`, id, i); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,resp_body) VALUES(?,'','',?)`, id, []byte(payload)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		b.Fatal(err)
+	}
+	for _, mode := range []struct {
+		name     string
+		streamed bool
+	}{{"legacy", false}, {"ndjson", true}} {
+		b.Run(mode.name, func(b *testing.B) {
+			parent := b.TempDir()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				count, _, err := store.ExportArchiveHosts([]string{"fixture.example"}, filepath.Join(parent, fmt.Sprint(i)), mode.streamed)
+				if err != nil || count != 12000 {
+					b.Fatalf("count=%d err=%v", count, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTrafficArchiveHasTrafficWithoutOpeningStore(t *testing.T) {
+	tests := []struct {
+		name     string
+		manifest string
+		present  bool
+		wantErr  bool
+	}{
+		{name: "no manifest"},
+		{name: "empty", manifest: `{"version":1,"exchanges":[],"blobs":[]}`},
+		{name: "exchanges", manifest: `{"version":1,"exchanges":[{"id":"fixture"}],"blobs":[]}`, present: true},
+		{name: "blobs only", manifest: `{"version":1,"blobs":["fixture"]}`, present: true},
+		{name: "corrupt", manifest: `{"version":1`, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if test.manifest != "" {
+				if err := os.WriteFile(filepath.Join(dir, "traffic.json"), []byte(test.manifest), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			present, err := ArchiveHasTraffic(dir)
+			if present != test.present || (err != nil) != test.wantErr {
+				t.Fatalf("ArchiveHasTraffic = %t, %v, want present=%t error=%t", present, err, test.present, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestStreamedTrafficArchiveChecksCountAndImportsAtomically(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "traffic.json"), []byte(`{"version":2}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	record := `{"id":"v6-fixture","host":"fixture.example","method":"GET","url":"https://fixture.example/","status":200}` + "\n"
+	if err := os.WriteFile(filepath.Join(root, ArchiveStreamName), []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(t.TempDir(), "journal.json")
+	if err := store.RestoreArchiveTraffic(root, journal, 2, true); err == nil {
+		t.Fatal("stream count mismatch was accepted")
+	}
+	if _, _, err := store.Get("v6-fixture"); err == nil {
+		t.Fatal("failed import left a hot exchange")
+	}
+	if err := store.RestoreArchiveTraffic(root, journal, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Get("v6-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	exported := t.TempDir()
+	count, ids, err := store.ExportArchiveHosts([]string{"fixture.example"}, exported, true)
+	if err != nil || count != 1 || len(ids["fixture.example"]) != 1 {
+		t.Fatalf("stream export count=%d ids=%v err=%v", count, ids, err)
+	}
+	has, err := ArchiveHasTraffic(exported)
+	if err != nil || !has {
+		t.Fatalf("stream archive traffic detection failed: %v", err)
+	}
+}
 
 func TestTrafficArchiveRoundTripAndCurrentRowWins(t *testing.T) {
 	trafficDir := testutil.TempDir(t)
@@ -139,6 +250,31 @@ func TestRecoverArchiveHostDeleteStageCompletesAfterPostgresCommit(t *testing.T)
 	var count int
 	if err := tr.DB().QueryRow(`SELECT count(*) FROM exchanges WHERE host=?`, host).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("exchange count=%d err=%v, want 0", count, err)
+	}
+}
+
+func TestRecoverArchiveExactDeletePreservesLaterTraffic(t *testing.T) {
+	tr, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	const host = "archive-test.invalid"
+	insertArchiveRecoveryExchange(t, tr, "exported", host)
+	insertArchiveRecoveryExchange(t, tr, "arrived-later", host)
+	stage, err := tr.StageDeleteExchangeIDsForArchive([]string{"exported"}, 19, 44)
+	if err != nil {
+		t.Fatal(err)
+	}
+	simulateTrafficStageProcessExit(t, stage)
+	if err := tr.RecoverExactArchiveDeleteStages(func(id, taskID int64) (bool, error) {
+		return id == 19 && taskID == 44, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := tr.DB().QueryRow(`SELECT id FROM exchanges WHERE host=?`, host).Scan(&id); err != nil || id != "arrived-later" {
+		t.Fatalf("remaining traffic: %q, %v", id, err)
 	}
 }
 

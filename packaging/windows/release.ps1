@@ -11,29 +11,34 @@ New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $work = (Resolve-Path -LiteralPath $WorkDirectory).Path
 $output = (Resolve-Path -LiteralPath $OutputDirectory).Path
 
-# This immutable, previously smoke-tested package supplies ONLY third-party
-# runtimes. build.ps1 compiles both application executables from this checkout,
-# copies this checkout's skills, and installs their locked browser dependencies.
-$runtimeURL = 'https://github.com/Alexander4731/Vestrail/releases/download/0.3.17/artex-0.3.17-windows-amd64.zip'
-$runtimeSHA256 = 'b0955839a03b0315e8496b69351bffa8c09b4db65d5ac8af9d14a5c60a7daaf6'
-$archive = Join-Path $work 'runtime-source.zip'
-Invoke-WebRequest -Uri $runtimeURL -OutFile $archive
-if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $runtimeSHA256) {
-    throw 'The pinned Windows runtime source failed SHA-256 verification.'
+function Get-RuntimeArchive([string]$Name, [string]$Url, [string]$SHA256) {
+    $archive = Join-Path $work "$Name.zip"
+    Invoke-WebRequest -Uri $Url -OutFile $archive -MaximumRetryCount 2
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $SHA256) {
+        throw "SHA-256 verification failed for $Name."
+    }
+    return $archive
 }
-$source = Join-Path $work 'runtime-source'
-Expand-Archive -LiteralPath $archive -DestinationPath $source
-$runtime = Join-Path $source 'artex-0.3.17-windows-amd64/runtime'
-$pythonArchive = Join-Path $work 'python.zip'
-Compress-Archive -Path (Join-Path $runtime 'python/*') -DestinationPath $pythonArchive
 
-& (Join-Path $PSScriptRoot 'build.ps1') -Version $Version `
-    -PostgreSQLRoot (Join-Path $runtime 'pgsql') `
-    -NodeRoot (Join-Path $runtime 'node') `
-    -PythonArchive $pythonArchive `
-    -ChromeRoot (Join-Path $runtime 'chrome') `
-    -VCRuntimeDirectory (Join-Path $runtime 'node') `
-    -OutputDirectory $output
+# PostgreSQL stays on major version 17 for existing portable data directories.
+$postgresArchive = Get-RuntimeArchive 'postgresql-17.12' 'https://get.enterprisedb.com/postgresql/postgresql-17.12-1-windows-x64-binaries.zip' 'a2cd8a774389347b70be7748ac4a37ef43cb6ee539c5fc3e85ae264b15e4a04c'
+$nodeArchive = Get-RuntimeArchive 'node-24.22.3' 'https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip' 'e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f'
+$chromeArchive = Get-RuntimeArchive 'chrome-158.0.8127.88' 'https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/win64/chrome-win64.zip' 'fda73ca9ffc7f02c5c85165cb472152540a76a7cecd8ec11314ea781e4454109'
+$pythonArchive = Get-RuntimeArchive 'python-3.14.10' 'https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip' '90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159'
+$pgSource = Join-Path $work 'postgresql-source'
+$nodeSource = Join-Path $work 'node-source'
+Expand-Archive -LiteralPath $postgresArchive -DestinationPath $pgSource
+Expand-Archive -LiteralPath $nodeArchive -DestinationPath $nodeSource
+
+$buildInputs = @{
+    Version = $Version
+    PostgreSQLRoot = Join-Path $pgSource 'pgsql'
+    NodeRoot = Join-Path $nodeSource 'node-v24.22.3-win-x64'
+    PythonArchive = $pythonArchive
+    ChromeArchive = $chromeArchive
+    OutputDirectory = $output
+}
+& (Join-Path $PSScriptRoot 'build.ps1') @buildInputs
 
 $package = Join-Path $output "vestrail-$($Version.TrimStart('v'))-windows-amd64"
 # Package before smoke testing: no generated passwords, config or databases can

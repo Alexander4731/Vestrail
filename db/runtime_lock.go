@@ -3,12 +3,15 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 )
 
 const runtimeLockKey int64 = 7337741003
+
+var ErrRuntimeLockHeld = errors.New("已有实例正在运行此数据库的任务")
 
 type RuntimeLock struct {
 	conn   *sql.Conn
@@ -30,7 +33,7 @@ func (d *DB) AcquireRuntimeLock(ctx context.Context, lost func(error)) (*Runtime
 		if err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("已有实例正在运行此数据库的任务")
+		return nil, ErrRuntimeLockHeld
 	}
 	monitor, cancel := context.WithCancel(ctx)
 	lock := &RuntimeLock{conn: conn, cancel: cancel, done: make(chan struct{})}
