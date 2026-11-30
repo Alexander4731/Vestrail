@@ -25,6 +25,7 @@ DECLARE
     body TEXT := '';
     tool_name TEXT := '';
 BEGIN
+    IF current_setting('vestrail.skip_triggers', true) = 'on' THEN RETURN NEW; END IF;
     IF TG_TABLE_NAME='tasks' THEN
         task_row := NEW;
         IF TG_OP='INSERT' THEN event := 'task_create';

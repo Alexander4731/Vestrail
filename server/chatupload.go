@@ -2,7 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -10,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Alexander4731/Vestrail/db"
+	"github.com/Alexander4731/Vestrail/internal/rootio"
 )
 
 // maxChatUpload caps a single chat-attachment upload request (memory + spill).
@@ -80,10 +84,22 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	if err := root.MkdirAll(filepath.Join(sub, id, "uploads"), 0o755); err != nil {
-		writeErr(w, 500, "建目录失败: "+err.Error())
+	parent, name, err := rootio.Parent(root, filepath.Join(sub, id, "uploads"), true)
+	if err != nil {
+		workspaceMutationError(w, err)
 		return
 	}
+	defer parent.Close()
+	if err := parent.Mkdir(name, 0o755); err != nil && !os.IsExist(err) {
+		workspaceMutationError(w, err)
+		return
+	}
+	uploads, err := rootio.OpenDir(parent, name)
+	if err != nil {
+		workspaceMutationError(w, err)
+		return
+	}
+	defer uploads.Close()
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		writeErr(w, 400, "解析上传失败或超出大小限制: "+err.Error())
@@ -101,36 +117,46 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		dest := uniqueUploadPath(dir, name)
-		rel, err := filepath.Rel(s.m.dir, dest)
+		base, err := saveChatAttachment(uploads, hdr, name)
 		if err != nil {
-			writeErr(w, 400, "非法路径")
-			return
-		}
-		if err := saveUpload(root, hdr, rel); err != nil {
 			writeErr(w, 500, "保存失败: "+err.Error())
 			return
 		}
-		base := filepath.Base(dest)
-		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
+		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: filepath.Join(dir, base)})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
-// uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
-// so re-uploading the same filename never clobbers a prior attachment.
-func uniqueUploadPath(dir, name string) string {
-	dest := filepath.Join(dir, name)
-	if _, err := os.Stat(dest); os.IsNotExist(err) {
-		return dest
+// saveChatAttachment reserves each name atomically against concurrent uploads.
+func saveChatAttachment(root *os.Root, hdr *multipart.FileHeader, name string) (string, error) {
+	src, err := hdr.Open()
+	if err != nil {
+		return "", err
 	}
+	defer src.Close()
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
-	for i := 1; ; i++ {
-		cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-		if _, err := os.Stat(cand); os.IsNotExist(err) {
-			return cand
+	for index := 0; ; index++ {
+		candidate := name
+		if index > 0 {
+			candidate = fmt.Sprintf("%s-%d%s", stem, index, ext)
 		}
+		if !workspacePlainName(candidate) {
+			return "", rootio.ErrUnsafePath
+		}
+		file, err := root.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, err = io.Copy(file, src)
+		if err = errors.Join(err, file.Close()); err != nil {
+			_ = root.Remove(candidate)
+			return "", err
+		}
+		return candidate, nil
 	}
 }
 

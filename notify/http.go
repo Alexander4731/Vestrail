@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"syscall"
@@ -45,8 +46,25 @@ func allowLocalTargets() bool {
 // **不拒绝** RFC1918 私网：内网自建 Mattermost / SMTP 中继是很常见的合法用法，
 // 把它们一并挡掉会让功能在真实环境里直接不可用。这条取舍是刻意的——
 // 防护要挡住真正敏感的目标，同时不能把正常部署一起废掉。
+var (
+	notifyNAT64       = netip.MustParsePrefix("64:ff9b::/96")
+	alibabaMetadataIP = netip.MustParseAddr("100.100.100.200")
+	awsIPv6MetadataIP = netip.MustParseAddr("fd00:ec2::254")
+	ipv4MetadataIP    = netip.MustParseAddr("169.254.169.254")
+)
+
+func alwaysBlockedDialIP(addr netip.Addr) bool {
+	addr = addr.WithZone("").Unmap()
+	return notifyNAT64.Contains(addr) || addr == alibabaMetadataIP || addr == awsIPv6MetadataIP || addr == ipv4MetadataIP
+}
+
 func isBlockedDialIP(ip net.IP) bool {
-	if ip == nil {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if alwaysBlockedDialIP(addr) {
 		return true
 	}
 	// IPv4-mapped IPv6（::ffff:127.0.0.1）要还原成 IPv4 再判，否则绕过检查。
@@ -65,19 +83,19 @@ func isBlockedDialIP(ip net.IP) bool {
 // 真正连接时解析到内网）与重定向（虽然我们已拒绝跨主机跳转，但同主机跳转
 // 仍可能把路径指到别处）。
 func blockInternalDial(_, address string, _ syscall.RawConn) error {
-	if allowLocalTargets() {
-		return nil
-	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	addr, parseErr := netip.ParseAddr(host)
+	if parseErr != nil {
 		return fmt.Errorf("无法解析目标地址 %q", host)
 	}
-	if isBlockedDialIP(ip) {
-		return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
+	if alwaysBlockedDialIP(addr) {
+		return errors.New("拒绝投递到保留的元数据或 NAT64 地址")
+	}
+	if !allowLocalTargets() && isBlockedDialIP(net.IP(addr.WithZone("").AsSlice())) {
+		return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", addr, AllowLocalTargetsEnv)
 	}
 	return nil
 }
@@ -98,7 +116,23 @@ func newNotifyTransport(base http.RoundTripper, environment bool) *http.Transpor
 	}
 	t.Proxy = nil
 	if environment {
-		t.Proxy = http.ProxyFromEnvironment
+		t.Proxy = func(req *http.Request) (*url.URL, error) {
+			proxy, err := http.ProxyFromEnvironment(req)
+			if err != nil || proxy == nil {
+				return proxy, err
+			}
+			host := req.URL.Hostname()
+			if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+				if alwaysBlockedDialIP(ip) || (!allowLocalTargets() && isBlockedDialIP(net.IP(ip.WithZone("").AsSlice()))) {
+					return nil, errors.New("拒绝代理投递到受保护的地址")
+				}
+				return proxy, nil
+			}
+			if allowLocalTargets() {
+				return proxy, nil
+			}
+			return nil, errors.New("代理投递由远端解析域名，无法验证目标地址。请使用直连或显式允许本机投递")
+		}
 	}
 	t.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: blockInternalDial}).DialContext
 	// A custom TLS dialer would bypass DialContext and its address guard.
@@ -246,7 +280,7 @@ func redactTransportError(err error) string {
 			host = u.Host
 		}
 		if uerr.Err != nil {
-			return fmt.Sprintf("%s %s: %s", uerr.Op, host, uerr.Err)
+			return fmt.Sprintf("%s %s: %s", uerr.Op, host, redactURLsInText(uerr.Err.Error()))
 		}
 		return fmt.Sprintf("%s %s: 未知错误", uerr.Op, host)
 	}
@@ -262,7 +296,10 @@ func redactURLsInText(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); {
 		rest := s[i:]
-		if strings.HasPrefix(rest, "http://") || strings.HasPrefix(rest, "https://") {
+		if strings.HasPrefix(strings.ToLower(rest[:min(len(rest), 8)]), "http://") ||
+			strings.EqualFold(rest[:min(len(rest), 8)], "https://") ||
+			strings.EqualFold(rest[:min(len(rest), 9)], "socks5://") ||
+			strings.EqualFold(rest[:min(len(rest), 10)], "socks5h://") {
 			end := len(rest)
 			if j := strings.IndexAny(rest, " \t\n\"'"); j >= 0 {
 				end = j

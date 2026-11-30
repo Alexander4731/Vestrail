@@ -442,7 +442,7 @@ func (g *workerFailureGuard) hasAlternatingCycleOrErrorLoopLocked() bool {
 func readOnlyProgressTool(name string) bool {
 	switch name {
 	case "Read", "Grep", "Glob", "LS", "TodoWrite", "Write", "Edit", "MultiEdit",
-		"Skill", "SearchExtraTools", "ExecuteExtraTool",
+		"Skill", "SearchExtraTools",
 		"list_facts", "node_detail", "list_assets", "get_worker_trace", "get_worker_output",
 		"traffic_search", "traffic_get", "traffic_blob",
 		"shell_read", "shell_list", "shell_close",

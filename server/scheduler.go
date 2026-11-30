@@ -74,9 +74,15 @@ func (sc *Scheduler) step() {
 	}
 	sort.Slice(runs, func(i, j int) bool { return runs[i].ID < runs[j].ID })
 	for _, r := range runs {
+		if len(r.Message) > maxTriggerMessageBytes {
+			if err := sc.pg.FailOversizedQueuedTrigger(ctx, r.ID); err != nil {
+				log.Printf("[scheduler] 标记超长事件 %d 失败: %v", r.ID, err)
+			}
+			continue
+		}
 		cfg := sc.s.readTriggerBehavior(r.AgentKey)
 		sc.s.queueMu.Lock()
-		if len(sc.s.triggerQ[r.AgentKey]) >= 32 || len(r.Message) > maxTriggerMessageBytes {
+		if len(sc.s.triggerQ[r.AgentKey]) >= 32 {
 			sc.s.queueMu.Unlock()
 			if err := sc.pg.ReleaseTriggerRuns(ctx, []int64{r.ID}); err != nil {
 				log.Printf("[scheduler] 归还事件 %d: %v", r.ID, err)

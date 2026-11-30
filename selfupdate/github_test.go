@@ -1,7 +1,9 @@
 package selfupdate
 
 import (
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -24,6 +26,15 @@ func TestPrivateReleaseMetadataChecksumsAndDownload(t *testing.T) {
 	payload := "release archive bytes"
 	sum := sha256.Sum256([]byte(payload))
 	wantSum := hex.EncodeToString(sum[:])
+	manifest := wantSum + "  vestrail-0.3.16-darwin-arm64.zip\n"
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := ReleasePublicKey
+	ReleasePublicKey = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { ReleasePublicKey = oldKey })
+	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte("vestrail-release-v1\n"+Repo+"\nv0.3.16\n"+manifest)))
 	client := NewClient("")
 	seen := map[string]bool{}
 	client.Transport = updateTransportFunc(func(req *http.Request) (*http.Response, error) {
@@ -42,13 +53,16 @@ func TestPrivateReleaseMetadataChecksumsAndDownload(t *testing.T) {
 			}
 			return updateResponse(req, 200, fmt.Sprintf(`{"tag_name":"v0.3.16","assets":[
 				{"name":"SHA256SUMS","url":"https://api.github.com/repos/%s/releases/assets/1","browser_download_url":"https://github.com/unusable-sums"},
+				{"name":"SHA256SUMS.sig","url":"https://api.github.com/repos/%s/releases/assets/3"},
 				{"name":"vestrail-0.3.16-darwin-arm64.zip","url":"https://api.github.com/repos/%s/releases/assets/2","browser_download_url":"https://github.com/unusable-zip","size":%d}
-			]}`, Repo, Repo, len(payload))), nil
+			]}`, Repo, Repo, Repo, len(payload))), nil
 		case "https://api.github.com/repos/" + Repo + "/releases/assets/1":
 			if req.Header.Get("Accept") != "application/octet-stream" {
 				t.Fatal("checksum request must ask for binary data")
 			}
-			return updateResponse(req, 200, wantSum+"  vestrail-0.3.16-darwin-arm64.zip\n"), nil
+			return updateResponse(req, 200, manifest), nil
+		case "https://api.github.com/repos/" + Repo + "/releases/assets/3":
+			return updateResponse(req, 200, signature), nil
 		case "https://api.github.com/repos/" + Repo + "/releases/assets/2":
 			if req.Header.Get("Accept") != "application/octet-stream" {
 				t.Fatal("archive request must ask for binary data")
@@ -83,8 +97,8 @@ func TestPrivateReleaseMetadataChecksumsAndDownload(t *testing.T) {
 	if got != sums[asset.Name] || got != wantSum || readAll(t, dst) != payload {
 		t.Fatal("downloaded archive/checksum mismatch")
 	}
-	if len(seen) != 4 {
-		t.Fatalf("expected metadata, sums, archive API and CDN requests, got %d", len(seen))
+	if len(seen) != 5 {
+		t.Fatalf("expected metadata, sums, signature, archive API and CDN requests, got %d", len(seen))
 	}
 }
 

@@ -39,9 +39,6 @@ func (t *Traffic) checkHTTPGate(f *mproxy.Flow) bool {
 	if f == nil || f.Request == nil || f.Request.URL == nil {
 		return true
 	}
-	if f.Request.Method == http.MethodConnect {
-		return true
-	}
 	gp := t.httpGate.Load()
 	if gp == nil || *gp == nil {
 		return true
@@ -62,7 +59,16 @@ func (t *Traffic) checkHTTPGate(f *mproxy.Flow) bool {
 			}
 		}
 	}
+	if f.Request.Method == http.MethodConnect {
+		target.Scheme = "https"
+		if f.ConnContext != nil && f.ConnContext.ConnectAuthority != "" {
+			target.Host = f.ConnContext.ConnectAuthority
+		}
+	}
 	allowed, code, reason := (*gp)(ctx, f.Request.Method, target.String(), resolvedIPs...)
+	if allowed && f.Request.Method == http.MethodConnect && (f.ConnContext == nil || !f.ConnContext.Intercept) {
+		allowed, code, reason = false, http.StatusForbidden, "透明隧道无法检查隧道内请求"
+	}
 	if allowed {
 		return true
 	}

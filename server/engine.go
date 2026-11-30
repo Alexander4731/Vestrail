@@ -145,12 +145,6 @@ type Engine struct {
 	approvalMu     sync.Mutex
 	approvalPaused map[int64]ApprovalPausedWorker
 
-	// steerBox queues planner course-corrections for a running work (keyed by intent
-	// id). The worker's PreToolUse hook drains it before its next tool call and hands
-	// the message to the model (blocking that call) so it re-plans — no kill needed.
-	steerMu  sync.Mutex
-	steerBox map[int64][]string
-
 	plannerRound   sync.Map // taskID -> int, planner round counter (for UI round separators)
 	plannerHealth  sync.Map // taskID -> PlannerHealthSnapshot
 	budgetConfigMu sync.Mutex
@@ -190,6 +184,7 @@ type workExecution struct {
 	done     chan error
 	action   string // user action: pause | cancel
 	settling bool
+	steering []string
 }
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
@@ -538,7 +533,7 @@ func newEngine(m *Manager, root context.Context) *Engine {
 		resources:   newIntentResourceTracker(),
 		execCancel:  map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		adHocCancel: map[string]context.CancelCauseFunc{}, adHocCtx: map[string]context.Context{},
-		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
+		work:     map[int64]*workExecution{},
 		runtimes: map[string]*taskRuntime{}}
 }
 
@@ -556,13 +551,11 @@ func (e *Engine) detachWork(intentID int64) (action string, complete func(error)
 	run := e.work[intentID]
 	if run != nil {
 		run.settling = true
+		run.steering = nil
 		action = run.action
 		run.cancel(agent.AbortWorkFinished) // release resources (no-op if already cancelled)
 	}
 	e.workMu.Unlock()
-	e.steerMu.Lock()
-	delete(e.steerBox, intentID) // drop any undelivered steering for a finished work
-	e.steerMu.Unlock()
 	if run == nil {
 		return action, func(error) {}
 	}
@@ -654,31 +647,29 @@ func (e *Engine) SteerWork(intentID int64, msg string) error {
 		return fmt.Errorf("纠偏消息不能为空")
 	}
 	e.workMu.Lock()
-	running := e.work[intentID] != nil
-	e.workMu.Unlock()
-	if !running {
+	defer e.workMu.Unlock()
+	run := e.work[intentID]
+	if run == nil || run.settling || run.action != "" {
 		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或未被领取）", intentID)
 	}
-	e.steerMu.Lock()
-	e.steerBox[intentID] = append(e.steerBox[intentID], msg)
-	e.steerMu.Unlock()
+	if len(run.steering) >= 16 {
+		return fmt.Errorf("纠偏队列已满")
+	}
+	run.steering = append(run.steering, msg)
 	return nil
 }
 
 // drainSteer pops the oldest queued steering message for intentID (FIFO), if any.
 func (e *Engine) drainSteer(intentID int64) (string, bool) {
-	e.steerMu.Lock()
-	defer e.steerMu.Unlock()
-	q := e.steerBox[intentID]
-	if len(q) == 0 {
+	e.workMu.Lock()
+	defer e.workMu.Unlock()
+	run := e.work[intentID]
+	if run == nil || run.settling || len(run.steering) == 0 {
 		return "", false
 	}
-	msg := q[0]
-	if len(q) == 1 {
-		delete(e.steerBox, intentID)
-	} else {
-		e.steerBox[intentID] = q[1:]
-	}
+	msg := run.steering[0]
+	run.steering[0] = ""
+	run.steering = run.steering[1:]
 	return msg, true
 }
 

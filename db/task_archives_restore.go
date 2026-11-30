@@ -249,6 +249,9 @@ func (d *DB) RestoreTaskArchiveStreams(ctx context.Context, archiveID int64, sna
 		return nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec(`SET LOCAL vestrail.skip_triggers = 'on'`); err != nil {
+		return nil, err
+	}
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return nil, err
 	}
@@ -377,11 +380,55 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if snapshot.FormatVersion < 4 {
 		warnings = append(warnings, "旧归档未包含权威执行回执和恢复历史；不能从审批摘要推断完整执行证据")
 	}
+	if err := advanceArchiveSequences(tx); err != nil {
+		return nil, err
+	}
 	warningsRaw, _ := json.Marshal(warnings)
 	if _, err := tx.Exec(`UPDATE task_archives SET warnings=$2,phase='database_restored',progress=85,error='' WHERE id=$1`, archiveID, string(warningsRaw)); err != nil {
 		return nil, err
 	}
 	return warnings, tx.Commit()
+}
+
+// Explicit IDs do not advance PostgreSQL sequences. Take the sequence's DDL
+// lock only when advancement may be necessary, then reread its state before
+// restarting it transactionally. Concurrent nextval calls cannot be rewound.
+func advanceArchiveSequences(tx *sql.Tx) error {
+	_, err := tx.Exec(`DO $advance$
+DECLARE
+    table_name text;
+    sequence_name regclass;
+    highest bigint;
+    allocated bigint;
+    used boolean;
+    cache_size bigint;
+BEGIN
+    FOREACH table_name IN ARRAY ARRAY[
+        'activity','assets','coverage_attempts','coverage_checks','coverage_plans',
+        'execution_recovery_decisions','exploration_nodes','explorations',
+        'finding_retests','finding_traffic_bindings','finding_verification_attempts',
+        'findings','goal_assessments','intent_run_receipts','intercept_pending',
+        'llm_records','llm_usage','skill_usage','task_constraints','task_scope','tasks',
+        'tool_execution_events','tool_usage','traffic_evidence_snapshots'
+    ] LOOP
+        sequence_name := pg_get_serial_sequence(table_name, 'id')::regclass;
+        CONTINUE WHEN sequence_name IS NULL;
+        EXECUTE format('SELECT max(id) FROM %I', table_name) INTO highest;
+        CONTINUE WHEN highest IS NULL;
+        EXECUTE format('SELECT last_value, is_called FROM %s', sequence_name) INTO allocated, used;
+        CONTINUE WHEN allocated > highest OR (allocated = highest AND used);
+        SELECT seqcache INTO cache_size FROM pg_sequence WHERE seqrelid=sequence_name;
+        EXECUTE format('ALTER SEQUENCE %s CACHE %s', sequence_name, cache_size);
+        EXECUTE format('SELECT last_value, is_called FROM %s', sequence_name) INTO allocated, used;
+        IF allocated < highest OR (allocated = highest AND NOT used) THEN
+            EXECUTE format('ALTER SEQUENCE %s RESTART WITH %s', sequence_name, highest + 1);
+        END IF;
+    END LOOP;
+END; $advance$`)
+	if err != nil {
+		return fmt.Errorf("advance restored archive sequences: %w", err)
+	}
+	return nil
 }
 
 func restoreExplorationStub(tx *sql.Tx, raw json.RawMessage, expID int64) error {
@@ -918,6 +965,11 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
 			}
 			row["decision_source"] = source
 		}
+		ruleID, _ := jsonInt64(row["rule_id"])
+		if ruleID <= 0 || !rowExists(tx, "intercept_rules", ruleID) {
+			row["rule_id"] = nil
+		}
+		row["conversation_id"] = nil
 		if status, _ := row["status"].(string); status == "pending" {
 			row["status"] = "timeout"
 			row["reason"] = "任务归档期间审批已超时"

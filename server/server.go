@@ -29,6 +29,7 @@ import (
 	"github.com/Alexander4731/Vestrail/llmpool"
 	"github.com/Alexander4731/Vestrail/llmrec"
 	"github.com/Alexander4731/Vestrail/report"
+	"github.com/Alexander4731/Vestrail/selfupdate"
 	"github.com/Alexander4731/Vestrail/traffic"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -43,14 +44,16 @@ var BuildVersion = "dev"
 // Server exposes the Vestrail backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	stop          context.CancelCauseFunc
-	backgroundMu  sync.Mutex
-	backgroundWG  sync.WaitGroup
-	stopping      bool
-	m             *Manager
-	engine        *Engine
-	ctx           context.Context
-	browserNotify *BrowserNotifyHub
+	installLock       *selfupdate.InstallLock
+	stop              context.CancelCauseFunc
+	backgroundMu      sync.Mutex
+	backgroundWG      sync.WaitGroup
+	stopping          bool
+	m                 *Manager
+	engine            *Engine
+	ctx               context.Context
+	browserNotify     *BrowserNotifyHub
+	browserNotifyOnce sync.Once
 
 	skillDir        string // root directory for skill subdirectories
 	trustedProxies  []netip.Prefix
@@ -171,14 +174,18 @@ type triggeredRun struct {
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
 }
 
-func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
+func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, locks ...*selfupdate.InstallLock) *Server {
 	ctx, stop := context.WithCancelCause(ctx)
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
 	recoverSkillBackups(skillDir)
-	s := &Server{m: m, engine: newEngine(m, ctx), ctx: ctx, stop: stop, skillDir: skillDir, jwtKey: key, trustedProxies: configuredTrustedProxies(), chatBusy: map[string]bool{},
+	var lock *selfupdate.InstallLock
+	if len(locks) > 0 {
+		lock = locks[0]
+	}
+	s := &Server{browserNotify: newBrowserNotifyHub(), installLock: lock, m: m, engine: newEngine(m, ctx), ctx: ctx, stop: stop, skillDir: skillDir, jwtKey: key, trustedProxies: configuredTrustedProxies(), chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -1581,7 +1588,9 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.APIKey == "" {
 		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey // keep existing key if not re-entered
+		if mustMatchSavedTarget(cfg, s.llmCfg) {
+			cfg.APIKey = s.llmCfg.APIKey
+		}
 		s.cfgMu.Unlock()
 	}
 	if cfg.APIKey == "" {
@@ -1646,7 +1655,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	if req.ClientCompat != nil {
 		cfg.ClientCompat = *req.ClientCompat
 	}
-	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
+	// 显式选择 profile 时，只能复用该 profile 绑定到相同目标的 key。
 	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
 	// 会话头名同理：表单未带时用已存 profile 的值兜底。
 	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "" || req.ClientCompat == nil) {
@@ -1655,7 +1664,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 				cfg.ClientCompat = p.ClientCompat
 				cfg.OmitThoughtSignatures = p.OmitThoughtSignatures
 			}
-			if cfg.APIKey == "" {
+			if cfg.APIKey == "" && mustMatchSavedTarget(cfg, savedProfileTarget(p)) {
 				cfg.APIKey = p.APIKey
 			}
 			if cfg.SessionHeaderKey == "" {
@@ -1663,9 +1672,11 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if cfg.APIKey == "" {
+	if cfg.APIKey == "" && req.ProfileID == nil {
 		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey
+		if mustMatchSavedTarget(cfg, s.llmCfg) {
+			cfg.APIKey = s.llmCfg.APIKey
+		}
 		s.cfgMu.Unlock()
 	}
 	if cfg.APIKey == "" {
@@ -3955,6 +3966,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
+	if req.WebSearchProxy != nil {
+		_, _, brave, tavily, proxy := s.m.WebSearch()
+		if values[settingWebSearchProxy] != strings.TrimSpace(proxy) &&
+			((brave != "" && req.BraveKey == nil) || (tavily != "" && req.TavilyKey == nil)) {
+			writeErr(w, 400, savedCredentialTargetChanged)
+			return
+		}
+	}
 	if err := s.m.pg.SetSettingsAndAgentLimits(values, limits); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -4040,25 +4059,34 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		TavilyKey string `json:"tavily_search_api_key"`
 	}
 	// Empty body is fine — fall back entirely to the saved config below.
-	if err := decode(w, r, &req); err != nil && err != io.EOF {
-		writeBodyDecodeError(w, err, err.Error())
+	decodeErr := decode(w, r, &req)
+	if decodeErr != nil && decodeErr != io.EOF {
+		writeBodyDecodeError(w, decodeErr, decodeErr.Error())
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
-	if strings.TrimSpace(req.Backend) != "" {
-		backend = req.Backend
+	_, backend, storedBraveKey, storedTavilyKey, storedProxy := s.m.WebSearch()
+	storedBackend := backend
+	if requestedBackend := strings.TrimSpace(req.Backend); requestedBackend != "" {
+		backend = requestedBackend
 	}
 	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
 	// what's shown — including an intentional "clear proxy to test direct" before saving.
 	proxy := strings.TrimSpace(req.Proxy)
-	// API keys are secrets the form omits when already saved, so fall back to stored.
-	braveKey := storedBraveKey
-	if strings.TrimSpace(req.BraveKey) != "" {
-		braveKey = req.BraveKey
+	if decodeErr == io.EOF {
+		proxy = strings.TrimSpace(storedProxy)
 	}
-	tavilyKey := storedTavilyKey
-	if strings.TrimSpace(req.TavilyKey) != "" {
-		tavilyKey = req.TavilyKey
+	braveKey, tavilyKey := strings.TrimSpace(req.BraveKey), strings.TrimSpace(req.TavilyKey)
+	sameRoute := backend == storedBackend && proxy == strings.TrimSpace(storedProxy)
+	if sameRoute && braveKey == "" {
+		braveKey = storedBraveKey
+	}
+	if sameRoute && tavilyKey == "" {
+		tavilyKey = storedTavilyKey
+	}
+	if (backend == "brave-free" && braveKey == "") || (backend == "tavily" && tavilyKey == "") ||
+		(backend == deepSeekWebSearchBackend && !sameRoute) {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": savedCredentialTargetChanged, "backend": backend})
+		return
 	}
 	cfg := actool.WebSearchConfig{Backend: backend, BraveAPIKey: braveKey, TavilyAPIKey: tavilyKey, Proxy: proxy}
 	// Hard cap so a slow/blocked proxy can't hang the request.
@@ -4068,7 +4096,7 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	// 本来就是给用户自己确认的手段，真跑不通时下面的报错比预判更有信息量。
 	probeQuery := "test"
 	if strings.TrimSpace(backend) == deepSeekWebSearchBackend {
-		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = s.m.deepSeekSearchCreds()
+		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = s.m.deepSeekSearchCreds(proxy)
 		wall = 120 * time.Second
 		// 搜索词由 DeepSeek 端的模型自行决定，"test" 太空泛会让它跳过搜索直接作答。
 		probeQuery = "DeepSeek company official website"

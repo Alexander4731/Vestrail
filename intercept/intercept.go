@@ -126,15 +126,16 @@ type Reviewer func(ctx context.Context, profileID int64, prompt string, input Re
 // Interceptor loads intercept rules from the database and evaluates them on
 // tool calls. It is safe for concurrent use.
 type Interceptor struct {
-	db              *db.DB
-	mu              sync.RWMutex
-	cached          []compiledRule          // sorted by priority DESC; nil means not loaded yet
-	enabledTools    map[string]bool         // nil means not loaded yet
-	assetBlockRules []db.AssetInterceptRule // cached global asset block rules; nil means not loaded yet
-	assetRulesReady bool
-	pending         *pendingManager
-	reviewer        Reviewer            // nil = LLM fallback judge not wired
-	pendingObserver func(PendingNotice) // optional callback on new pending approval
+	db                 *db.DB
+	mu                 sync.RWMutex
+	cached             []compiledRule          // sorted by priority DESC; nil means not loaded yet
+	enabledTools       map[string]bool         // nil means not loaded yet
+	assetBlockRules    []db.AssetInterceptRule // cached global asset block rules; nil means not loaded yet
+	assetRulesReady    bool
+	assetRulesRevision uint64
+	pending            *pendingManager
+	reviewer           Reviewer            // nil = LLM fallback judge not wired
+	pendingObserver    func(PendingNotice) // optional callback on new pending approval
 }
 
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
@@ -178,6 +179,7 @@ func (i *Interceptor) Invalidate() {
 	i.enabledTools = nil
 	i.assetBlockRules = nil
 	i.assetRulesReady = false
+	i.assetRulesRevision++
 	i.mu.Unlock()
 }
 
@@ -684,43 +686,44 @@ func ruleMatchesNormalized(r compiledRule, toolName, sanitized, normalized strin
 	}
 }
 
-func (i *Interceptor) cachedAssetBlockRules() []db.AssetInterceptRule {
+func (i *Interceptor) cachedAssetBlockRules() ([]db.AssetInterceptRule, error) {
 	if i.db == nil {
-		return nil
+		return nil, fmt.Errorf("资产规则存储不可用")
 	}
 	i.mu.RLock()
 	if i.assetRulesReady {
 		out := i.assetBlockRules
 		i.mu.RUnlock()
-		return out
+		return out, nil
 	}
+	revision := i.assetRulesRevision
 	i.mu.RUnlock()
 	rules, err := i.db.ListAssetInterceptRules()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	i.mu.Lock()
+	defer i.mu.Unlock()
+	if revision != i.assetRulesRevision {
+		return nil, fmt.Errorf("资产规则正在更新")
+	}
 	if !i.assetRulesReady {
 		i.assetBlockRules = rules
 		i.assetRulesReady = true
 	} else {
 		rules = i.assetBlockRules
 	}
-	i.mu.Unlock()
-	return rules
+	return rules, nil
 }
 
 func (i *Interceptor) checkProxyAssetIntercept(ctx context.Context, rawURL string, resolvedIPs ...string) (allowed bool, reason string) {
-	if i.db == nil {
-		return true, ""
-	}
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" {
-		return true, ""
+	if err != nil || u.Hostname() == "" {
+		return false, "无法验证目标地址"
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	if host == "" {
-		return true, ""
+		return false, "无法验证目标地址"
 	}
 	var domains, ips []string
 	if ip := net.ParseIP(host); ip != nil {
@@ -741,17 +744,21 @@ func (i *Interceptor) checkProxyAssetIntercept(ctx context.Context, rawURL strin
 		}
 		urls = append(urls, pinned.String())
 	}
-	blockRules := i.cachedAssetBlockRules()
+	blockRules, err := i.cachedAssetBlockRules()
+	if err != nil {
+		return false, "无法加载全局资产规则"
+	}
 	var allowRules []db.AssetInterceptRule
 	if taskIDStr, _ := taskInfoFromCtx(ctx); taskIDStr != "" {
 		if tid, parseErr := strconv.ParseInt(taskIDStr, 10, 64); parseErr == nil && tid > 0 {
-			if tb, ta, splitErr := i.db.Assets().TaskInterceptRulesSplit(tid); splitErr == nil {
-				merged := make([]db.AssetInterceptRule, 0, len(blockRules)+len(tb))
-				merged = append(merged, blockRules...)
-				merged = append(merged, tb...)
-				blockRules = merged
-				allowRules = ta
+			tb, ta, splitErr := i.db.Assets().TaskInterceptRulesSplit(tid)
+			if splitErr != nil {
+				return false, "无法加载任务资产规则"
 			}
+			merged := make([]db.AssetInterceptRule, 0, len(blockRules)+len(tb))
+			merged = append(merged, blockRules...)
+			blockRules = append(merged, tb...)
+			allowRules = ta
 		}
 	}
 	dec := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, urls)
@@ -768,11 +775,19 @@ func (i *Interceptor) EvaluateHTTPRequest(ctx context.Context, method, rawURL st
 	if ok, blockReason := i.checkProxyAssetIntercept(ctx, rawURL, resolvedIPs...); !ok {
 		payload, _ := json.Marshal(map[string]any{"method": method, "url": rawURL})
 		msg := "[资产禁测边界拦截] " + blockReason
-		i.Log(ctx, 0, Decision{Action: "deny", RuleName: "asset_intercept", Message: msg}, "http_proxy", payload, "denied")
+		if i.db != nil {
+			i.Log(ctx, 0, Decision{Action: "deny", RuleName: "asset_intercept", Message: msg}, "http_proxy", payload, "denied")
+		}
 		return false, 403, msg
 	}
+	if method == "CONNECT" {
+		return true, 0, ""
+	}
 	cfg, cfgErr := i.LoadJudgeConfig()
-	if cfgErr == nil && !cfg.HTTPGateEnabled {
+	if cfgErr != nil {
+		return false, 503, "无法加载 HTTP 拦截配置"
+	}
+	if !cfg.HTTPGateEnabled {
 		return true, 0, ""
 	}
 	method = strings.ToUpper(strings.TrimSpace(method))

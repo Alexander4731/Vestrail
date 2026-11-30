@@ -2,11 +2,12 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 const runtimeLockKey int64 = 7337741003
@@ -14,7 +15,7 @@ const runtimeLockKey int64 = 7337741003
 var ErrRuntimeLockHeld = errors.New("已有实例正在运行此数据库的任务")
 
 type RuntimeLock struct {
-	conn   *sql.Conn
+	conn   *pgx.Conn
 	cancel context.CancelFunc
 	done   chan struct{}
 	once   sync.Once
@@ -23,13 +24,18 @@ type RuntimeLock struct {
 // AcquireRuntimeLock pins exclusive runtime ownership to a dedicated PostgreSQL
 // session. Losing that session cancels execution rather than silently reacquiring.
 func (d *DB) AcquireRuntimeLock(ctx context.Context, lost func(error)) (*RuntimeLock, error) {
-	conn, err := d.Conn(ctx)
+	if d.dsn == "" {
+		return nil, errors.New("数据库连接配置不可用，无法获取运行锁")
+	}
+	conn, err := pgx.Connect(ctx, d.dsn)
 	if err != nil {
 		return nil, err
 	}
 	var acquired bool
-	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, runtimeLockKey).Scan(&acquired); err != nil || !acquired {
-		conn.Close()
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, runtimeLockKey).Scan(&acquired); err != nil || !acquired {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = conn.Close(closeCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -47,7 +53,7 @@ func (d *DB) AcquireRuntimeLock(ctx context.Context, lost func(error)) (*Runtime
 				return
 			case <-ticker.C:
 				ping, stop := context.WithTimeout(monitor, 2*time.Second)
-				err := conn.PingContext(ping)
+				err := conn.Ping(ping)
 				stop()
 				if err != nil {
 					if monitor.Err() == nil && lost != nil {
@@ -67,7 +73,6 @@ func (l *RuntimeLock) Close() {
 		<-l.done
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, _ = l.conn.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, runtimeLockKey)
-		_ = l.conn.Close()
+		_ = l.conn.Close(ctx)
 	})
 }

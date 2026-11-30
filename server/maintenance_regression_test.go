@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -212,6 +214,13 @@ func TestTrustedProxyCIDRs(t *testing.T) {
 }
 
 func TestUpdateTargetMismatchAndStatus(t *testing.T) {
+	key, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousKey := selfupdate.ReleasePublicKey
+	selfupdate.ReleasePublicKey = base64.StdEncoding.EncodeToString(key)
+	t.Cleanup(func() { selfupdate.ReleasePublicKey = previousKey })
 	relCache.mu.Lock()
 	prev, prevErr, at := relCache.rel, relCache.err, relCache.at
 	relCache.rel, relCache.err, relCache.at = &selfupdate.Release{TagName: "v1.2.4"}, nil, time.Now()

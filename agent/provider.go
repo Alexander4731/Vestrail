@@ -544,11 +544,20 @@ func quotaAwareHTTPClient(c Config) (*http.Client, error) {
 	if pacer == nil {
 		pacer = newRequestPacer(c.RatePerSecond, c.RatePerMinute)
 	}
-	return &http.Client{Timeout: ModelRequestTimeout, Transport: quotaAwareTransport{
+	return &http.Client{Timeout: ModelRequestTimeout, CheckRedirect: CheckProviderRedirect, Transport: quotaAwareTransport{
 		base: transport, sessionHeaderKey: strings.TrimSpace(c.SessionHeaderKey),
 		clientCompat: c.ClientCompat, format: c.Format,
 		pacer: pacer,
 	}}, nil
+}
+
+// CheckProviderRedirect keeps credential headers scoped to the original origin.
+func CheckProviderRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 || (len(via) > 0 &&
+		(req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host))) {
+		return http.ErrUseLastResponse
+	}
+	return nil
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a

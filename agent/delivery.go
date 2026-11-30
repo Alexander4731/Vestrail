@@ -15,6 +15,7 @@ import (
 
 	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Alexander4731/Vestrail/intercept"
+	"github.com/Alexander4731/Vestrail/internal/rootio"
 	"github.com/Alexander4731/Vestrail/kernel"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -56,19 +57,38 @@ func VerifyArtifact(ctx context.Context, dir string, ref kernel.ArtifactRef) (ke
 		}
 		path = filepath.Join(dir, path)
 	}
-	f, err := os.Open(path)
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		return ref, nil, fmt.Errorf("产物不可读: %s", path)
+		return ref, nil, err
+	}
+	if dir == "" {
+		dir = filepath.VolumeName(abs) + string(filepath.Separator)
+	}
+	rootDir, err := filepath.Abs(dir)
+	if err != nil {
+		return ref, nil, err
+	}
+	rel, err := filepath.Rel(rootDir, abs)
+	if err != nil || !filepath.IsLocal(rel) {
+		return ref, nil, fmt.Errorf("产物必须位于工作目录内: %s", path)
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return ref, nil, err
+	}
+	defer root.Close()
+	f, info, err := rootio.OpenFile(root, rel)
+	if err != nil {
+		return ref, nil, fmt.Errorf("产物不可读: %s: %w", path, err)
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-		return ref, nil, fmt.Errorf("产物必须是非空普通文件: %s", path)
+	if info.Size() == 0 || info.Size() > rootio.MaxFileBytes {
+		return ref, nil, fmt.Errorf("产物大小必须在 1 字节到 2 MiB 之间: %s", path)
 	}
 	h := sha256.New()
 	var preview bytes.Buffer
-	reader := bufio.NewReaderSize(io.TeeReader(f, h), 32*1024)
-	const previewLimit = 8 * 1024 * 1024
+	reader := bufio.NewReaderSize(io.TeeReader(io.LimitReader(f, rootio.MaxFileBytes+1), h), 32*1024)
+	const previewLimit = 256 << 10
 	line := []byte{}
 	lineTooLong, lineHasSchema := false, false
 	batches := []kernel.EvidenceBatch{}
@@ -85,7 +105,7 @@ func VerifyArtifact(ctx context.Context, dir string, ref kernel.ArtifactRef) (ke
 		}
 		if ref.Provenance != "source_code" {
 			lineHasSchema = lineHasSchema || bytes.Contains(fragment, []byte(kernel.BatchSchemaV1))
-			if len(line)+len(fragment) <= previewLimit {
+			if len(line)+len(fragment) <= rootio.MaxFileBytes {
 				line = append(line, fragment...)
 			} else {
 				lineTooLong = true

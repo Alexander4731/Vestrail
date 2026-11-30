@@ -147,7 +147,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:      sourceIDs,
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
-		TimeoutSeconds:     t.TimeoutSeconds,
+		TimeoutSeconds:     t.timeoutSeconds(),
 		BudgetOverrides:    t.BudgetOverridesSnapshot(),
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -238,7 +240,7 @@ const SettleDelay = 30 * time.Second
 
 // verifyStaged 校验暂存件：先比对 SHA256，再真正把它拉起来跑一次。
 func verifyStaged(p Paths, currentVersion string) error {
-	want, err := os.ReadFile(p.Sum)
+	want, err := readLocalReleaseAsset(p.Dir, filepath.Base(p.Sum), 256)
 	if err != nil {
 		return fmt.Errorf("读取校验和: %w", err)
 	}
@@ -249,10 +251,8 @@ func verifyStaged(p Paths, currentVersion string) error {
 	if !strings.EqualFold(strings.TrimSpace(string(want)), got) {
 		return errors.New("SHA256 不匹配（下载损坏或被篡改）")
 	}
-	if ReleasePublicKey != "" {
-		if err := verifyStagedSignature(p, currentVersion, got); err != nil {
-			return fmt.Errorf("暂存版本签名: %w", err)
-		}
+	if err := verifyStagedSignature(p, currentVersion, got); err != nil {
+		return fmt.Errorf("暂存版本签名: %w", err)
 	}
 	return smokeTest(p.New)
 }
@@ -267,7 +267,11 @@ func smokeTest(bin string) error {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, bin, "-h")
-	cmd.Env = append(os.Environ(), smokeEnv+"=1", "ARTEX_SELFUPDATE_SMOKE=1")
+	childEnv := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		return strings.EqualFold(key, "VESTRAIL_CONFIG_MASTER_KEY")
+	})
+	cmd.Env = append(childEnv, smokeEnv+"=1", "ARTEX_SELFUPDATE_SMOKE=1")
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
 		return errors.New("冒烟测试超时（新二进制无响应）")

@@ -156,6 +156,10 @@ func run() int {
 	defer mgr.Close()
 	defer runtimeLock.Close()
 	defer mgr.CloseProxy()
+	if err := os.Unsetenv(db.ConfigMasterKeyEnv); err != nil {
+		log.Printf("无法从子进程继承环境移除配置主密钥: %v", err)
+		return 1
+	}
 
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -173,7 +177,7 @@ func run() int {
 	if keyDir == "" {
 		keyDir = config.BaseDir()
 	}
-	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir)
+	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, installLock)
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),

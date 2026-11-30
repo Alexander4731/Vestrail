@@ -155,7 +155,11 @@ func (s *Server) updateTaskCategory(w http.ResponseWriter, r *http.Request) {
 		writeTaskCategoryError(w, err)
 		return
 	}
-	task, _ := s.m.Task(taskID)
+	task, ok := s.m.Task(taskID)
+	if !ok || task == nil {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
 	writeJSON(w, http.StatusOK, taskDTO(task, s.resolvedTaskStatus(task)))
 }
 

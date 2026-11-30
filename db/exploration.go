@@ -1084,8 +1084,12 @@ ORDER BY id`, s.expID, nodeID)
 	if err != nil {
 		return nil, nil, err
 	}
+	defer nodeRows.Close()
 	nodes, err := scanNodes(nodeRows)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := nodeRows.Close(); err != nil {
 		return nil, nil, err
 	}
 	if len(nodes) == 0 {

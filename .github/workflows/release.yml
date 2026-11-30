@@ -155,7 +155,7 @@ jobs:
       - name: Generate checksums
         working-directory: dist
         run: sha256sum *.zip > SHA256SUMS
-      - name: Sign release checksums when a release key is configured
+      - name: Sign release checksums
         id: signature
         shell: bash
         working-directory: dist
@@ -164,9 +164,6 @@ jobs:
           RELEASE_PUBLIC_KEY: ${{ vars.VESTRAIL_RELEASE_PUBLIC_KEY }}
           RELEASE_PRIVATE_KEY: ${{ secrets.VESTRAIL_RELEASE_PRIVATE_KEY }}
         run: |
-          if [[ -z "$RELEASE_PUBLIC_KEY" && -z "$RELEASE_PRIVATE_KEY" ]]; then
-            exit 0
-          fi
           if [[ -z "$RELEASE_PUBLIC_KEY" || -z "$RELEASE_PRIVATE_KEY" ]]; then
             echo "::error::Configure both release signing keys"
             exit 1
@@ -176,7 +173,13 @@ jobs:
           manifest_file="$(mktemp)"
           trap 'rm -f -- "$key_file" "$manifest_file"' EXIT
           printf '%s\n' "$RELEASE_PRIVATE_KEY" > "$key_file"
-          public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | base64 -w 0)"
+          public_key="$(openssl pkey -in "$key_file" -pubout -outform DER | python3 -c '
+          import base64, sys
+          der = sys.stdin.buffer.read()
+          if len(der) != 44 or not der.startswith(bytes.fromhex("302a300506032b6570032100")):
+              raise SystemExit("Release signing key must be Ed25519")
+          print(base64.b64encode(der[-32:]).decode())
+          ')"
           if [[ "$public_key" != "$RELEASE_PUBLIC_KEY" ]]; then
             echo "::error::Release signing public and private keys do not match"
             exit 1

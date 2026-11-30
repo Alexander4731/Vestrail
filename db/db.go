@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"crypto/cipher"
 	"database/sql"
 	_ "embed"
 	"errors"
@@ -108,7 +109,11 @@ func DSN() (dsn, source string, err error) {
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
-type DB struct{ *sql.DB }
+type DB struct {
+	*sql.DB
+	dsn          string
+	configCipher cipher.AEAD
+}
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
@@ -192,6 +197,10 @@ func connectOrCreate(ctx context.Context, dsn string) (*DB, error) {
 }
 
 func connect(ctx context.Context, dsn string) (*DB, error) {
+	configCipher, err := loadConfigCipher()
+	if err != nil {
+		return nil, err
+	}
 	sqlDB, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err
@@ -210,7 +219,7 @@ func connect(ctx context.Context, dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
-	return &DB{sqlDB}, nil
+	return &DB{DB: sqlDB, dsn: dsn, configCipher: configCipher}, nil
 }
 
 func (d *DB) initialize(ctx context.Context) error {
@@ -220,6 +229,9 @@ func (d *DB) initialize(ctx context.Context) error {
 	return withSchemaMigrationLock(ctx, d.DB, func(conn *sql.Conn) error {
 		if err := applySchemaWithRetry(ctx, conn, time.Sleep); err != nil {
 			return fmt.Errorf("apply schema: %w", err)
+		}
+		if err := d.migrateConfigSecrets(ctx, conn); err != nil {
+			return fmt.Errorf("load protected configuration: %w", err)
 		}
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
@@ -274,8 +286,8 @@ func (d *DB) seedBuiltins() error {
 	for _, a := range builtinAgents {
 		var agentID int64
 		err := d.QueryRow(`
-INSERT INTO agents(key, name, description, role, builtin, enabled, interactive_shell, run_seconds)
-VALUES ($1, $2, NULLIF($3,''), $4, true, true, $5, COALESCE($6, 1200))
+INSERT INTO agents(key, name, description, role, builtin, enabled, interactive_shell, run_seconds, max_turns)
+VALUES ($1, $2, NULLIF($3,''), $4, true, true, $5, COALESCE($6, 1200), CASE WHEN $1='planner' THEN 8 ELSE 0 END)
 ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description
 RETURNING id`, a.key, a.name, a.desc, a.role, a.interactiveShell, a.runSeconds).Scan(&agentID)
 		if err != nil {

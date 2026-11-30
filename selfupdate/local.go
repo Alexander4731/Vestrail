@@ -16,9 +16,11 @@ import (
 // SHA256SUMS.sig files before extracting or executing the candidate.
 // The launcher installs the staged binary at the next normal start.
 func StageLocal(zipPath, tag, currentVersion string) error {
-	order, comparable := CompareVersions(currentVersion, tag)
-	if !comparable || order >= 0 {
-		return errors.New("暂存版本必须比当前正式版本更新")
+	if err := requireNewerVersion(currentVersion, tag); err != nil {
+		return err
+	}
+	if err := releaseKeyConfigured(); err != nil {
+		return err
 	}
 	name := AssetName(tag, runtime.GOOS, runtime.GOARCH)
 	if filepath.Base(zipPath) != name {
@@ -61,7 +63,7 @@ func StageLocal(zipPath, tag, currentVersion string) error {
 	}
 	defer os.Remove(copyFile.Name())
 	hash := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(copyFile, hash), input)
+	copyErr := copyReleaseArchive(io.MultiWriter(copyFile, hash), input)
 	if err := errors.Join(copyErr, copyFile.Close()); err != nil {
 		return err
 	}

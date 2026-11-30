@@ -221,9 +221,20 @@ func (t *Task) BudgetOverridesSnapshot() kernel.TaskBudgetOverrides {
 	if t == nil {
 		return kernel.TaskBudgetOverrides{}
 	}
+	budget, _ := t.budgetSnapshot()
+	return budget
+}
+
+func (t *Task) budgetSnapshot() (kernel.TaskBudgetOverrides, int) {
 	t.budgetMu.RLock()
 	defer t.budgetMu.RUnlock()
-	return t.BudgetOverrides.Clone()
+	return t.BudgetOverrides.Clone(), t.TimeoutSeconds
+}
+
+func (t *Task) timeoutSeconds() int {
+	t.budgetMu.RLock()
+	defer t.budgetMu.RUnlock()
+	return t.TimeoutSeconds
 }
 
 func (t *Task) SetBudgetOverrides(ov kernel.TaskBudgetOverrides) {
@@ -395,14 +406,17 @@ func (m *Manager) UpdateTaskBudgetOverrides(taskID string, rawPatch map[string]j
 		if updated == nil {
 			return nil, nil
 		}
+		task.budgetMu.Lock()
 		task.TimeoutSeconds = updated.TimeoutSeconds
-		task.SetBudgetOverrides(updated.BudgetOverrides)
+		task.BudgetOverrides = updated.BudgetOverrides.Clone()
+		task.budgetMu.Unlock()
 		task.updateLifecycle(func(state *taskLifecycleState) {
 			state.DeadlineAt = unixOrZero(updated.DeadlineAt)
 		})
 		return task, nil
 	}
-	next := applyBudgetPatch(task.BudgetOverridesSnapshot(), patch)
+	task.budgetMu.Lock()
+	next := applyBudgetPatch(task.BudgetOverrides, patch)
 	if patch.TimeoutSeconds.Set {
 		if patch.TimeoutSeconds.Value == nil {
 			task.TimeoutSeconds = 0
@@ -410,7 +424,8 @@ func (m *Manager) UpdateTaskBudgetOverrides(taskID string, rawPatch map[string]j
 			task.TimeoutSeconds = *patch.TimeoutSeconds.Value
 		}
 	}
-	task.SetBudgetOverrides(next)
+	task.BudgetOverrides = next
+	task.budgetMu.Unlock()
 	return task, nil
 }
 
@@ -459,8 +474,7 @@ func (e *Engine) resolveTaskBudgetConfig(t *Task) EffectiveTaskBudgetDTO {
 	var ov kernel.TaskBudgetOverrides
 	timeoutSec := 0
 	if t != nil {
-		ov = t.BudgetOverridesSnapshot()
-		timeoutSec = t.TimeoutSeconds
+		ov, timeoutSec = t.budgetSnapshot()
 	}
 	global := e.globalBudgetConfig()
 	globalWorkerTurns, globalWorkerSecs := global.workerTurns, global.workerSecs
@@ -591,7 +605,6 @@ func (e *Engine) OnTaskBudgetUpdated(t *Task) {
 		e.deadline.Delete(t.ID)
 	} else {
 		if lc.FirstRunAt == 0 && e.Started(t.ID) && !lc.Paused && !lc.Queued && !isTerminalStatus(lc.Status) && !e.IsPaused(t.ID) {
-			t.TimeoutSeconds = eff.TimeoutSeconds
 			e.stampFirstRun(t)
 			lc = t.lifecycleSnapshot()
 		}
@@ -684,7 +697,7 @@ func (s *Server) patchTaskBudget(w http.ResponseWriter, r *http.Request) {
 	}
 	s.engine.OnTaskBudgetUpdated(updated)
 	// Ensure deadline coordinator uses server root context when newly enabled.
-	if updated.TimeoutSeconds > 0 {
+	if updated.timeoutSeconds() > 0 {
 		s.engine.startDeadlineCoordinator(s.ctx, updated)
 	}
 	writeJSON(w, 200, s.engine.ResolveTaskBudget(updated))

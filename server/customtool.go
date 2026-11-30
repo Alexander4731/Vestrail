@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -611,13 +612,17 @@ func identity(s string) string { return s }
 // shellQuote single-quotes a value for safe shell interpolation.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// renderTemplate replaces {name} placeholders with each param's rendered value.
+var toolPlaceholder = regexp.MustCompile(`\{[A-Za-z0-9_]+\}`)
+
+// renderTemplate expands each placeholder in the original template exactly once.
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
-	out := tmpl
-	for k, v := range params {
-		out = strings.ReplaceAll(out, "{"+k+"}", quote(valToStr(v)))
-	}
-	return out
+	return toolPlaceholder.ReplaceAllStringFunc(tmpl, func(token string) string {
+		value, ok := params[token[1:len(token)-1]]
+		if !ok {
+			return token
+		}
+		return quote(valToStr(value))
+	})
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.

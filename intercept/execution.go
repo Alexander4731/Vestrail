@@ -30,15 +30,20 @@ func TrustedReadTool(name string) bool {
 	return false
 }
 
-func (i *Interceptor) CheckExecutionRecovery(ctx context.Context, name string) error {
-	switch name {
-	case "Bash", "Write", "Edit", "MultiEdit", "shell_open", "shell_send":
-	default:
-		return nil
+func (i *Interceptor) CheckExecutionRecovery(ctx context.Context, name string, external bool) error {
+	if !external {
+		switch name {
+		case "Bash", "Write", "Edit", "MultiEdit", "RunScript", "NotebookEdit", "ExecuteExtraTool", "shell_open", "shell_send":
+		default:
+			return nil
+		}
 	}
 	taskID, _ := taskInfoFromCtx(ctx)
 	if taskID == "" {
 		return nil
+	}
+	if i.db == nil {
+		return fmt.Errorf("执行恢复存储不可用")
 	}
 	blocked, err := i.db.HasUncertainWrites(ctx, taskID)
 	if err != nil {

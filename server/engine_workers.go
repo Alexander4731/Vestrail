@@ -45,12 +45,22 @@ func (s WorkerPoolStatusDTO) ToMap() map[string]any {
 	return m
 }
 
+const (
+	slotActive int32 = iota
+	slotDraining
+	slotExiting
+	slotExited
+)
+
 type workerSlot struct {
-	seq      int
-	name     string
-	draining atomic.Bool
-	exited   atomic.Bool
-	wake     chan struct{}
+	seq   int
+	name  string
+	state atomic.Int32
+	wake  chan struct{}
+}
+
+func (s *workerSlot) beginDrainExit() bool {
+	return s != nil && s.state.CompareAndSwap(slotDraining, slotExiting)
 }
 
 func (s *workerSlot) nudge() {
@@ -73,11 +83,12 @@ func (p *taskWorkerPool) activeCountLocked() int {
 	n := 0
 	alive := p.slots[:0]
 	for _, s := range p.slots {
-		if s.exited.Load() {
+		state := s.state.Load()
+		if state == slotExited {
 			continue
 		}
 		alive = append(alive, s)
-		if !s.draining.Load() {
+		if state == slotActive {
 			n++
 		}
 	}
@@ -114,7 +125,7 @@ func (e *Engine) DrainingWorkerLoops(taskID string) int {
 	defer pool.mu.Unlock()
 	count := 0
 	for _, slot := range pool.slots {
-		if slot.draining.Load() && !slot.exited.Load() {
+		if slot.state.Load() == slotDraining {
 			count++
 		}
 	}
@@ -153,7 +164,7 @@ func (e *Engine) reconcileTaskWorkersLive(t *Task) {
 			if active >= desired {
 				break
 			}
-			if !s.exited.Load() && s.draining.CompareAndSwap(true, false) {
+			if s.state.CompareAndSwap(slotDraining, slotActive) {
 				active++
 				s.nudge()
 			}
@@ -179,8 +190,7 @@ func (e *Engine) reconcileTaskWorkersLive(t *Task) {
 		// Drain highest-numbered slots first.
 		for i := len(pool.slots) - 1; i >= 0 && toDrain > 0; i-- {
 			s := pool.slots[i]
-			if !s.exited.Load() && !s.draining.Load() {
-				s.draining.Store(true)
+			if s.state.CompareAndSwap(slotActive, slotDraining) {
 				s.nudge()
 				toDrain--
 			}
@@ -193,7 +203,7 @@ func (e *Engine) reconcileTaskWorkersLive(t *Task) {
 		s := slot
 		go func() {
 			defer func() {
-				s.exited.Store(true)
+				s.state.Store(slotExited)
 				rt.wg.Done()
 			}()
 			e.elasticWorkerLoop(rt.ctx, t, s)
@@ -204,7 +214,7 @@ func (e *Engine) reconcileTaskWorkersLive(t *Task) {
 func (e *Engine) elasticWorkerLoop(ctx context.Context, t *Task, slot *workerSlot) {
 	defer e.resources.forgetWaitingTask(t.ID)
 	for {
-		if slot != nil && slot.draining.Load() {
+		if slot.beginDrainExit() {
 			return
 		}
 		select {
@@ -240,7 +250,7 @@ func (e *Engine) elasticWorkerLoop(ctx context.Context, t *Task, slot *workerSlo
 			}
 			continue
 		}
-		if slot != nil && slot.draining.Load() {
+		if slot.beginDrainExit() {
 			return
 		}
 		if !e.beginTaskOperation(t.ID) {
@@ -248,7 +258,7 @@ func (e *Engine) elasticWorkerLoop(ctx context.Context, t *Task, slot *workerSlo
 		}
 		claimed := e.runWorkerStep(ctx, t, slot.name, worker)
 		e.decInflight(t.ID)
-		if slot != nil && slot.draining.Load() {
+		if slot.beginDrainExit() {
 			return
 		}
 		if !claimed && sleepOrWake(ctx, slot, 600*time.Millisecond) {
@@ -267,9 +277,9 @@ func sleepOrWake(ctx context.Context, slot *workerSlot, d time.Duration) bool {
 	case <-ctx.Done():
 		return true
 	case <-slot.wake:
-		return slot.draining.Load()
+		return slot.beginDrainExit()
 	case <-timer.C:
-		return slot.draining.Load()
+		return slot.beginDrainExit()
 	}
 }
 

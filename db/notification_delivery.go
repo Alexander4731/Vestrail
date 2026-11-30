@@ -70,7 +70,7 @@ FROM notification_deliveries d
 JOIN notification_events e ON e.id = d.event_id
 JOIN notification_channels c ON c.id = d.channel_id`
 
-func scanNotificationDelivery(sc interface{ Scan(...any) error }) (*NotificationDelivery, error) {
+func (d *DB) scanNotificationDelivery(sc interface{ Scan(...any) error }) (*NotificationDelivery, error) {
 	var (
 		dl        NotificationDelivery
 		lastErr   sql.NullString
@@ -87,6 +87,11 @@ func scanNotificationDelivery(sc interface{ Scan(...any) error }) (*Notification
 		&channel.ID, &channel.Name, &channel.Kind, &chEnabled, &channel.Config, &channel.Mode, &channel.Filter, &channel.RatePerMin); err != nil {
 		return nil, err
 	}
+	plain, err := d.openConfigJSON("notification_channels.config", channel.Config)
+	if err != nil {
+		return nil, err
+	}
+	channel.Config = plain
 	dl.LastError = lastErr.String
 	if batchID.Valid {
 		dl.BatchID = &batchID.Int64
@@ -236,7 +241,7 @@ WHERE id IN (`+ph+`)`,
 			return nil, err
 		}
 	}
-	out, err := loadDeliveriesTx(ctx, tx, ids)
+	out, err := d.loadDeliveriesTx(ctx, tx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +265,7 @@ func selectForClaim(ctx context.Context, tx *sql.Tx, query string, args ...any) 
 	return ids, rows.Err()
 }
 
-func loadDeliveriesTx(ctx context.Context, tx *sql.Tx, ids []int64) ([]*NotificationDelivery, error) {
+func (d *DB) loadDeliveriesTx(ctx context.Context, tx *sql.Tx, ids []int64) ([]*NotificationDelivery, error) {
 	ph, args := placeholders(1, ids)
 	rows, err := tx.QueryContext(ctx, joinedDeliveryQuery+` WHERE d.id IN (`+ph+`) ORDER BY d.id`, args...)
 	if err != nil {
@@ -269,7 +274,7 @@ func loadDeliveriesTx(ctx context.Context, tx *sql.Tx, ids []int64) ([]*Notifica
 	defer rows.Close()
 	out := []*NotificationDelivery{}
 	for rows.Next() {
-		dl, err := scanNotificationDelivery(rows)
+		dl, err := d.scanNotificationDelivery(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -407,7 +412,7 @@ JOIN notification_events e ON e.id = d.event_id`+where, args...).Scan(&total); e
 	defer rows.Close()
 	out := []*NotificationDelivery{}
 	for rows.Next() {
-		dl, err := scanNotificationDelivery(rows)
+		dl, err := d.scanNotificationDelivery(rows)
 		if err != nil {
 			return nil, 0, err
 		}

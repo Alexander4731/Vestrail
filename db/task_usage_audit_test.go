@@ -22,7 +22,7 @@ func usageAuditTestDB(t *testing.T) *DB {
 		t.Fatal(err)
 	}
 	conn.SetMaxOpenConns(1)
-	d := &DB{conn}
+	d := &DB{DB: conn}
 	schema := fmt.Sprintf("usage_audit_%d", time.Now().UnixNano())
 	if _, err := d.Exec(`CREATE SCHEMA ` + schema); err != nil {
 		d.Close()

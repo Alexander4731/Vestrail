@@ -247,7 +247,17 @@ func (d *DB) ActiveProfile() (*LLMProfile, error) {
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
-	return &p, err
+	return d.openProfileKey(&p, err)
+}
+
+func (d *DB) openProfileKey(p *LLMProfile, err error) (*LLMProfile, error) {
+	if err == nil {
+		p.APIKey, err = d.openConfigText("llm_profiles.api_key", p.APIKey)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // ProfileByID returns one profile with its api key by id, or nil if not found.
@@ -258,7 +268,7 @@ func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
-	return &p, err
+	return d.openProfileKey(&p, err)
 }
 
 // PoolProfiles returns the failover chain in run order, api keys included: the
@@ -277,15 +287,18 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 	var out []*LLMProfile
 	for rows.Next() {
 		var p LLMProfile
-		if err := scanProfile(rows, &p.APIKey, &p); err != nil {
+		profile, err := d.openProfileKey(&p, scanProfile(rows, &p.APIKey, &p))
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, &p)
+		out = append(out, profile)
 	}
 	return out, rows.Err()
 }
 
-// SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
+var ErrLLMCredentialTargetChanged = errors.New("saved API key cannot be reused for a changed profile target")
+
+// SaveProfile keeps an omitted API key only if the stored target still matches.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	format, validationErr := NormalizeLLMFormat(p.Format)
 	if validationErr != nil {
@@ -301,23 +314,35 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
 	}
+	storedAPIKey, err := d.sealConfigText("llm_profiles.api_key", p.APIKey)
+	if err != nil {
+		return 0, err
+	}
 	r := p.Retry.Clamped()
 	if p.ID == 0 {
 		var id int64
 		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,client_compat,omit_thought_signatures,models)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27) RETURNING id`,
-			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
+			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, storedAPIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ClientCompat, p.OmitThoughtSignatures, modelsJSON).Scan(&id)
 		return id, err
 	}
 	if p.APIKey == "" {
-		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,client_compat=$23,omit_thought_signatures=$24,models=$25 WHERE id=$26`,
+		result, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,client_compat=$23,omit_thought_signatures=$24,models=$25 WHERE id=$26
+AND (COALESCE(api_key, '') = '' OR (format=$2 AND COALESCE(base_url, '')=$3 AND COALESCE(proxy, '')=$4))`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ClientCompat, p.OmitThoughtSignatures, modelsJSON, p.ID)
+		if err != nil {
+			return 0, err
+		}
+		updated, err := result.RowsAffected()
+		if err == nil && updated == 0 {
+			err = ErrLLMCredentialTargetChanged
+		}
 		return p.ID, err
 	}
 	_, err = d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,client_compat=$25,omit_thought_signatures=$26,models=$27 WHERE id=$28`,
-		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
+		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, storedAPIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ClientCompat, p.OmitThoughtSignatures, modelsJSON, p.ID)
 	return p.ID, err
 }
@@ -1064,12 +1089,17 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	var out []*MCPServer
 	for rows.Next() {
 		var m MCPServer
 		var args, env []byte
 		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); err != nil {
 			rows.Close()
+			return nil, err
+		}
+		env, err := d.openConfigJSON("mcp_servers.env", env)
+		if err != nil {
 			return nil, err
 		}
 		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
@@ -1177,6 +1207,10 @@ FROM mcp_servers WHERE id=$1 FOR UPDATE`, m.ID).Scan(
 			if err != nil {
 				return 0, err
 			}
+			env, err = d.openConfigJSON("mcp_servers.env", env)
+			if err != nil {
+				return 0, err
+			}
 			previous.Args, previous.Env = args, env
 		}
 		if err := prepare(previous); err != nil {
@@ -1190,10 +1224,14 @@ FROM mcp_servers WHERE id=$1 FOR UPDATE`, m.ID).Scan(
 	if env == "" {
 		env = "{}"
 	}
+	storedEnv, err := d.sealConfigJSON("mcp_servers.env", env)
+	if err != nil {
+		return 0, err
+	}
 	if m.ID == 0 {
 		var id int64
 		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
-			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id)
+			m.Name, m.Transport, m.Command, args, storedEnv, m.URL, m.Enabled, m.Insecure).Scan(&id)
 		return id, err
 	}
 	var exec interface {
@@ -1202,8 +1240,8 @@ FROM mcp_servers WHERE id=$1 FOR UPDATE`, m.ID).Scan(
 	if tx != nil {
 		exec = tx
 	}
-	_, err := exec.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
-		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID)
+	_, err = exec.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
+		m.Name, m.Transport, m.Command, args, storedEnv, m.URL, m.Enabled, m.Insecure, m.ID)
 	if err == nil && tx != nil {
 		err = tx.Commit()
 	}

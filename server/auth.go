@@ -145,6 +145,9 @@ func extractToken(r *http.Request) string {
 }
 
 func (s *Server) validAuth(r *http.Request) (bool, error) {
+	if s.m == nil || s.m.pg == nil {
+		return false, fmt.Errorf("身份验证存储不可用")
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	epoch, _, err := s.m.pg.GetSettingContext(ctx, authEpochKey)

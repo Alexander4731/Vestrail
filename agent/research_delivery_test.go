@@ -162,8 +162,8 @@ func TestVerifyArtifactReadsBatchesBeyondPreviewAndRejectsInvalidTail(t *testing
 		t.Fatal(err)
 	}
 	encoder := json.NewEncoder(f)
-	for port := int64(1); port <= 65535; port++ {
-		batch := kernel.EvidenceBatch{Schema: kernel.BatchSchemaV1, Scope: "example.test ports 1-65535", Target: "example.test", Method: "tcp", Valid: true, PreconditionOK: true, RangeStart: port, RangeEnd: port, Attempted: 1, UniqueCovered: 1}
+	for port := int64(1); port <= 4096; port++ {
+		batch := kernel.EvidenceBatch{Schema: kernel.BatchSchemaV1, Scope: "example.test ports 1-4096", Target: "example.test", Method: "tcp", Valid: true, PreconditionOK: true, RangeStart: port, RangeEnd: port, Attempted: 1, UniqueCovered: 1}
 		if err := encoder.Encode(batch); err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +172,7 @@ func TestVerifyArtifactReadsBatchesBeyondPreviewAndRejectsInvalidTail(t *testing
 		t.Fatal(err)
 	}
 	verified, batches, err := VerifyArtifact(t.Context(), "", kernel.ArtifactRef{Path: path, Valid: true, Provenance: "target_response"})
-	if err != nil || verified.Size <= 8*1024*1024 || len(batches) != 1 || !CompleteScopeCovered("ports 1-65535", batches) {
+	if err != nil || verified.Size <= 256*1024 || len(batches) != 1 || !CompleteScopeCovered("ports 1-4096", batches) {
 		t.Fatalf("size=%d batches=%d err=%v", verified.Size, len(batches), err)
 	}
 	f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)

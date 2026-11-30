@@ -139,6 +139,7 @@ func tokenize(s string) ([]tok, error) {
 type dslParser struct {
 	tokens []tok
 	pos    int
+	depth  int
 }
 
 func (p *dslParser) peek() tok {
@@ -201,8 +202,13 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 		p.consume()
 		return leafNode(*t.expr), nil
 	case tkLP:
+		if p.depth >= 32 {
+			return nil, fmt.Errorf("DSL 括号嵌套最多 32 层")
+		}
 		p.consume()
+		p.depth++
 		node, err := p.parseOr()
+		p.depth--
 		if err != nil {
 			return nil, err
 		}
@@ -231,6 +237,9 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 // Operators: AND OR (case-insensitive), parentheses for grouping.
 // AND binds tighter than OR.
 func ParseDSL(s string) (*astNode, error) {
+	if len(s) > 32<<10 {
+		return nil, fmt.Errorf("DSL 不能超过 32 KiB")
+	}
 	if strings.TrimSpace(s) == "" {
 		return nil, nil
 	}
@@ -295,12 +304,16 @@ func (b *whereBuilder) build(node *astNode) (string, error) {
 	return "", fmt.Errorf("unknown node kind: %s", node.kind)
 }
 
+var dslLikeReplacer = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func dslLike(value string) string { return "%" + dslLikeReplacer.Replace(value) + "%" }
+
 func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 	f := strings.ToLower(e.Field)
 
 	// bare-text: OR across all text fields + arrays
 	if f == "" {
-		p := b.next("%" + e.Value + "%")
+		p := b.next(dslLike(e.Value))
 		var parts []string
 		for _, col := range fullTextCols {
 			parts = append(parts, col+" ILIKE "+p)
@@ -318,7 +331,14 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("task_id 需要整数值: %s", e.Value)
 		}
-		return b.next(n) + " = ANY(task_ids)", nil
+		switch e.Op {
+		case "=", "==":
+			return b.next(n) + " = ANY(task_ids)", nil
+		case "!=":
+			return "NOT (" + b.next(n) + " = ANY(task_ids))", nil
+		default:
+			return "", fmt.Errorf("task_id 不支持运算符 %s", e.Op)
+		}
 	}
 
 	// company_id: exact integer
@@ -327,7 +347,14 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("company_id 需要整数值: %s", e.Value)
 		}
-		return "company_id = " + b.next(n), nil
+		switch e.Op {
+		case "=", "==":
+			return "company_id = " + b.next(n), nil
+		case "!=":
+			return "company_id IS DISTINCT FROM " + b.next(n), nil
+		default:
+			return "", fmt.Errorf("company_id 不支持运算符 %s", e.Op)
+		}
 	}
 
 	// numeric fields
@@ -354,7 +381,7 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		case "!=":
 			return "NOT (" + b.next(e.Value) + " = ANY(" + col + "))", nil
 		case "=":
-			p := b.next("%" + e.Value + "%")
+			p := b.next(dslLike(e.Value))
 			return "EXISTS (SELECT 1 FROM unnest(" + col + ") t(v) WHERE v ILIKE " + p + ")", nil
 		default:
 			return "", fmt.Errorf("数组字段 %s 不支持运算符 %s", f, e.Op)
@@ -365,14 +392,14 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 	if col, ok := knownStringFields[f]; ok {
 		switch e.Op {
 		case "=":
-			return col + " ILIKE " + b.next("%"+e.Value+"%"), nil
+			return col + " ILIKE " + b.next(dslLike(e.Value)), nil
 		case "==":
 			if e.Value == "" {
 				return "(" + col + " IS NULL OR " + col + " = " + b.next(e.Value) + ")", nil
 			}
 			return col + " = " + b.next(e.Value), nil
 		case "!=":
-			return col + " NOT ILIKE " + b.next("%"+e.Value+"%"), nil
+			return col + " NOT ILIKE " + b.next(dslLike(e.Value)), nil
 		default:
 			return "", fmt.Errorf("字符串字段 %s 不支持运算符 %s", f, e.Op)
 		}

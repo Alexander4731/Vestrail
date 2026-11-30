@@ -537,10 +537,10 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f.Request == nil || f.Request.Raw() == nil {
 		return
 	}
-	if f.Request.Method == http.MethodConnect && f.ConnContext != nil && f.ConnContext.Intercept {
+	if !s.t.checkHTTPGate(f) {
 		return
 	}
-	if !s.t.checkHTTPGate(f) {
+	if f.Request.Method == http.MethodConnect && f.ConnContext != nil && f.ConnContext.Intercept {
 		return
 	}
 	// Key buckets per target host:port even when an upstream proxy is configured,

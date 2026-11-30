@@ -135,7 +135,7 @@ func (e *Engine) resetTerminalRevival(taskID string) {
 // stampFirstRun records first_run_at + deadline_at on the FIRST real run (LLM ready)
 // of a timeout task, once per process. No-op when the task has no timeout.
 func (e *Engine) stampFirstRun(t *Task) {
-	if t.TimeoutSeconds <= 0 {
+	if e.resolveTaskBudgetConfig(t).TimeoutSeconds <= 0 {
 		return
 	}
 	if _, loaded := e.stamped.LoadOrStore(t.ID, true); loaded {
@@ -171,7 +171,7 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 // Called from Run() and from the restart reload path, so non-active timeout tasks
 // still get settled after their deadline even without live planner/worker loops.
 func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
-	if t == nil || (t.TimeoutSeconds <= 0 && e.resolveTaskBudgetConfig(t).TimeoutSeconds <= 0) {
+	if t == nil || e.resolveTaskBudgetConfig(t).TimeoutSeconds <= 0 {
 		return
 	}
 	e.deleteMu.RLock()

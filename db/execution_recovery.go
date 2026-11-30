@@ -411,14 +411,17 @@ AND ip.audit->>'execution_status' IN ('unknown','awaiting_result') AND COALESCE(
 }
 
 func (d *DB) SettleParkedIntents(ctx context.Context, taskID string) (int64, error) {
-	res, err := d.ExecContext(ctx, `UPDATE exploration_nodes n SET state='stopped',blocked_reason='execution_parked',completed_at=now(),content_version=content_version+1,
-payload=payload||jsonb_build_object('execution_recovery',r.decision)
-FROM tasks t,intercept_pending ip,execution_recoveries r
-WHERE t.id::text=$1 AND n.exploration_id=t.exploration_id AND NOT t.paused AND t.status NOT IN ('done','failed','timeout')
+	res, err := d.ExecContext(ctx, `UPDATE exploration_nodes n SET state='stopped',blocked_reason='execution_parked',completed_at=now(),content_version=n.content_version+1,
+payload=n.payload||jsonb_build_object('execution_recovery',chosen.decision)
+FROM tasks t JOIN exploration_nodes candidate ON candidate.exploration_id=t.exploration_id
+CROSS JOIN LATERAL (
+    SELECT r.decision,r.state FROM intercept_pending ip JOIN execution_recoveries r ON r.approval_id=ip.id
+    WHERE ip.task_id=$1 AND ip.audit->>'intent_id'=candidate.id::text
+    ORDER BY r.updated_at DESC, ip.id DESC LIMIT 1
+) chosen
+WHERE t.id::text=$1 AND n.id=candidate.id AND chosen.state='parked' AND NOT t.paused AND t.status NOT IN ('done','failed','timeout')
 AND EXISTS(SELECT 1 FROM task_execution_policies p WHERE p.task_id=t.id AND p.mode='auto')
-AND n.kind='intent' AND n.state='paused' AND n.blocked_reason IN ('execution_recovery','execution_unknown')
-AND ip.task_id=$1 AND COALESCE(NULLIF(ip.audit->>'intent_id','')::bigint,0) IN (0,n.id)
-AND r.approval_id=ip.id AND r.state='parked'`, taskID)
+AND n.kind='intent' AND n.state='paused' AND n.blocked_reason IN ('execution_recovery','execution_unknown')`, taskID)
 	if err != nil {
 		return 0, err
 	}

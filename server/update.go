@@ -356,7 +356,11 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 	if !s.background(func() {
 		// 刻意用 s.ctx 而不是请求的 ctx：HTTP 响应一返回请求就结束了，
 		// 挂在它上面下载会立刻被取消。
-		err := selfupdate.Stage(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
+		stage := selfupdate.Stage
+		if s.installLock != nil {
+			stage = s.installLock.Stage
+		}
+		err := stage(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
 			updHub.publish(ph, pct, msg)
 		})
 		updHub.finish(err)

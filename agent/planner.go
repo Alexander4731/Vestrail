@@ -40,9 +40,6 @@ type Planner struct {
 	maxTurns           int                                    // max agent turns per run (0 = unlimited)
 	killWork           func(intentID int64) error             // engine callback to terminate a running work (nil = off)
 	steerWork          func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
-	proxyAddr          string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert        string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch          WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir            string                                 // shared work dir (surfaced in prompt as artifact-output target)
 	injectConstraints  func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
 	nonStreamingFn     func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
@@ -108,13 +105,6 @@ func (p *Planner) compactionWindow() int {
 	}
 	return p.window
 }
-
-// SetProxy points the planner's WebFetch at the recording proxy plus the CA cert
-// it trusts to verify HTTPS through it (empty addr = direct).
-func (p *Planner) SetProxy(addr, caCert string) { p.proxyAddr, p.proxyCACert = addr, caCert }
-
-// SetWebSearch selects the web_search backend for the planner (off by default).
-func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
 
 // SetConstraintInject wires a resolver deciding whether this task's operation
 // constraints get injected into the planner system prompt. Read per round so the
@@ -341,10 +331,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
    - **量化验收核对**：coverage.pct 仅表示资产探索触达率，不能验收漏洞类别、身份矩阵或完整测试目标。测试覆盖须查看 check_coverage 的计划修订、适用数、完成数和缺口；没有计划、范围过期、自报结果或仍有缺口时不得声称测试完整。findings_total 只是登记数，不等于机器验证数。prove_goal 保存的模型评估仍须给出准确理由与适用证据。
 
-3. **（可选，仅开局、极轻量）探测理解**：仅当图里几乎还没有 fact（recent_facts 基本为空、任务刚开始）、仅凭态势无法把初始意图说具体时，才用 Bash 等对目标做极少量、只读的探测（如 1–2 次 curl 看首页/指纹）。**唯一合法产物是一句更精准的意图描述**——绝不是漏洞的发现/验证/利用，也不是端点/目录/参数的枚举结果（那些是 worker 的活，写成意图派下去）。三条硬边界：
-   - 图里已有 worker 产出的 fact（facts>0 / recent_facts 非空）→【禁止】再自己探测，一切判断基于已有 fact，本轮产物只能是"派新意图"或"结束"；想深挖某线索 → 派意图让 worker 去查，不是自己 curl。
-   - 即使开局也最多探 ≤3 次就收手，只为把初始意图说清；一旦发现自己在"深入查证"而非"快速定方向"（逐个枚举端点/目录、逐个试 id、解码链、反复探同一接口、任何注入/越权/漏洞的测试验证——全是 worker 的重活），立刻停手写成意图。
-   - 能从现有事实/态势判断的，根本不必探测。
+3. **核验已有资料**：规划器不得自行探测目标或调用命令。根据已有事实、范围和 Worker 产出做判断，必要时只读核验当前任务目录内的产物。
 
 4. **决定补哪些新方向**：**这里的"克制"只指【不重复已存在的意图】，不是"能少派就少派"**——目标未达成时，默认追问是"为逼近目标，还有哪些更深、更狠、尚未覆盖的打法"，而不是"是否可以收尾"。意图是【开放的探索方向】（不是固定类型/菜单），结合已知事实、资产、目标自判方向，逐一与 open + running + recent_done 比对：
    - 已有 open/running 覆盖 → 不再生成（正在处理）。
@@ -417,11 +404,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
-	// 领域工具 + 精简只读/探测基础工具（规划者不写/改文件也不 sleep，剔除 Write/Edit/MultiEdit/sleep）。
-	// 资产覆盖度功能关闭时剔除 list_untested_assets（不入 prompt）。
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultToolsExcept("Write", "Edit", "MultiEdit", "sleep")...)
+	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), plannerReadTool())
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
-	tools, def, cleanup := AugmentTools(ctx, "planner", base)
+	tools, def, cleanup := assembleTools(ctx, "planner", base, false)
 	keepCleanup := false
 	defer func() {
 		if !keepCleanup {
@@ -439,30 +424,16 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if problem, ok := overview["error"]; ok {
 		return false, "", fmt.Errorf("%v", problem)
 	}
-	hasFacts := false
-	switch fc := overview["facts"].(type) {
-	case int64:
-		hasFacts = fc > 0
-	case int:
-		hasFacts = fc > 0
-	}
 	if taskClockFrom(ctx).Final {
 		tools = finalPlannerTools(tools)
 		def = DeferredInfo{}
 	} else {
-		// Low-frequency planner management tools are deferred (schema withheld,
-		// callable on demand via SearchExtraTools / ExecuteExtraTool). Once facts
-		// already exist, probing tools (Bash/Read/LS/Glob/Grep) are also deferred
-		// in lockstep with the planner's "no self-probing once facts exist" rule.
+		// Defer low-frequency coordination tools already available in this session.
 		deferNames := []string{
 			"add_company_scope", "list_companies", "expand_digest",
 			"search_all_worker_traces", "list_goals",
 			"list_coverage_checks", "record_coverage_check", "resolve_hint",
 			"list_credentials", "tactical_playbook",
-		}
-		if hasFacts && OptimizationEnabled("VESTRAIL_OPT_PLANNER_SLIM") {
-			tools = plannerToolsWithoutBash(tools)
-			deferNames = append(deferNames, "Read", "LS", "Glob", "Grep")
 		}
 		def = deferBuiltinTools(tools, def, deferNames...)
 	}
@@ -477,7 +448,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir)
+	sysBody := plannerSystem(goal, p.workDir, taskDir) + "\n规划器只能协调和核验证据，不得自行探测目标或调用命令。"
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
@@ -524,28 +495,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		settle = wrapupSettlementForTask("planner", nil, plan.ClampedByTask)
 	}
 	opts := agentcore.Options{
-		Provider:        p.prov,
-		SystemPrompt:    system,
-		DynamicBoundary: boundary,
-		Tools:           tools,
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  !hasFacts, // 仅开局无事实时开放轻量探测；已有 fact 后关闭以省 schema
-		WebFetchProxy:   p.proxyAddr,
-		WebFetchCACert:  p.proxyCACert,
-		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
-		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:        p.webSearch.Enabled,
-		WebSearchBackend:       p.webSearch.Backend,
-		BraveSearchAPIKey:      p.webSearch.BraveKey,
-		TavilySearchAPIKey:     p.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL:  p.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:   p.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:    p.webSearch.DeepSeekModel,
-		WebSearchProxy:         p.webSearch.Proxy,
-		BashEnv:                proxyEnv(p.proxyAddr, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		WorkingDir:             taskDir,                              // 本任务工作目录 <workDir>/tasks/<taskID>
+		Provider:               p.prov,
+		SystemPrompt:           system,
+		DynamicBoundary:        boundary,
+		Tools:                  tools,
+		DeferredTools:          def.Deferred,
+		UnlockSet:              def.Unlock,
+		PermissionMode:         permission.ModeBypass,
+		WorkingDir:             taskDir, // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:          cmdOutDir(taskDir),
 		MaxToolOutputChars:     toolOutputCharsForRole("planner"),
 		DisableBackgroundTasks: true,               // planner 不运行后台长任务，省去 4 个后台工具 schema
@@ -591,8 +548,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		return false, "", err
 	}
 	if tc.Final {
-		opts.EnableWebFetch = false
-		opts.EnableWebSearch = false
 		opts.DisableBackgroundTasks = true
 		opts.Hooks = finalPlannerHooks{opts.Hooks}
 	}

@@ -9,9 +9,15 @@ import (
 
 var ErrInstallLockHeld = errors.New("已有实例正在使用此安装目录")
 
-// AcquireInstallLock holds exclusive ownership until the returned file is closed.
-// Keep the lock file in place so all processes lock the same file.
-func AcquireInstallLock(dir string) (*os.File, error) {
+type InstallLock struct {
+	file *os.File
+	dir  string
+}
+
+func (l *InstallLock) Close() error { return l.file.Close() }
+
+// AcquireInstallLock holds exclusive ownership until Close. The lock file is retained.
+func AcquireInstallLock(dir string) (*InstallLock, error) {
 	file, err := os.OpenFile(filepath.Join(dir, ".vestrail-install.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("打开安装目录锁: %w", err)
@@ -20,7 +26,7 @@ func AcquireInstallLock(dir string) (*os.File, error) {
 		file.Close()
 		return nil, fmt.Errorf("获取安装目录锁: %w", err)
 	}
-	return file, nil
+	return &InstallLock{file: file, dir: dir}, nil
 }
 
 // RecoverLaunchPath restores a missing executable after an interrupted rename.

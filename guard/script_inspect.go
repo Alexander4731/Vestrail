@@ -2,10 +2,13 @@ package guard
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/Alexander4731/Vestrail/internal/rootio"
 )
 
 const (
@@ -34,39 +37,50 @@ var reCdDir = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)cd\s+(?:/d\s+)?(?:"([^"]+)"|
 // attaches their contents under `referenced_scripts` so both rule matching and
 // the LLM fallback judge see the actual code about to execute.
 // The enriched payload is used ONLY for authorization/audit, never for execution.
-func enrichBashDescriptionWithScripts(workingDir string, description json.RawMessage) json.RawMessage {
+func enrichBashDescriptionWithScripts(workingDir string, description json.RawMessage) (json.RawMessage, error) {
 	if workingDir == "" || len(description) == 0 {
-		return description
+		return description, nil
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(description, &payload); err != nil {
-		return description
+		return description, nil
 	}
 	cmd, _ := payload["command"].(string)
 	if strings.TrimSpace(cmd) == "" {
-		return description
+		return description, nil
 	}
-	scripts := collectReferencedScripts(workingDir, cmd)
+	scripts, err := collectReferencedScripts(workingDir, cmd)
+	if err != nil {
+		return nil, err
+	}
 	if len(scripts) == 0 {
-		return description
+		return description, nil
 	}
 	payload["referenced_scripts"] = scripts
 	enriched, err := json.Marshal(payload)
 	if err != nil {
-		return description
+		return nil, err
 	}
-	return enriched
+	return enriched, nil
 }
 
-func collectReferencedScripts(workingDir, cmd string) []inspectedScript {
+func collectReferencedScripts(workingDir, cmd string) ([]inspectedScript, error) {
 	matches := reScriptInvocation.FindAllStringSubmatch(cmd, -1)
 	if len(matches) == 0 {
-		return nil
+		return nil, nil
+	}
+	if len(matches) > maxInspectedScripts {
+		return nil, fmt.Errorf("一次命令最多引用 %d 个待审查脚本", maxInspectedScripts)
 	}
 	absWorkDir, err := filepath.Abs(workingDir)
 	if err != nil {
-		return nil
+		return nil, err
 	}
+	root, err := os.OpenRoot(absWorkDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
 	baseDirs := []string{absWorkDir}
 	if cdm := reCdDir.FindStringSubmatch(cmd); len(cdm) > 0 {
 		dir := firstNonEmpty(cdm[1], cdm[2], cdm[3])
@@ -74,42 +88,40 @@ func collectReferencedScripts(workingDir, cmd string) []inspectedScript {
 			if !filepath.IsAbs(dir) {
 				dir = filepath.Join(absWorkDir, dir)
 			}
-			if absCD, err := filepath.Abs(dir); err == nil && isWithinDir(absWorkDir, absCD) {
-				baseDirs = append([]string{absCD}, baseDirs...)
+			absCD, err := filepath.Abs(dir)
+			if err != nil || !isWithinDir(absWorkDir, absCD) {
+				return nil, rootio.ErrUnsafePath
 			}
+			baseDirs = []string{absCD}
 		}
 	}
 	seen := map[string]bool{}
 	var out []inspectedScript
 	for _, m := range matches {
-		if len(out) >= maxInspectedScripts {
-			break
-		}
 		candidate := strings.TrimSpace(m[1])
 		if candidate == "" {
 			continue
 		}
 		resolved := resolveScriptInRoots(absWorkDir, baseDirs, candidate)
-		if resolved == "" || seen[resolved] {
+		if resolved == "" {
+			return nil, fmt.Errorf("无法审查工作目录内的脚本 %q", candidate)
+		}
+		if seen[resolved] {
 			continue
 		}
 		seen[resolved] = true
-		info, err := os.Stat(resolved)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-			continue
-		}
-		raw, err := os.ReadFile(resolved)
+		rel, err := filepath.Rel(absWorkDir, resolved)
 		if err != nil {
-			continue
+			return nil, err
+		}
+		raw, err := rootio.ReadFile(root, rel, rootio.MaxFileBytes)
+		if err != nil {
+			return nil, err
 		}
 		truncated := false
 		if len(raw) > maxInspectedScriptBytes {
 			raw = raw[:maxInspectedScriptBytes]
 			truncated = true
-		}
-		rel, err := filepath.Rel(absWorkDir, resolved)
-		if err != nil {
-			rel = candidate
 		}
 		out = append(out, inspectedScript{
 			Path:      filepath.ToSlash(rel),
@@ -117,14 +129,14 @@ func collectReferencedScripts(workingDir, cmd string) []inspectedScript {
 			Truncated: truncated,
 		})
 	}
-	return out
+	return out, nil
 }
 
 func resolveScriptInRoots(boundary string, bases []string, candidate string) string {
 	if filepath.IsAbs(candidate) {
 		abs, err := filepath.Abs(candidate)
 		if err == nil && isWithinDir(boundary, abs) {
-			if _, err := os.Stat(abs); err == nil {
+			if _, err := os.Lstat(abs); err == nil {
 				return abs
 			}
 		}
@@ -136,7 +148,7 @@ func resolveScriptInRoots(boundary string, bases []string, candidate string) str
 		if err != nil || !isWithinDir(boundary, abs) {
 			continue
 		}
-		if _, err := os.Stat(abs); err == nil {
+		if _, err := os.Lstat(abs); err == nil {
 			return abs
 		}
 	}

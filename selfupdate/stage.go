@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/Alexander4731/Vestrail/internal/privatefile"
 )
 
 // sumsAsset 是 release.yml 生成的校验和清单，覆盖 Release 里全部 zip。
@@ -22,6 +24,7 @@ const sumsAsset = "SHA256SUMS"
 
 // maxBinarySize 限制解压出来的二进制体积，防止畸形 zip 把磁盘写满。
 const maxBinarySize = 512 << 20 // 512 MiB
+const maxArchiveSize = 1 << 30  // 1 GiB
 
 // Phase 是升级过程中的阶段，直接用作 SSE 事件里的 phase 字段。
 type Phase string
@@ -47,12 +50,41 @@ type Progress func(ph Phase, pct int, msg string)
 //
 // 函数返回即代表暂存完成，调用方随后优雅关闭并以 ExitRestart 退出。
 func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion string, prog Progress) error {
-	if prog == nil {
-		prog = func(Phase, int, string) {}
-	}
 	p, err := ResolvePaths()
 	if err != nil {
 		return err
+	}
+	lock, err := AcquireInstallLock(p.Dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return lock.Stage(ctx, c, rel, currentVersion, prog)
+}
+
+// Stage stages an online update while the caller holds this installation lock.
+func (l *InstallLock) Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion string, prog Progress) error {
+	p, err := ResolvePaths()
+	if err != nil {
+		return err
+	}
+	if p.Dir != l.dir {
+		return fmt.Errorf("安装锁目录与升级目录不一致")
+	}
+	if _, err := l.file.Stat(); err != nil {
+		return err
+	}
+	if rel == nil {
+		return fmt.Errorf("缺少发布信息")
+	}
+	if err := requireNewerVersion(currentVersion, rel.TagName); err != nil {
+		return err
+	}
+	if err := releaseKeyConfigured(); err != nil {
+		return err
+	}
+	if prog == nil {
+		prog = func(Phase, int, string) {}
 	}
 	if err := checkWritable(p.Dir); err != nil {
 		return err
@@ -77,8 +109,15 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 
 	// 临时文件全部落在目标目录里，保证最后的 rename 是同一文件系统内的原子操作
 	// （跨设备 rename 会失败，而 /tmp 常常是独立挂载点）。
-	zipPath := p.New + ".zip.part"
+	archive, err := os.CreateTemp(p.Dir, ".vestrail-download-*.zip")
+	if err != nil {
+		return err
+	}
+	zipPath := archive.Name()
 	defer os.Remove(zipPath)
+	if err := archive.Close(); err != nil {
+		return err
+	}
 
 	prog(PhaseDownload, 0, fmt.Sprintf("下载 %s（%s）…", name, humanSize(asset.Size)))
 	got, err := download(ctx, c, asset, zipPath, prog)
@@ -91,20 +130,39 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 		return fmt.Errorf("SHA256 不匹配：期望 %s，实际 %s（下载损坏或被篡改）", short(want), short(got))
 	}
 
-	if proof != nil {
-		proof.Archive = name
-	}
+	proof.Archive = name
 	return stageVerifiedArchive(p, zipPath, currentVersion, rel.TagName, proof, prog)
 }
 
+func requireNewerVersion(currentVersion, tag string) error {
+	order, comparable := CompareVersions(currentVersion, tag)
+	if !comparable || order >= 0 {
+		return fmt.Errorf("暂存版本必须比当前正式版本更新")
+	}
+	return nil
+}
+
 func stageVerifiedArchive(p Paths, zipPath, currentVersion, tag string, proof *signedRelease, prog Progress) error {
+	if err := requireNewerVersion(currentVersion, tag); err != nil {
+		return err
+	}
+	if proof == nil || proof.Tag != tag {
+		return fmt.Errorf("暂存版本缺少对应签名")
+	}
 	if _, err := os.Stat(p.New); err == nil {
 		return fmt.Errorf("已有待安装的升级包")
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	binPath := p.New + ".part"
+	bin, err := os.CreateTemp(p.Dir, ".vestrail-candidate-*"+filepath.Ext(p.Current))
+	if err != nil {
+		return err
+	}
+	binPath := bin.Name()
 	defer os.Remove(binPath)
+	if err := bin.Close(); err != nil {
+		return err
+	}
 	prog(PhaseExtract, -1, "解压并冒烟测试…")
 	if err := extractBinary(zipPath, binPath); err != nil {
 		return err
@@ -115,22 +173,18 @@ func stageVerifiedArchive(p Paths, zipPath, currentVersion, tag string, proof *s
 	if err != nil {
 		return fmt.Errorf("计算新二进制校验和: %w", err)
 	}
-	if proof != nil {
-		if err := proof.verifyBinary(binSum); err != nil {
-			return err
-		}
+	if err := proof.verifyBinary(binSum); err != nil {
+		return err
 	}
 	if err := smokeTest(binPath); err != nil {
 		return fmt.Errorf("新版本无法在当前系统上运行: %w", err)
 	}
-	if err := os.WriteFile(p.Sum, []byte(binSum), 0o644); err != nil {
+	if err := privatefile.AtomicWrite(p.Sum, []byte(binSum), 0o644); err != nil {
 		return fmt.Errorf("写入校验和: %w", err)
 	}
-	if proof != nil {
-		if err := storeStagedSignature(p, proof); err != nil {
-			_ = os.Remove(p.Sum)
-			return err
-		}
+	if err := storeStagedSignature(p, proof); err != nil {
+		_ = os.Remove(p.Sum)
+		return err
 	}
 	if err := os.Rename(binPath, p.New); err != nil {
 		_ = os.Remove(p.Sum)
@@ -154,21 +208,21 @@ func stageVerifiedArchive(p Paths, zipPath, currentVersion, tag string, proof *s
 
 // fetchSums 下载并解析 SHA256SUMS，返回 文件名 → 十六进制摘要。
 func fetchSums(ctx context.Context, c *http.Client, rel *Release) (map[string]string, *signedRelease, error) {
+	if err := releaseKeyConfigured(); err != nil {
+		return nil, nil, err
+	}
 	raw, err := readReleaseAsset(ctx, c, rel, sumsAsset, maxReleaseManifestBytes)
 	if err != nil {
 		return nil, nil, err
 	}
-	var proof *signedRelease
-	if ReleasePublicKey != "" {
-		signature, err := readReleaseAsset(ctx, c, rel, signatureAsset, 256)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := verifyReleaseSignature(Repo, rel.TagName, raw, signature); err != nil {
-			return nil, nil, err
-		}
-		proof = &signedRelease{Tag: rel.TagName, Manifest: raw, Signature: signature}
+	signature, err := readReleaseAsset(ctx, c, rel, signatureAsset, 256)
+	if err != nil {
+		return nil, nil, err
 	}
+	if err := verifyReleaseSignature(Repo, rel.TagName, raw, signature); err != nil {
+		return nil, nil, err
+	}
+	proof := &signedRelease{Tag: rel.TagName, Manifest: raw, Signature: signature}
 	out := parseSums(string(raw))
 	if len(out) == 0 {
 		return nil, nil, fmt.Errorf("%s 内容为空或格式无法识别", sumsAsset)
@@ -215,6 +269,9 @@ func isHexSHA256(s string) bool {
 
 // download 把资产写入 dst，同时计算 SHA256 并按 Content-Length 汇报进度。
 func download(ctx context.Context, c *http.Client, a Asset, dst string, prog Progress) (string, error) {
+	if a.Size > maxArchiveSize {
+		return "", fmt.Errorf("发布包超出大小上限")
+	}
 	body, err := get(ctx, c, a.downloadURL())
 	if err != nil {
 		return "", fmt.Errorf("下载 %s: %w", a.Name, err)
@@ -229,7 +286,7 @@ func download(ctx context.Context, c *http.Client, a Asset, dst string, prog Pro
 
 	h := sha256.New()
 	pw := &progressWriter{total: a.Size, prog: prog, name: a.Name, last: time.Now()}
-	if _, err := io.Copy(io.MultiWriter(f, h, pw), body); err != nil {
+	if err := copyReleaseArchive(io.MultiWriter(f, h, pw), body); err != nil {
 		return "", fmt.Errorf("下载中断: %w", err)
 	}
 	if err := f.Sync(); err != nil {
@@ -239,6 +296,17 @@ func download(ctx context.Context, c *http.Client, a Asset, dst string, prog Pro
 		return "", fmt.Errorf("下载不完整：期望 %d 字节，实际 %d 字节", a.Size, pw.written)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func copyReleaseArchive(dst io.Writer, src io.Reader) error {
+	n, err := io.Copy(dst, io.LimitReader(src, maxArchiveSize+1))
+	if err != nil {
+		return err
+	}
+	if n > maxArchiveSize {
+		return fmt.Errorf("发布包超出大小上限")
+	}
+	return nil
 }
 
 // get 发起一个受白名单约束的 GET，返回响应体。
@@ -334,6 +402,9 @@ func extractBinary(zipPath, dst string) error {
 
 // CanSelfUpdate reports whether the executable directory accepts staged files.
 func CanSelfUpdate() (bool, string) {
+	if err := releaseKeyConfigured(); err != nil {
+		return false, err.Error()
+	}
 	p, err := ResolvePaths()
 	if err == nil {
 		err = checkWritable(p.Dir)

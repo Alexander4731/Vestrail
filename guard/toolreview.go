@@ -58,7 +58,10 @@ func (h *reviewHooks) PreToolUse(ctx context.Context, name string, input []byte)
 		return true, "无法生成执行描述: " + err.Error(), nil
 	}
 	if name == "Bash" {
-		description = enrichBashDescriptionWithScripts(intercept.WorkingDirFromContext(ctx), description)
+		description, err = enrichBashDescriptionWithScripts(intercept.WorkingDirFromContext(ctx), description)
+		if err != nil {
+			return true, "无法审查引用的脚本: " + err.Error(), nil
+		}
 	}
 	ctx = context.WithValue(ctx, externalReviewKey{}, external)
 	blocked, message, updated := h.HookRunner.PreToolUse(ctx, name, description)

@@ -13,8 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/Alexander4731/Vestrail/selfupdate"
@@ -43,18 +44,21 @@ func main() {
 	flag.Parse()
 	if err := run(*addr, *proxy, *noBrowser, *migrateDB); err != nil {
 		fmt.Fprintln(os.Stderr, "[Vestrail]", err)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 78 {
+			os.Exit(78)
+		}
 		os.Exit(1)
 	}
 }
 
 func run(addr, proxy string, noBrowser, migrateDB bool) error {
-	for _, address := range []string{addr, proxy} {
-		if address == "" {
-			continue
-		}
-		host, _, err := net.SplitHostPort(address)
-		if err != nil || host != "127.0.0.1" {
-			return fmt.Errorf("portable addresses must use 127.0.0.1:port: %q", address)
+	if err := validatePortableAddress(addr); err != nil {
+		return err
+	}
+	if proxy != "" {
+		if err := validatePortableAddress(proxy); err != nil {
+			return err
 		}
 	}
 	url := "http://" + addr
@@ -91,21 +95,6 @@ func run(addr, proxy string, noBrowser, migrateDB bool) error {
 			openBrowser(url)
 		}
 		return nil
-	}
-	if !migrateDB {
-		current := filepath.Join(root, "vestrail.exe")
-		if _, err := os.Lstat(current); os.IsNotExist(err) {
-			lock, err := selfupdate.AcquireInstallLock(root)
-			if err != nil {
-				return err
-			}
-			err = selfupdate.RecoverLaunchPath(current)
-			lock.Close()
-			if err != nil {
-				return err
-			}
-			fmt.Println("Recovered the portable Vestrail executable.")
-		}
 	}
 	pgBin := filepath.Join(root, "runtime", "pgsql", "bin")
 	node := filepath.Join(root, "runtime", "node")
@@ -177,7 +166,8 @@ func run(addr, proxy string, noBrowser, migrateDB bool) error {
 		}
 	}
 	pgCtl := filepath.Join(pgBin, "pg_ctl.exe")
-	status := exec.Command(pgCtl, "-D", pgData, "status")
+	status := command(pgCtl, "-D", pgData, "status")
+	status.Stdin, status.Stdout, status.Stderr = nil, nil, nil
 	if err := status.Run(); err != nil {
 		options := fmt.Sprintf("-h 127.0.0.1 -p %d", cfg.Database.Port)
 		if err := command(pgCtl, "-D", pgData, "-l", filepath.Join(logs, "postgresql.log"), "-o", options, "-w", "-t", "30", "start").Run(); err != nil {
@@ -210,10 +200,60 @@ func run(addr, proxy string, noBrowser, migrateDB bool) error {
 			}
 		}()
 	}
-	batch := filepath.Join(root, "start-engine.bat")
-	cmd := command("cmd.exe")
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: fmt.Sprintf("cmd.exe /d /s /c \"\"%s\" -addr=%s -proxy=%s\"", batch, addr, proxy)}
-	return cmd.Run()
+	return runEngine(root, "-addr="+addr, "-proxy="+proxy)
+}
+
+func validatePortableAddress(address string) error {
+	host, port, err := net.SplitHostPort(address)
+	value, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || host != "127.0.0.1" || portErr != nil || value == 0 {
+		return fmt.Errorf("portable addresses must use 127.0.0.1 and a port between 1 and 65535: %q", address)
+	}
+	return nil
+}
+
+func recoverEngine(root string) (string, error) {
+	current := filepath.Join(root, "vestrail.exe")
+	if _, err := os.Lstat(current); !errors.Is(err, os.ErrNotExist) {
+		return current, err
+	}
+	if _, err := os.Lstat(filepath.Join(root, "vestrail.upgrade.json")); errors.Is(err, os.ErrNotExist) {
+		current = filepath.Join(root, "artex.exe")
+		if _, err := os.Lstat(current); !errors.Is(err, os.ErrNotExist) {
+			return current, err
+		}
+	}
+	lock, err := selfupdate.AcquireInstallLock(root)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	return current, selfupdate.RecoverLaunchPath(current)
+}
+
+func runEngine(root string, args ...string) error {
+	delay := time.Second
+	for {
+		current, err := recoverEngine(root)
+		if err != nil {
+			return err
+		}
+		err = command(current, args...).Run()
+		if err == nil {
+			return nil
+		}
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() == 78 {
+			return err
+		}
+		if exit.ExitCode() == selfupdate.ExitRestart {
+			delay = time.Second
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "[Vestrail] engine exited with code %d; restarting in %s\n", exit.ExitCode(), delay)
+		time.Sleep(delay)
+		delay = min(delay*2, time.Minute)
+	}
 }
 
 func loadConfiguration(root string) (configuration, error) {
@@ -258,6 +298,13 @@ func loadConfiguration(root string) (configuration, error) {
 func command(name string, args ...string) *exec.Cmd {
 	cmd := exec.Command(name, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	base := strings.ToLower(filepath.Base(name))
+	if base != "vestrail.exe" && base != "artex.exe" {
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+			key, _, _ := strings.Cut(entry, "=")
+			return strings.EqualFold(key, "VESTRAIL_CONFIG_MASTER_KEY")
+		})
+	}
 	return cmd
 }
 

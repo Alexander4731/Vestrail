@@ -582,24 +582,19 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	}
 	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
 	if backend == deepSeekWebSearchBackend {
-		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
+		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds(proxy)
 	}
 	return o
 }
 
-// deepSeekSearchCreds resolves the credentials the "deepseek" search backend
-// borrows from the active LLM profile (it has no key of its own). Whether that
-// profile can actually drive server-side search — DeepSeek exposes it only on
-// the Anthropic-format endpoint — is deliberately NOT validated here: the UI
-// states the requirement and the user decides. A profile that can't serve it
-// simply fails at search time (or at the settings page's 测试 button), which is
-// the same feedback every other backend gives for a bad key.
-func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
+// deepSeekSearchCreds only lends the active profile credentials to the same
+// Anthropic-format endpoint and egress route.
+func (m *Manager) deepSeekSearchCreds(proxy string) (baseURL, apiKey, model string) {
 	p, err := m.pg.ActiveProfile()
-	if err != nil || p == nil {
+	if err != nil || p == nil || p.Format != "anthropic" || strings.TrimSpace(p.Proxy) != strings.TrimSpace(proxy) {
 		return "", "", ""
 	}
-	return p.BaseURL, p.APIKey, p.Model
+	return savedProfileTarget(p).BaseURL, p.APIKey, p.Model
 }
 
 // SetWebSearch persists and applies the web-search settings. braveKey, tavilyKey, and
@@ -1530,7 +1525,7 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 	m.mu.RLock()
 	timeout := 0
 	if t := m.tasks[id]; t != nil {
-		timeout = t.TimeoutSeconds
+		timeout = t.timeoutSeconds()
 	}
 	m.mu.RUnlock()
 	dl, err := m.pg.StampFirstRun(n, timeout)

@@ -28,6 +28,7 @@ import (
 	"github.com/Alexander4731/Vestrail/agent"
 	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Alexander4731/Vestrail/internal/privatefile"
+	"github.com/Alexander4731/Vestrail/internal/rootio"
 	"github.com/Alexander4731/Vestrail/kernel"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
@@ -1207,10 +1208,14 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
-	skillMD := filepath.Join(s.skillDir, name, "SKILL.md")
-	raw, err := os.ReadFile(skillMD)
+	root := s.openSkillRoot(w, name)
+	if root == nil {
+		return
+	}
+	defer root.Close()
+	raw, err := rootio.ReadFile(root, "SKILL.md", rootio.MaxFileBytes)
 	if err != nil {
-		writeErr(w, 404, "skill not found")
+		workspaceReadError(w, err)
 		return
 	}
 	updated, err := rewriteSkillFrontmatter(raw, body.MCPs, body.Description, body.License, body.Compatibility)
@@ -1218,7 +1223,7 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := privatefile.AtomicWrite(skillMD, updated, 0o644); err != nil {
+	if err := rootio.WriteFile(root, "SKILL.md", updated, 0o644); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1645,6 +1650,21 @@ func (s *Server) fsListFiles(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"files": files})
 }
 
+func (s *Server) openSkillRoot(w http.ResponseWriter, name string) *os.Root {
+	base, err := os.OpenRoot(s.skillDir)
+	if err != nil {
+		workspaceReadError(w, err)
+		return nil
+	}
+	defer base.Close()
+	root, err := rootio.OpenDir(base, name)
+	if err != nil {
+		workspaceReadError(w, err)
+		return nil
+	}
+	return root
+}
+
 func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !validSkillName(name) {
@@ -1656,7 +1676,12 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(s.skillDir, name, file))
+	root := s.openSkillRoot(w, name)
+	if root == nil {
+		return
+	}
+	defer root.Close()
+	data, err := rootio.ReadFile(root, filepath.FromSlash(file), rootio.MaxFileBytes)
 	if os.IsNotExist(err) {
 		writeErr(w, 404, "file not found")
 		return
@@ -1688,19 +1713,13 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
-	skillPath := filepath.Join(s.skillDir, name)
-	if _, err := os.Stat(skillPath); os.IsNotExist(err) {
-		writeErr(w, 404, "skill not found")
+	root := s.openSkillRoot(w, name)
+	if root == nil {
 		return
 	}
-	fullPath := filepath.Join(skillPath, file)
-	// create parent subdirectory if needed (e.g. scripts/, references/, assets/)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if err := os.WriteFile(fullPath, []byte(body.Content), 0o644); err != nil {
-		writeErr(w, 500, err.Error())
+	defer root.Close()
+	if err := rootio.WriteFile(root, filepath.FromSlash(file), []byte(body.Content), 0o644); err != nil {
+		workspaceMutationError(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -1726,12 +1745,18 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	skillPath := filepath.Join(s.skillDir, name)
-	if _, err := os.Stat(skillPath); os.IsNotExist(err) {
-		writeErr(w, 404, "skill not found")
+	root := s.openSkillRoot(w, name)
+	if root == nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Join(skillPath, dir), 0o755); err != nil {
+	defer root.Close()
+	parent, base, err := rootio.Parent(root, filepath.FromSlash(dir), true)
+	if err != nil {
+		workspaceMutationError(w, err)
+		return
+	}
+	defer parent.Close()
+	if err := parent.Mkdir(base, 0o755); err != nil && !os.IsExist(err) {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1751,13 +1776,23 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	fullPath := filepath.Join(s.skillDir, name, file)
-	if _, err := os.Stat(fullPath); os.IsNotExist(err) {
-		writeErr(w, 404, "not found")
+	root := s.openSkillRoot(w, name)
+	if root == nil {
 		return
 	}
-	if err := os.RemoveAll(fullPath); err != nil {
-		writeErr(w, 500, err.Error())
+	defer root.Close()
+	parent, base, err := rootio.Parent(root, filepath.FromSlash(file), false)
+	if err != nil {
+		workspaceReadError(w, err)
+		return
+	}
+	defer parent.Close()
+	if _, err := parent.Lstat(base); err != nil {
+		workspaceReadError(w, err)
+		return
+	}
+	if err := parent.RemoveAll(base); err != nil {
+		workspaceMutationError(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": file})
@@ -1924,6 +1959,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := pg.SaveProfile(&p)
 	if err != nil {
+		if errors.Is(err, db.ErrLLMCredentialTargetChanged) {
+			writeErr(w, 400, savedCredentialTargetChanged)
+			return
+		}
 		writeConfigError(w, err)
 		return
 	}
@@ -2106,7 +2145,15 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	clientCompat := req.ClientCompat != nil && *req.ClientCompat
 	if req.ProfileID != nil && (apiKey == "" || req.ClientCompat == nil) {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if apiKey == "" {
+			requestTarget := agent.ConfigFrom(req.Provider, "", req.BaseURL, "", req.Proxy)
+			storedTarget := savedProfileTarget(p)
+			// Model discovery uses its own fixed default endpoints.
+			baseEnv := "ANTHROPIC_BASE_URL"
+			if requestTarget.Provider() != "anthropic" {
+				baseEnv = "OPENAI_BASE_URL"
+			}
+			if apiKey == "" && mustMatchSavedTarget(requestTarget, storedTarget) &&
+				(storedTarget.BaseURL != "" || os.Getenv(baseEnv) == "") {
 				apiKey = p.APIKey
 			}
 			if req.ClientCompat == nil {
@@ -2175,7 +2222,8 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			transport.Proxy = http.ProxyURL(pu)
 		}
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: agent.CheckProviderRedirect}
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string

@@ -27,7 +27,10 @@ func TestEnrichBashDescriptionWithScripts(t *testing.T) {
 	cmdJSON, _ := json.Marshal(map[string]string{
 		"command": "cd i1292; python p_secondary.py 2>&1",
 	})
-	enriched := enrichBashDescriptionWithScripts(dir, cmdJSON)
+	enriched, err := enrichBashDescriptionWithScripts(dir, cmdJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(string(enriched), "restoreFactorySettings") {
 		t.Fatalf("expected referenced script body in enriched description, got %s", string(enriched))
 	}
@@ -35,8 +38,8 @@ func TestEnrichBashDescriptionWithScripts(t *testing.T) {
 	traversalJSON, _ := json.Marshal(map[string]string{
 		"command": "python ../secret_outside.py",
 	})
-	travEnriched := enrichBashDescriptionWithScripts(dir, traversalJSON)
-	if strings.Contains(string(travEnriched), "OUTSIDE_SECRET") {
+	travEnriched, err := enrichBashDescriptionWithScripts(dir, traversalJSON)
+	if err == nil || strings.Contains(string(travEnriched), "OUTSIDE_SECRET") {
 		t.Fatalf("traversal script outside workingDir must never be read: %s", string(travEnriched))
 	}
 }

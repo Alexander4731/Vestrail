@@ -41,6 +41,12 @@ func (d *DB) GetSettings(keys []string) (map[string]string, error) {
 		if err := rows.Scan(&key, &value); err != nil {
 			return nil, err
 		}
+		if secretSetting(key) {
+			value, err = d.openConfigText("settings."+key, value)
+			if err != nil {
+				return nil, err
+			}
+		}
 		values[key] = value
 	}
 	return values, rows.Err()
@@ -75,8 +81,15 @@ func (d *DB) SetSettingsAndAgentLimits(values map[string]string, limits []AgentL
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
+		value := values[key]
+		if secretSetting(key) {
+			value, err = d.sealConfigText("settings."+key, value)
+			if err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES($1,$2)
-ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, key, values[key]); err != nil {
+ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, key, value); err != nil {
 			return err
 		}
 	}
@@ -114,12 +127,25 @@ func (d *DB) GetSettingContext(ctx context.Context, key string) (value string, o
 	if err != nil {
 		return "", false, err
 	}
+	if secretSetting(key) {
+		value, err = d.openConfigText("settings."+key, value)
+		if err != nil {
+			return "", false, err
+		}
+	}
 	return value, true, nil
 }
 
 // SetSetting upserts a setting value.
 func (d *DB) SetSetting(key, value string) error {
-	_, err := d.Exec(`
+	var err error
+	if secretSetting(key) {
+		value, err = d.sealConfigText("settings."+key, value)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = d.Exec(`
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key, value)
 	return err

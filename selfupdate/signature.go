@@ -9,10 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/Alexander4731/Vestrail/internal/privatefile"
 )
 
 const signatureAsset = "SHA256SUMS.sig"
@@ -22,6 +23,14 @@ const binaryDigestPrefix = "# vestrail-binary "
 // ReleasePublicKey is the base64-encoded Ed25519 public key configured at build time.
 // Source builds without a release key retain the legacy online update contract.
 var ReleasePublicKey string
+
+func releaseKeyConfigured() error {
+	key, err := base64.StdEncoding.DecodeString(ReleasePublicKey)
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return errors.New("未配置有效的 Ed25519 发布验签公钥")
+	}
+	return nil
+}
 
 type signedRelease struct {
 	Tag       string
@@ -76,7 +85,7 @@ func storeStagedSignature(p Paths, release *signedRelease) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p.New+".release.json", raw, 0o600)
+	return privatefile.AtomicWrite(p.New+".release.json", raw, 0o600)
 }
 
 func verifyReleaseSignature(repo, tag string, manifest, signature []byte) error {

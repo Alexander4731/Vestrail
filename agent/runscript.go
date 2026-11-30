@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,17 +10,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Alexander4731/Vestrail/internal/rootio"
 	"github.com/Alexander4731/Vestrail/kernel"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
 type runScriptInput struct {
-	Path        string `json:"path"`
-	Content     string `json:"content"`
-	Interpreter string `json:"interpreter"`
-	Args        string `json:"args"`
-	TimeoutMS   int    `json:"timeout_ms"`
+	Path        string   `json:"path"`
+	Content     string   `json:"content"`
+	Interpreter string   `json:"interpreter"`
+	Args        []string `json:"args"`
+	TimeoutMS   int      `json:"timeout_ms"`
 }
 
 func shellWord(word string) string {
@@ -40,6 +40,9 @@ func resolveScript(raw json.RawMessage) (runScriptInput, string, error) {
 		return in, "", fmt.Errorf("path 必须为工作目录内的相对文件路径")
 	}
 	in.Path = filepath.Clean(in.Path)
+	if runtime.GOOS == "windows" && strings.ContainsAny(in.Path, "‘’‚‛\"") {
+		return in, "", fmt.Errorf("当前 Windows shell 无法安全传递含特殊引号的路径")
+	}
 	if in.Content == "" {
 		return in, "", fmt.Errorf("content 不能为空")
 	}
@@ -57,18 +60,24 @@ func resolveScript(raw json.RawMessage) (runScriptInput, string, error) {
 		case ".ps1":
 			in.Interpreter = "pwsh"
 			if runtime.GOOS == "windows" {
-				if ws := actool.ActiveWindowsShell(); ws != "" {
-					in.Interpreter = ws
-				} else {
-					in.Interpreter = "powershell"
+				in.Interpreter = "powershell"
+				if strings.EqualFold(strings.TrimSuffix(filepath.Base(actool.ActiveWindowsShell()), ".exe"), "pwsh") {
+					in.Interpreter = "pwsh"
 				}
 			}
 		default:
 			in.Interpreter = "bash"
 		}
 	}
-	if strings.ContainsAny(in.Interpreter, "\x00\r\n") {
-		return in, "", fmt.Errorf("invalid interpreter")
+	base := strings.ToLower(in.Interpreter)
+	if runtime.GOOS == "windows" {
+		base = strings.TrimSuffix(base, ".exe")
+	}
+	switch base {
+	case "python", "python3", "node", "ruby", "bash", "sh", "powershell", "pwsh":
+		in.Interpreter = base
+	default:
+		return in, "", fmt.Errorf("解释器不在允许列表中")
 	}
 	if in.TimeoutMS <= 0 {
 		in.TimeoutMS = 120000
@@ -81,13 +90,18 @@ func resolveScript(raw json.RawMessage) (runScriptInput, string, error) {
 		prefix = "& "
 	}
 	command := prefix + shellWord(in.Interpreter)
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(in.Interpreter)), ".exe")
 	if base == "powershell" || base == "pwsh" {
 		command += " -NoProfile -NonInteractive -File"
 	}
 	command += " " + shellWord("."+string(filepath.Separator)+in.Path)
-	if in.Args != "" {
-		command += " " + in.Args
+	for _, arg := range in.Args {
+		if strings.ContainsAny(arg, "\x00\r\n") {
+			return in, "", fmt.Errorf("脚本参数不能包含 NUL 或换行")
+		}
+		if runtime.GOOS == "windows" && strings.ContainsAny(arg, "‘’‚‛\"") {
+			return in, "", fmt.Errorf("当前 Windows shell 无法安全传递含特殊引号的参数")
+		}
+		command += " " + shellWord(arg)
 	}
 	return in, command, nil
 }
@@ -106,7 +120,7 @@ func (r *runScriptTool) ReviewInput(raw json.RawMessage) (json.RawMessage, bool,
 func NewRunScriptTool() actool.CoreTool {
 	return &runScriptTool{actool.Build(actool.Spec{
 		Name: "RunScript", Description: "在当前工作目录写入脚本并前台执行，原始输出留档。默认按后缀选择解释器，支持 args 和 timeout_ms。分批扫描脚本可输出一行 JSON {\"schema\":\"vestrail.batch.v1\",\"scope\":\"...\",\"range_start\":N,\"range_end\":M,\"valid\":true,\"precondition_ok\":true,\"attempted\":X,\"unique_covered\":Y,\"positive\":Z} 供引擎自动计入有效覆盖进展；复用旧结果文件时须验证 valid=true && precondition_ok=true，禁止仅凭文件存在 SKIP。",
-		Schema: obj(map[string]any{"path": str("相对脚本路径"), "content": str("完整脚本内容"), "interpreter": str("可选解释器可执行文件"), "args": str("可选参数串，按当前系统 shell 语法引用"), "timeout_ms": intp("超时毫秒，默认120000，最多600000")}, "path", "content"),
+		Schema: obj(map[string]any{"path": str("相对脚本路径"), "content": str("完整脚本内容"), "interpreter": str("可选解释器名称"), "args": map[string]any{"type": "array", "items": str("单个参数")}, "timeout_ms": intp("超时毫秒，默认120000，最多600000")}, "path", "content"),
 		Permissions: func(ctx context.Context, raw json.RawMessage, pc permission.Context) permission.Decision {
 			in, command, err := resolveScript(raw)
 			if err != nil {
@@ -140,15 +154,7 @@ func runScript(ctx context.Context, raw json.RawMessage, tc *actool.ToolContext)
 		return actool.Errorf(err.Error()), nil
 	}
 	defer root.Close()
-	if info, err := root.Stat(in.Path); err == nil && !info.Mode().IsRegular() {
-		return actool.Errorf("脚本路径不是普通文件"), nil
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return actool.Errorf(err.Error()), nil
-	}
-	if err := root.MkdirAll(filepath.Dir(in.Path), 0o755); err != nil {
-		return actool.Errorf(err.Error()), nil
-	}
-	if err := root.WriteFile(in.Path, []byte(in.Content), 0o700); err != nil {
+	if err := rootio.WriteFile(root, in.Path, []byte(in.Content), 0o700); err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
 	_ = root.Close()

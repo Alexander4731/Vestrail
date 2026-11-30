@@ -31,7 +31,7 @@ func Read(path string) ([]byte, error) {
 	if err != nil {
 		return nil, errors.New("private state key unavailable; existing state retained")
 	}
-	aead, err := newAEAD(key)
+	aead, err := NewAEAD(key)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +73,7 @@ func Write(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	aead, err := newAEAD(key)
+	aead, err := NewAEAD(key)
 	if err != nil {
 		return err
 	}
@@ -86,7 +86,10 @@ func Write(path string, data []byte) error {
 	return AtomicWrite(path, sealed, 0o600)
 }
 
-func newAEAD(key []byte) (cipher.AEAD, error) {
+func NewAEAD(key []byte) (cipher.AEAD, error) {
+	if len(key) != 32 {
+		return nil, errors.New("AES-256 requires a 32-byte key")
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err

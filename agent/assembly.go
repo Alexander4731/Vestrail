@@ -40,12 +40,16 @@ var ToolAugment func(ctx context.Context, agentKey string) (extra []actool.CoreT
 // DeferredInfo, and a cleanup func the caller must defer (closes MCP clients).
 // Built-in base tools are kept as-is — never filtered (内置工具留代码层，不做可见性过滤).
 func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) ([]actool.CoreTool, DeferredInfo, func()) {
+	return assembleTools(ctx, agentKey, base, true)
+}
+
+func assembleTools(ctx context.Context, agentKey string, base []actool.CoreTool, allowExtra bool) ([]actool.CoreTool, DeferredInfo, func()) {
 	var (
 		def     DeferredInfo
 		cleanup = func() {}
 		out     = base
 	)
-	if ToolAugment != nil {
+	if allowExtra && ToolAugment != nil {
 		var extra []actool.CoreTool
 		var cl func()
 		extra, def, cl = ToolAugment(ctx, agentKey)
@@ -62,6 +66,19 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// and pass through untouched, so deferred/unlock wiring stays consistent.
 	if ToolResolve != nil {
 		out = ToolResolve(ctx, agentKey, out)
+		if !allowExtra {
+			allowed := make(map[string]bool, len(base))
+			for _, t := range base {
+				allowed[t.Name()] = true
+			}
+			filtered := make([]actool.CoreTool, 0, len(out))
+			for _, t := range out {
+				if allowed[t.Name()] {
+					filtered = append(filtered, t)
+				}
+			}
+			out = filtered
+		}
 	}
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
 	for i, t := range out {

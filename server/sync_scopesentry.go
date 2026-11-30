@@ -144,6 +144,9 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 	if body.URL != "" {
 		m.URL = body.URL
 	}
+	if body.APIKey == "" && m.ID != 0 && envHasValue(m.Env) {
+		m.Env = maskedMCPEnvironment(m.Env)
+	}
 	if body.APIKey != "" {
 		env, _ := json.Marshal(map[string]string{"X-API-Key": body.APIKey})
 		m.Env = env
@@ -151,7 +154,11 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 	// Enable only once it can actually be used.
 	m.Enabled = m.URL != "" && envHasValue(m.Env)
 
-	id, err := pg.SaveMCP(m)
+	id, err := s.saveMCP(m)
+	if errors.Is(err, errMCPCredentials) {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

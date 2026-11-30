@@ -87,7 +87,8 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	if g.interceptor == nil {
 		return hook.Result{}
 	}
-	if err := g.interceptor.CheckExecutionRecovery(ctx, ev.ToolName); err != nil {
+	external, _ := ctx.Value(externalReviewKey{}).(bool)
+	if err := g.interceptor.CheckExecutionRecovery(ctx, ev.ToolName, external); err != nil {
 		return g.block(ev.ToolName, err.Error(), "")
 	}
 	allowAll, err := g.interceptor.AllowAllTaskTools(ctx)
@@ -102,7 +103,6 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		}
 		return hook.Result{}
 	}
-	external, _ := ctx.Value(externalReviewKey{}).(bool)
 	enabled, err := g.interceptor.CheckToolEnabled(ev.ToolName, external)
 	if err != nil {
 		return g.block(ev.ToolName, systemBlockMessage("拦截配置不可用: "+err.Error()), "")

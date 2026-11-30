@@ -62,9 +62,11 @@ func (h *BrowserNotifyHub) Since(after int64) (int64, []notify.BrowserEvent) {
 }
 
 func (s *Server) browserNotifyHub() *BrowserNotifyHub {
-	if s.browserNotify == nil {
-		s.browserNotify = newBrowserNotifyHub()
-	}
+	s.browserNotifyOnce.Do(func() {
+		if s.browserNotify == nil {
+			s.browserNotify = newBrowserNotifyHub()
+		}
+	})
 	return s.browserNotify
 }
 

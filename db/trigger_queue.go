@@ -51,7 +51,7 @@ func (d *DB) ClaimTriggerRuns(ctx context.Context, limit int, excluded []string)
 		excluded = []string{}
 	}
 	rows, err := d.QueryContext(ctx, `WITH ready AS (
-SELECT id FROM trigger_runs WHERE state='pending' AND NOT(agent_key=ANY($2)) ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
+SELECT id FROM trigger_runs WHERE state='pending' AND octet_length(message)<=262144 AND NOT(agent_key=ANY($2)) ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
 UPDATE trigger_runs q SET state='queued' FROM ready WHERE q.id=ready.id
 RETURNING q.id,q.agent_key,q.title,q.message,q.task_id,q.task_description,q.task_goal`, limit, excluded)
 	if err != nil {
@@ -126,6 +126,11 @@ func (d *DB) StartTriggerConversation(ctx context.Context, ids []int64, agentKey
 		return nil, err
 	}
 	return &Conversation{ID: cid, AgentKey: agentKey, Title: title}, nil
+}
+
+func (d *DB) FailOversizedQueuedTrigger(ctx context.Context, id int64) error {
+	_, err := d.ExecContext(ctx, `UPDATE trigger_runs SET state='failed',error='触发消息超过 256 KiB，请缩短配置后重新触发',finished_at=now() WHERE id=$1 AND state='queued'`, id)
+	return err
 }
 
 func (d *DB) FinishTriggerRuns(ctx context.Context, ids []int64, status, reason string) error {
