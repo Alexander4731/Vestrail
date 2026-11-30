@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,20 @@ import (
 	pgdb "github.com/Alexander4731/Vestrail/db"
 	"github.com/Alexander4731/Vestrail/traffic"
 )
+
+func TestTaskArchivePreservesShutdownDuringDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	engine := NewEngine(nil)
+	if !engine.beginTaskOperation("42") {
+		t.Fatal("could not start the pending operation")
+	}
+	defer engine.decInflight("42")
+	s := &Server{ctx: ctx, engine: engine}
+	cancel()
+	if err := s.archiveTask(&pgdb.TaskArchive{TaskID: 42}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("archive drain returned %v, want shutdown cancellation", err)
+	}
+}
 
 func archiveSafetyFixture(t *testing.T) (*Manager, *pgdb.TaskArchive, *pgdb.TaskArchiveSnapshot, *taskArchiveFileStage) {
 	t.Helper()

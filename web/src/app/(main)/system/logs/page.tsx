@@ -151,7 +151,10 @@ export default function LogsPage() {
       let cursor = after;
       try {
         for (;;) {
-          const response = await fetch(sseUrl(`/api/logs/history?after=${cursor}&limit=500`), { signal: controller.signal });
+          const response = await fetch(sseUrl(`/api/logs/history?after=${cursor}&limit=500`), {
+            credentials: "include",
+            signal: controller.signal,
+          });
           if (!response.ok) throw new Error("log history unavailable");
           const data = (await response.json()) as { items: LogLine[]; has_more: boolean };
           if (!data.items.length) break;

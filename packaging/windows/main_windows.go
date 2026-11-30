@@ -167,12 +167,12 @@ func run(addr, proxy string, noBrowser, migrateDB bool) error {
 		if err := command(pgCtl, "-D", pgData, "-l", filepath.Join(logs, "postgresql.log"), "-o", options, "-w", "-t", "30", "start").Run(); err != nil {
 			return fmt.Errorf("start PostgreSQL: %w", err)
 		}
+		defer func() {
+			if err := command(pgCtl, "-D", pgData, "-m", "fast", "-w", "-t", "30", "stop").Run(); err != nil {
+				fmt.Fprintln(os.Stderr, "[Vestrail] stop PostgreSQL:", err)
+			}
+		}()
 	}
-	defer func() {
-		if err := command(pgCtl, "-D", pgData, "-m", "fast", "-w", "-t", "30", "stop").Run(); err != nil {
-			fmt.Fprintln(os.Stderr, "[Vestrail] stop PostgreSQL:", err)
-		}
-	}()
 	if provision != nil {
 		if err := provisionDatabaseRole(root, cfg.Database, provision); err != nil {
 			return err

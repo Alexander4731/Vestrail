@@ -186,6 +186,9 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	drainCtx, cancel := context.WithTimeout(s.ctx, taskDeleteDrainTimeout)
 	defer cancel()
 	if err := s.waitTaskQuiescent(drainCtx, taskID); err != nil {
+		if shutdownErr := s.ctx.Err(); shutdownErr != nil {
+			return shutdownErr
+		}
 		return errors.New("任务仍有运行中的 Agent，请先暂停后重试归档")
 	}
 	if err := s.drainTaskSideQuestions(drainCtx, taskID); err != nil {

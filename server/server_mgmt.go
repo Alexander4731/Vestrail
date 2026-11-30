@@ -1300,6 +1300,9 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 	if err := encoder.Encode(&document); err != nil {
 		return nil, err
 	}
+	if err := encoder.Close(); err != nil {
+		return nil, err
+	}
 	newline := "\n"
 	if strings.HasSuffix(lines[0], "\r") {
 		newline = "\r\n"
