@@ -194,8 +194,8 @@ func (s *Server) syncFofaDatasource(w http.ResponseWriter, r *http.Request) {
 		Email string `json:"email"`
 		Key   string `json:"key"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, "invalid JSON: "+err.Error())
 		return
 	}
 	curEmail, curKey := s.fofaCreds()
@@ -238,8 +238,8 @@ func (s *Server) syncFofaQuery(w http.ResponseWriter, r *http.Request) {
 		Query string `json:"query"`
 		Size  int    `json:"size"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, "invalid JSON: "+err.Error())
 		return
 	}
 	query := strings.TrimSpace(body.Query)
@@ -292,8 +292,8 @@ func (s *Server) syncFofaRun(w http.ResponseWriter, r *http.Request) {
 		CompanyName    string `json:"company_name"`
 		PageSize       int    `json:"page_size"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "invalid JSON: "+err.Error())
 		return
 	}
 	query := strings.TrimSpace(req.Query)

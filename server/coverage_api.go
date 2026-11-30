@@ -2,9 +2,7 @@ package server
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 
@@ -25,14 +23,8 @@ func coverageError(w http.ResponseWriter, err error) {
 }
 
 func decodeCoverage(w http.ResponseWriter, r *http.Request, out any) bool {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	d.DisallowUnknownFields()
-	if err := d.Decode(out); err != nil {
-		writeErr(w, 400, "invalid coverage request")
-		return false
-	}
-	if err := d.Decode(new(any)); err != io.EOF {
-		writeErr(w, 400, "expected one JSON object")
+	if err := decodeLimited(w, r, out, 1<<20, true); err != nil {
+		writeBodyDecodeError(w, err, "invalid coverage request")
 		return false
 	}
 	return true

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Alexander4731/Vestrail/internal/env"
+	"github.com/Alexander4731/Vestrail/internal/privatefile"
 )
 
 // smokeEnv 让被冒烟测试拉起的子进程直接跳过 Bootstrap。
@@ -41,6 +43,23 @@ type State struct {
 	FailedStage bool   // 暂存件校验/冒烟未通过，已丢弃
 	Detail      string // 面向用户的一句话说明
 	Degraded    []string
+	Target      string
+}
+
+func saveBootResult(p Paths, state State) State {
+	if raw, err := json.Marshal(state); err == nil {
+		if err := privatefile.AtomicWrite(p.Marker+".result", raw, 0o600); err != nil {
+			log.Printf("[update] 保存启动结果失败: %v", err)
+		}
+	}
+	return state
+}
+
+func readBootResult(p Paths) (state State) {
+	if raw, err := os.ReadFile(p.Marker + ".result"); err == nil {
+		_ = json.Unmarshal(raw, &state)
+	}
+	return state
 }
 
 // Bootstrap 在 main 的最开头运行，必须在任何监听端口、打开数据库之前调用。
@@ -66,7 +85,18 @@ func Bootstrap(currentVersion string, guards ...RollbackGuard) (Action, State) {
 
 	m, ok := readMarker(p.Marker)
 	if !ok {
-		return Continue, State{}
+		return Continue, readBootResult(p)
+	}
+	if m.RollbackPending && m.From == currentVersion {
+		state := saveBootResult(p, State{RolledBack: true, Target: m.To, Detail: "已恢复上一版本 " + currentVersion})
+		if old, err := os.Stat(p.Old); err == nil {
+			if active, err := os.Stat(p.Current); err == nil && os.SameFile(old, active) {
+				_ = os.Remove(p.Old)
+			}
+		}
+		_ = os.Remove(p.Marker)
+		_ = os.Remove(p.Old + ".version")
+		return Continue, state
 	}
 	return confirmOrRollback(p, m, guards...)
 }
@@ -83,7 +113,7 @@ func applyStaged(p Paths, currentVersion string) (Action, State) {
 		log.Printf("[update] 暂存的新版本未通过校验，已丢弃，继续运行当前版本：%v", err)
 		cleanStaged(p)
 		_ = os.Remove(p.Marker)
-		return Continue, State{FailedStage: true, Detail: "新版本校验失败，已丢弃：" + err.Error()}
+		return Continue, saveBootResult(p, State{FailedStage: true, Target: m.To, Detail: "新版本校验失败，已丢弃：" + err.Error()})
 	}
 
 	if err := removeBackupVersion(p); err != nil {
@@ -93,7 +123,7 @@ func applyStaged(p Paths, currentVersion string) (Action, State) {
 		log.Printf("[update] 换装失败，继续运行当前版本：%v", err)
 		cleanStaged(p)
 		_ = os.Remove(p.Marker)
-		return Continue, State{FailedStage: true, Detail: "换装失败：" + err.Error()}
+		return Continue, saveBootResult(p, State{FailedStage: true, Target: m.To, Detail: "换装失败：" + err.Error()})
 	}
 	if err := os.WriteFile(p.Old+".version", []byte(currentVersion), 0o600); err != nil {
 		log.Printf("[update] 保存回滚版本失败：%v", err)
@@ -103,6 +133,7 @@ func applyStaged(p Paths, currentVersion string) (Action, State) {
 	m.Attempts = 0
 	m.From = currentVersion
 	m.BootConfirmed = false
+	m.RollbackPending = false
 	m.Degraded = nil
 	if m.StagedAt == 0 {
 		m.StagedAt = time.Now().Unix()
@@ -124,25 +155,31 @@ func confirmOrRollback(p Paths, m marker, guards ...RollbackGuard) (Action, Stat
 		return Continue, State{Degraded: m.Degraded}
 	}
 	m.Attempts++
-	if m.Attempts > maxAttempts {
+	if m.RollbackPending || m.Attempts > maxAttempts {
 		for _, guard := range guards {
 			if err := guard(backupVersion(p)); err != nil {
 				log.Printf("[update] 已阻止自动回滚：%v", err)
 				return Continue, State{Pending: true, Detail: err.Error()}
 			}
 		}
+		m.RollbackPending = true
+		if err := writeMarker(p.Marker, m); err != nil {
+			return Continue, State{Detail: "无法记录回滚状态：" + err.Error()}
+		}
 		if err := rollback(p); err != nil {
-			// 回滚都失败了就别再重启了，否则会陷入无限重启。清掉标记，
-			// 让进程按当前状态起——起不来的话用户至少能在日志里看到原因。
-			log.Printf("[update] 新版本连续 %d 次启动失败，且回滚失败：%v", maxAttempts, err)
-			_ = os.Remove(p.Marker)
-			return Continue, State{Detail: "新版本启动失败且回滚失败：" + err.Error()}
+			log.Printf("[update] 新版本自动回滚失败：%v", err)
+			var incomplete *incompleteRollbackError
+			if errors.As(err, &incomplete) {
+				return Restart, State{Detail: err.Error()}
+			}
+			return Continue, State{Detail: "自动回滚待重试：" + err.Error()}
 		}
 		log.Printf("[update] 新版本连续 %d 次启动失败，已回滚到 %s，退出以重启（exit %d）",
 			maxAttempts, orUnknown(m.From), ExitRestart)
+		state := saveBootResult(p, State{RolledBack: true, Target: m.To, Detail: fmt.Sprintf("新版本启动失败，已回滚到 %s", orUnknown(m.From))})
 		_ = os.Remove(p.Marker)
 		_ = os.Remove(p.Old + ".version")
-		return Restart, State{RolledBack: true, Detail: fmt.Sprintf("新版本启动失败，已回滚到 %s", orUnknown(m.From))}
+		return Restart, state
 	}
 	if err := writeMarker(p.Marker, m); err != nil {
 		log.Printf("[update] 更新升级标记失败：%v", err)
@@ -171,7 +208,7 @@ func ConfirmBoot(degraded []string) {
 
 func confirmBoot(p Paths, degraded []string) {
 	m, ok := readMarker(p.Marker)
-	if !ok || m.Attempts == 0 || m.BootConfirmed {
+	if !ok || m.Attempts == 0 || m.BootConfirmed || m.RollbackPending {
 		return
 	}
 	if len(degraded) == 0 {
@@ -281,9 +318,24 @@ func rollback(p Paths) error {
 		return fmt.Errorf("移走失败的版本: %w", err)
 	}
 	if err := os.Rename(p.Old, p.Current); err != nil {
-		return fmt.Errorf("恢复旧版本: %w", err)
+		if restoreErr := os.Rename(failed, p.Current); restoreErr != nil {
+			return &incompleteRollbackError{swapErr: err, restoreErr: restoreErr}
+		}
+		return fmt.Errorf("恢复旧版本（已保留当前程序）: %w", err)
 	}
 	return nil
+}
+
+type incompleteRollbackError struct {
+	swapErr, restoreErr error
+}
+
+func (e *incompleteRollbackError) Error() string {
+	return fmt.Sprintf("恢复旧版本失败 (%v)，恢复当前启动路径也失败 (%v)", e.swapErr, e.restoreErr)
+}
+
+func (e *incompleteRollbackError) Unwrap() []error {
+	return []error{e.swapErr, e.restoreErr}
 }
 
 // Rollback 是 /api/update/rollback 的实现：主动退回上一版本。

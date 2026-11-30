@@ -19,14 +19,8 @@ type companyScopeInputs []db.ScopeInput
 const maxCompanyMutationBodyBytes = 2 << 20
 
 func decodeCompanyMutationRequest(w http.ResponseWriter, r *http.Request, value any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxCompanyMutationBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(value); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
-		} else {
-			writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-		}
+	if err := decodeLimited(w, r, value, maxCompanyMutationBodyBytes, false); err != nil {
+		writeBodyDecodeError(w, err, "invalid JSON: "+err.Error())
 		return false
 	}
 	return true
@@ -260,22 +254,9 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 	}
 	// The body is optional. Only an actual empty body is ignored; malformed or
 	// trailing JSON is a client error.
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(&req); err != nil {
-		if !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-			return
-		}
-	} else {
-		var trailing any
-		if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-			if err == nil {
-				writeErr(w, http.StatusBadRequest, "invalid JSON: multiple values")
-			} else {
-				writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-			}
-			return
-		}
+	if err := decodeLimited(w, r, &req, maxCompanyMutationBodyBytes, false); err != nil && !errors.Is(err, io.EOF) {
+		writeBodyDecodeError(w, err, "invalid JSON: "+err.Error())
+		return
 	}
 
 	assetsDeleted, err := s.m.DeleteCompanyWithAssets(id, req.DeleteAssets)
@@ -426,8 +407,8 @@ func (s *Server) deleteAssets(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IDs []int64 `json:"ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "invalid JSON: "+err.Error())
 		return
 	}
 	if len(req.IDs) == 0 {
@@ -488,8 +469,8 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			Params []map[string]any `json:"params"`
 		} `json:"assets"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "invalid JSON: "+err.Error())
 		return
 	}
 

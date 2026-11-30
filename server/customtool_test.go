@@ -2,14 +2,20 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Alexander4731/Vestrail/agent"
+	"github.com/Alexander4731/Vestrail/db"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -88,28 +94,58 @@ func TestExecPython(t *testing.T) {
 	if interp == "" {
 		t.Skip("Python unavailable")
 	}
+	t.Setenv("VESTRAIL_PG_DSN", "fixture-only")
+	t.Setenv("ARTEX_JWT_KEY", "fixture-only")
+	t.Setenv("GITHUB_TOKEN", "fixture-only")
+	t.Setenv("UNLISTED_SERVICE_SECRET", "fixture-only")
 	code := `import json,sys,os
 a = json.load(sys.stdin)
 print("stdin_target=" + a["target"])
 print("env_target=" + os.environ.get("TOOL_TARGET",""))
 print("port=" + str(a["port"]))
+print("proxy=" + os.environ["HTTP_PROXY"])
+assert all(name not in os.environ for name in (
+    "VESTRAIL_PG_DSN", "ARTEX_JWT_KEY", "GITHUB_TOKEN", "UNLISTED_SERVICE_SECRET", "VESTRAIL_JWT_KEY"))
 `
 	out, err := execPython(context.Background(), interp, "test", code,
 		map[string]any{"target": "example.com", "port": float64(8080)},
-		t.TempDir(), nil, 10*time.Second)
+		t.TempDir(), []string{"HTTP_PROXY=http://127.0.0.1:9999", "VESTRAIL_JWT_KEY=fixture-only"}, 10*time.Second)
 	if err != nil {
 		t.Fatalf("execPython error: %v", err)
 	}
-	for _, want := range []string{"stdin_target=example.com", "env_target=example.com", "port=8080"} {
+	for _, want := range []string{"stdin_target=example.com", "env_target=example.com", "port=8080", "proxy=http://127.0.0.1:9999"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q:\n%s", want, out)
 		}
 	}
 }
 
+func newCustomHTTPTestServer(t *testing.T) (*Server, *sql.DB) {
+	t.Helper()
+	conn, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "asset-policy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.Exec(`
+CREATE TABLE asset_intercept_rules (
+	id INTEGER PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, kind TEXT, pattern TEXT,
+	note TEXT NOT NULL DEFAULT '', builtin BOOLEAN NOT NULL DEFAULT FALSE,
+	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE task_intercept_rules (
+	id INTEGER PRIMARY KEY, task_id INTEGER, enabled BOOLEAN NOT NULL DEFAULT TRUE, action TEXT, kind TEXT, pattern TEXT,
+	note TEXT NOT NULL DEFAULT '', created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);`); err != nil {
+		t.Fatal(err)
+	}
+	return &Server{m: &Manager{assets: (&db.DB{DB: conn}).Assets()}}, conn
+}
+
 // TestRunHTTPTool functionally exercises the http executor against a local server:
 // method/url/header/body templates are rendered from params, the request is sent,
-// and the response status+body are returned. No recording proxy → s.m untouched.
+// and the response status+body are returned.
 func TestRunHTTPTool(t *testing.T) {
 	var gotMethod, gotAuth, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -128,7 +164,8 @@ func TestRunHTTPTool(t *testing.T) {
 		"headers": map[string]string{"Authorization": "Bearer {token}"},
 		"body":    `{"flag":"{flag}"}`,
 	})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw,
+	server, _ := newCustomHTTPTestServer(t)
+	res, err := server.runHTTPTool(context.Background(), execRaw,
 		map[string]any{"flag": "CTF{x}", "token": "sekret"}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
@@ -156,6 +193,39 @@ func TestRunHTTPTool(t *testing.T) {
 	}
 }
 
+func TestHTTPToolStopsRedirectsAndChecksAssetPolicy(t *testing.T) {
+	var requests atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Redirect(w, r, "/next", http.StatusFound)
+	}))
+	defer target.Close()
+	server, conn := newCustomHTTPTestServer(t)
+	body, err := json.Marshal(httpExec{URL: target.URL + "/first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := server.runHTTPTool(context.Background(), body, nil, nil)
+	if err != nil || result.IsError || requests.Load() != 1 || !strings.Contains(result.Flatten(), `"status":302`) {
+		t.Fatalf("redirect was followed or lost: requests=%d result=%s err=%v", requests.Load(), result.Flatten(), err)
+	}
+	if _, err := conn.Exec("INSERT INTO task_intercept_rules(task_id, action, kind, pattern) VALUES(42,'block','exact_url',?)", target.URL+"/first"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 42})
+	result, err = server.runHTTPTool(ctx, body, nil, nil)
+	if err != nil || !result.IsError || requests.Load() != 1 {
+		t.Fatalf("task deny rule did not stop the request: requests=%d err=%v", requests.Load(), err)
+	}
+	if _, err := conn.Exec("INSERT INTO asset_intercept_rules(kind, pattern) VALUES('exact_ip','127.0.0.1')"); err != nil {
+		t.Fatal(err)
+	}
+	result, err = server.runHTTPTool(context.Background(), body, nil, nil)
+	if err != nil || !result.IsError || requests.Load() != 1 {
+		t.Fatalf("global deny rule did not stop the request: requests=%d err=%v", requests.Load(), err)
+	}
+}
+
 func TestDetectPython(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 unavailable")
@@ -176,9 +246,13 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	defer srv.Close()
 
 	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
+	server, _ := newCustomHTTPTestServer(t)
+	res, err := server.runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected HTTP tool error: %s", res.Flatten())
 	}
 	out := res.Flatten()
 	if len(out) >= 40000 {

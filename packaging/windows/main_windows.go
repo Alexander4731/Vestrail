@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Alexander4731/Vestrail/selfupdate"
 	"golang.org/x/sys/windows"
 )
 
@@ -90,6 +91,21 @@ func run(addr, proxy string, noBrowser, migrateDB bool) error {
 			openBrowser(url)
 		}
 		return nil
+	}
+	if !migrateDB {
+		current := filepath.Join(root, "vestrail.exe")
+		if _, err := os.Lstat(current); os.IsNotExist(err) {
+			lock, err := selfupdate.AcquireInstallLock(root)
+			if err != nil {
+				return err
+			}
+			err = selfupdate.RecoverLaunchPath(current)
+			lock.Close()
+			if err != nil {
+				return err
+			}
+			fmt.Println("Recovered the portable Vestrail executable.")
+		}
 	}
 	pgBin := filepath.Join(root, "runtime", "pgsql", "bin")
 	node := filepath.Join(root, "runtime", "node")

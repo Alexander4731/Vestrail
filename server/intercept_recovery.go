@@ -34,8 +34,8 @@ func (s *Server) interceptResolveExecution(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	if err := decode(r, &request); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decode(w, r, &request); err != nil {
+		writeBodyDecodeError(w, err, "请求格式错误")
 		return
 	}
 	if request.Status != "succeeded" && request.Status != "failed" && request.Status != "not_executed" {

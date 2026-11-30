@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -52,6 +53,7 @@ type Server struct {
 	browserNotify *BrowserNotifyHub
 
 	skillDir        string // root directory for skill subdirectories
+	trustedProxies  []netip.Prefix
 	jwtKey          []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 	authMu          sync.Mutex
 	revokedSessions map[[32]byte]time.Time
@@ -176,7 +178,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
 	recoverSkillBackups(skillDir)
-	s := &Server{m: m, engine: newEngine(m, ctx), ctx: ctx, stop: stop, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
+	s := &Server{m: m, engine: newEngine(m, ctx), ctx: ctx, stop: stop, skillDir: skillDir, jwtKey: key, trustedProxies: configuredTrustedProxies(), chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -891,6 +893,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/update/check", s.updateCheck)
 	mux.HandleFunc("POST /api/update/apply", s.updateApply)
 	mux.HandleFunc("POST /api/update/rollback", s.updateRollback)
+	mux.HandleFunc("GET /api/update/status", s.updateStatus)
 	mux.HandleFunc("GET /api/update/stream", s.updateStream)
 
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
@@ -1195,7 +1198,7 @@ func (s *Server) Handler() http.Handler {
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
-	api := cors(s.requireAuth(mux))
+	api := cors(s.requireAuth(mux), s.trustedProxies...)
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
@@ -1339,8 +1342,8 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if !s.m.SetActive(req.ID) {
@@ -1365,8 +1368,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action string `json:"action"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if req.Action != "pause" && req.Action != "resume" && req.Action != "restart" {
@@ -1406,8 +1409,8 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"` // cancel(删除)时必填:删除原因
 		Mode   string `json:"mode"`   // cancel 专用:soft(默认,假删除)| hard(真删除,级联移除独占子孙)
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "bad json: "+err.Error())
 		return
 	}
 	if req.Action != "pause" && req.Action != "resume" && req.Action != "cancel" {
@@ -1562,8 +1565,8 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		ThinkingType    string  `json:"thinking_type"`
 		ReasoningEffort string  `json:"reasoning_effort"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
@@ -1622,8 +1625,8 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		ClientCompat     *bool  `json:"client_compat"`
 		SessionHeaderKey string `json:"session_header_key"` // 非空=测试时也带该自定义会话头，值为一次性随机 session id
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
@@ -1716,8 +1719,8 @@ type createTaskReq struct {
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "bad json: "+err.Error())
 		return
 	}
 	if strings.TrimSpace(req.Description) == "" {
@@ -1827,8 +1830,8 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 		LLMProfileIDs      []int64 `json:"llm_profile_ids"`
 		ActiveLLMProfileID *int64  `json:"active_llm_profile_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "bad json: "+err.Error())
 		return
 	}
 	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
@@ -2176,8 +2179,8 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		Value  string `json:"value"`
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, "invalid JSON")
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -2585,8 +2588,8 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		Name      *string `json:"name"`
 		VulnClass *string `json:"vulnclass"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, "bad json: "+err.Error())
 		return
 	}
 	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil {
@@ -3250,13 +3253,15 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 // streamLogs is the live SSE tail of the backend log: replays history after
 // ?since=<seq>, then pushes each new line.
 func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		writeErr(w, 500, "streaming unsupported")
 		return
 	}
+	ctx, stop := s.streamContext(r)
+	defer stop()
+	r = r.WithContext(ctx)
 	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
-	lastDBID := int64(0)
+	var lastDBID int64
 	restarted := false
 	if boot, cursor, ok := strings.Cut(r.Header.Get("Last-Event-ID"), ":"); ok {
 		cursor, dbCursor, _ := strings.Cut(cursor, ":")
@@ -3273,45 +3278,41 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-
 	ch, unsub := logSink.subscribe()
 	defer unsub()
-	lastSentDBID := lastDBID
-	writeCursor := func(seq int64) {
-		lastSentDBID = max(lastSentDBID, logSink.durableCursor(seq))
-		fmt.Fprintf(w, "id: %s:%d:%d\n", logSink.bootID, seq, lastSentDBID)
+
+	cursorID := func(seq int64) string {
+		lastDBID = max(lastDBID, logSink.durableCursor(seq))
+		return fmt.Sprintf("%s:%d:%d", logSink.bootID, seq, lastDBID)
 	}
-	sendGap := func() {
-		fmt.Fprintf(w, "event: gap\ndata: %d\n\n", lastSentDBID)
-		flusher.Flush()
-	}
-	send := func(l LogLine) {
+	send := func(l LogLine) bool {
 		b, _ := json.Marshal(l)
 		if l.BootID == logSink.bootID {
-			writeCursor(l.Seq)
+			return writeStreamFrame(ctx, w, "id: %s\ndata: %s\n\n", cursorID(l.Seq), b)
 		}
-		fmt.Fprintf(w, "data: %s\n\n", b)
-		flusher.Flush()
+		return writeStreamFrame(ctx, w, "data: %s\n\n", b)
 	}
-	replay := func() {
+	replay := func() bool {
 		lines, cursor := logSink.recent(since, 0)
 		if restarted || (since > 0 && len(lines) > 0 && lines[0].Seq > since+1) {
-			sendGap()
+			if !writeStreamFrame(ctx, w, "event: gap\ndata: %d\n\n", lastDBID) {
+				return false
+			}
 		}
 		restarted = false
 		for _, l := range lines {
-			send(l)
+			if !send(l) {
+				return false
+			}
 		}
-		if cursor > since {
-			since = cursor
-		}
+		since = max(since, cursor)
+		return true
 	}
-	replay()
-	flusher.Flush()
+	if !replay() || !writeStreamFrame(ctx, w, ": connected\n\n") {
+		return
+	}
 
-	ctx := r.Context()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
@@ -3319,30 +3320,30 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case l, ok := <-ch:
-			if !ok {
+			if !ok || (l.Seq > since+1 && !replay()) {
 				return
 			}
-			if l.Seq > since+1 {
-				replay()
+			if l.Seq > since {
+				since = l.Seq
+				if !send(l) {
+					return
+				}
 			}
-			if l.Seq <= since {
-				continue
-			}
-			since = l.Seq
-			send(l)
 		case <-ping.C:
 			if valid, err := s.validAuth(r); err == nil && !valid {
 				return
 			}
-			if lines, _ := logSink.recent(since, 1); len(lines) != 0 && lines[0].Seq > since {
-				replay()
+			if lines, _ := logSink.recent(since, 1); len(lines) != 0 && lines[0].Seq > since && !replay() {
+				return
 			}
-			if since > 0 && logSink.durableCursor(since) > lastSentDBID {
-				writeCursor(since)
-				fmt.Fprint(w, "event: cursor\ndata: {}\n\n")
+			if since > 0 && logSink.durableCursor(since) > lastDBID {
+				if !writeStreamFrame(ctx, w, "id: %s\nevent: cursor\ndata: {}\n\n", cursorID(since)) {
+					return
+				}
 			}
-			fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
+			if !writeStreamFrame(ctx, w, ": ping\n\n") {
+				return
+			}
 		}
 	}
 }
@@ -3353,11 +3354,13 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		writeErr(w, 500, "streaming unsupported")
 		return
 	}
+	ctx, stop := s.streamContext(r)
+	defer stop()
+	r = r.WithContext(ctx)
 	var intentPtr *int64
 	if iv := r.URL.Query().Get("intent"); iv != "" {
 		if n, err := strconv.ParseInt(iv, 10, 64); err == nil {
@@ -3387,10 +3390,9 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
 	// auto-reconnect (see cursor precedence above).
-	sendSSE := func(a db.Activity) {
+	sendSSE := func(a db.Activity) bool {
 		b, _ := json.Marshal(activityDTO(a))
-		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
-		flusher.Flush()
+		return writeStreamFrame(ctx, w, "id: %d\ndata: %s\n\n", a.ID, b)
 	}
 
 	// Compensate the DB backlog after `since` in batches until caught up. This is the
@@ -3403,13 +3405,15 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	const replayBatch = 500
 	replay := func() bool {
 		for {
-			items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
+			items, cursor, err := t.Store.ActivityListContext(ctx, intentPtr, since, replayBatch)
 			if err != nil {
 				log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
 				return false
 			}
 			for _, a := range items {
-				sendSSE(a)
+				if !sendSSE(a) {
+					return false
+				}
 			}
 			if cursor > since {
 				since = cursor
@@ -3419,12 +3423,9 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if !replay() {
+	if !replay() || !writeStreamFrame(ctx, w, ": connected\n\n") {
 		return
 	}
-	flusher.Flush()
-
-	ctx := r.Context()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
@@ -3445,7 +3446,9 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 				continue // scoped session: only this intent's steps
 			}
 			since = a.ID
-			sendSSE(a)
+			if !sendSSE(a) {
+				return
+			}
 		case <-ping.C:
 			if valid, err := s.validAuth(r); err == nil && !valid {
 				return
@@ -3453,8 +3456,9 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if overflow.Swap(false) && !replay() {
 				return
 			}
-			fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
+			if !writeStreamFrame(ctx, w, ": ping\n\n") {
+				return
+			}
 		}
 	}
 }
@@ -3569,8 +3573,8 @@ func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Hosts []string `json:"hosts"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "invalid body")
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "invalid body")
 		return
 	}
 	hosts := make([]string, 0, len(req.Hosts))
@@ -3804,8 +3808,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		OASTEnabled         *bool   `json:"oast_enabled"`
 		OASTServerURL       *string `json:"oast_server_url"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	values := make(map[string]string)
@@ -4036,8 +4040,8 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		TavilyKey string `json:"tavily_search_api_key"`
 	}
 	// Empty body is fine — fall back entirely to the saved config below.
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil && err != io.EOF {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
@@ -4141,8 +4145,8 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		Attachments []chatAttachment `json:"attachments,omitempty"` // 方式1 上传的文件(路径相对任务工作目录)
 		Seg         *int             `json:"seg,omitempty"`         // 目标主会话分段;缺省=最新段
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	agentMessage, ok := s.prepareChatMentionMessage(w, req.Message)
@@ -4369,9 +4373,9 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 
 // --- utils ---
 
-func cors(next http.Handler) http.Handler {
+func cors(next http.Handler, proxies ...netip.Prefix) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if origin := r.Header.Get("Origin"); origin != "" && allowedOrigin(r) {
+		if origin := r.Header.Get("Origin"); origin != "" && allowedOrigin(r, proxies...) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Add("Vary", "Origin")

@@ -30,14 +30,36 @@ type sideRun struct {
 	done   chan struct{}
 }
 type sideQuestionState struct {
-	mu           sync.Mutex
-	commands     sync.Mutex // short admission / clear operations only, never inference
-	pending      map[string]sidequestion.Snapshot
-	latest       map[string]sidequestion.Snapshot
-	seen         map[string][2]int64
-	runs         map[string]sideRun
-	done         chan struct{}
-	outputTokens int
+	mu              sync.Mutex
+	commands        sync.Mutex // short admission / clear operations only, never inference
+	stopping        bool
+	wg              sync.WaitGroup
+	pendingTerminal map[string]sidequestion.Exchange
+	pending         map[string]sidequestion.Snapshot
+	latest          map[string]sidequestion.Snapshot
+	seen            map[string][2]int64
+	runs            map[string]sideRun
+	done            chan struct{}
+	outputTokens    int
+}
+
+const maxPendingSideTerminals = 64
+
+func (q *sideQuestionState) stopAdmission() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.stopping = true
+	for _, run := range q.runs {
+		run.cancel()
+	}
+}
+
+func (q *sideQuestionState) owns(id string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	_, running := q.runs[id]
+	_, pending := q.pendingTerminal[id]
+	return running || pending
 }
 
 func sideModel(cfg agent.Config, id int64, name string) sidequestion.Model {
@@ -51,7 +73,7 @@ func bindSideProvider(p llm.Provider, cfg agent.Config, id int64, name string) l
 }
 
 func (s *Server) initSideQuestions() {
-	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, runs: map[string]sideRun{}, done: make(chan struct{})}
+	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, runs: map[string]sideRun{}, pendingTerminal: map[string]sidequestion.Exchange{}, done: make(chan struct{})}
 	if n, err := strconv.Atoi(env.Get("VESTRAIL_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
 		s.side.outputTokens = n
 	}
@@ -80,14 +102,25 @@ func (s *Server) initSideQuestions() {
 		defer tick.Stop()
 		retention := time.NewTimer(time.Minute)
 		defer retention.Stop()
+		flush := func() error {
+			s.flushSideSnapshotsContext(s.ctx)
+			return s.flushSideTerminals(s.ctx, "")
+		}
 		for {
 			select {
 			case <-tick.C:
-				s.flushSideSnapshots()
+				if err := runMaintenance("side snapshot flush", flush); err != nil && s.ctx.Err() == nil {
+					log.Printf("[btw] terminal retry: %v", err)
+				}
 			case <-retention.C:
-				ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-				count, err := s.m.pg.PruneSideSnapshots(ctx, time.Now().AddDate(0, 0, -30))
-				cancel()
+				var count int64
+				err := runMaintenance("side snapshot retention", func() error {
+					ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+					defer cancel()
+					var err error
+					count, err = s.m.pg.PruneSideSnapshots(ctx, time.Now().AddDate(0, 0, -30))
+					return err
+				})
 				if err != nil && s.ctx.Err() == nil {
 					log.Printf("[btw] snapshot retention: %v", err)
 				}
@@ -97,7 +130,6 @@ func (s *Server) initSideQuestions() {
 					retention.Reset(24 * time.Hour)
 				}
 			case <-s.ctx.Done():
-				s.flushSideSnapshots()
 				return
 			}
 		}
@@ -105,6 +137,10 @@ func (s *Server) initSideQuestions() {
 }
 
 func (s *Server) flushSideSnapshots() {
+	s.flushSideSnapshotsContext(context.Background())
+}
+
+func (s *Server) flushSideSnapshotsContext(ctx context.Context) {
 	if s.side == nil || s.m.pg == nil {
 		return
 	}
@@ -115,9 +151,11 @@ func (s *Server) flushSideSnapshots() {
 	s.side.pending = map[string]sidequestion.Snapshot{}
 	s.side.mu.Unlock()
 	for key, snap := range pending {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err := s.m.pg.SaveSideSnapshot(ctx, snap)
-		cancel()
+		err := runMaintenance("side snapshot write", func() error {
+			writeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			return s.m.pg.SaveSideSnapshot(writeCtx, snap)
+		})
 		s.side.mu.Lock()
 		if err == nil || errors.Is(err, db.ErrSideParentGone) {
 			if cur, ok := s.side.latest[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
@@ -127,9 +165,70 @@ func (s *Server) flushSideSnapshots() {
 			s.side.pending[key] = snap
 		}
 		s.side.mu.Unlock()
-		if err != nil && !errors.Is(err, db.ErrSideParentGone) {
+		if err != nil && ctx.Err() == nil && !errors.Is(err, db.ErrSideParentGone) {
 			log.Printf("[btw] checkpoint persistence: %v", err)
 		}
+	}
+}
+
+func (s *Server) flushSideTerminals(ctx context.Context, taskID string) error {
+	if s.side == nil || s.m.pg == nil {
+		return nil
+	}
+	return s.side.flushTerminals(ctx, taskID, s.m.pg.UpdateSideRequest)
+}
+
+func (q *sideQuestionState) flushTerminals(ctx context.Context, taskID string, save func(context.Context, sidequestion.Exchange) (bool, error)) error {
+	q.mu.Lock()
+	pending := make([]sidequestion.Exchange, 0, len(q.pendingTerminal))
+	for _, exchange := range q.pendingTerminal {
+		if taskID == "" || strings.HasPrefix(exchange.SessionKey, "task-"+taskID+"-") {
+			pending = append(pending, exchange)
+		}
+	}
+	q.mu.Unlock()
+
+	for _, exchange := range pending {
+		writeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, err := save(writeCtx, exchange)
+		cancel()
+		if err != nil {
+			return err
+		}
+		q.mu.Lock()
+		delete(q.pendingTerminal, exchange.ID)
+		q.mu.Unlock()
+	}
+	return nil
+}
+
+func (s *Server) shutdownSideQuestions(ctx context.Context) error {
+	if s.side == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		s.side.wg.Wait()
+		<-s.side.done
+		if ctx.Err() != nil {
+			done <- ctx.Err()
+			return
+		}
+		s.flushSideSnapshotsContext(ctx)
+		err := s.flushSideTerminals(ctx, "")
+		s.side.mu.Lock()
+		pending := len(s.side.pending)
+		s.side.mu.Unlock()
+		if pending > 0 {
+			err = errors.Join(err, fmt.Errorf("%d 个旁路快照尚未保存", pending))
+		}
+		done <- errors.Join(err, ctx.Err())
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		return err
 	}
 }
 
@@ -176,7 +275,10 @@ func (s *Server) drainTaskSideQuestions(ctx context.Context, taskID string) erro
 			return ctx.Err()
 		}
 	}
-	s.flushSideSnapshots()
+	s.flushSideSnapshotsContext(ctx)
+	if err := s.flushSideTerminals(ctx, taskID); err != nil {
+		return err
+	}
 	// A failed flush must not silently leave the latest checkpoint out of archive.
 	s.side.mu.Lock()
 	defer s.side.mu.Unlock()
@@ -366,13 +468,12 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeJSON(w, 200, map[string]any{"items": items, "current": current, "next_cursor": next, "snapshot": meta})
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var in struct {
 		Question string `json:"question"`
 		ClientID string `json:"client_request_id"`
 	}
-	if json.NewDecoder(r.Body).Decode(&in) != nil {
-		writeErr(w, 400, "bad json")
+	if err := decodeLimited(w, r, &in, 32<<10, false); err != nil {
+		writeBodyDecodeError(w, err, "bad json")
 		return
 	}
 	in.Question = strings.TrimSpace(in.Question)
@@ -382,6 +483,21 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 	}
 	s.side.commands.Lock()
 	defer s.side.commands.Unlock()
+	s.side.mu.Lock()
+	if s.side.stopping || s.ctx.Err() != nil {
+		s.side.mu.Unlock()
+		writeErr(w, 503, "服务正在关闭")
+		return
+	}
+	s.side.wg.Add(1)
+	s.side.mu.Unlock()
+	// Transfer ownership of this slot to runSide only after the request is accepted.
+	admitted := false
+	defer func() {
+		if !admitted {
+			s.side.wg.Done()
+		}
+	}()
 	if p.TaskID > 0 && s.engine.IsDeleting(strconv.FormatInt(p.TaskID, 10)) {
 		writeErr(w, 409, "任务正在归档或删除")
 		return
@@ -407,7 +523,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		return
 	}
 	s.side.mu.Lock()
-	full := len(s.side.runs) >= 4
+	full := len(s.side.runs) >= 4 || len(s.side.runs)+len(s.side.pendingTerminal) >= maxPendingSideTerminals
 	busy := false
 	for _, run := range s.side.runs {
 		if run.key == key {
@@ -432,6 +548,21 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		return
 	}
 	e, created, err := s.m.pg.StartSideRequest(r.Context(), *snap, in.ClientID, in.Question)
+	if errors.Is(err, db.ErrSideBusy) {
+		current, lookupErr := s.m.pg.CurrentSideRequest(r.Context(), key)
+		if lookupErr != nil {
+			err = lookupErr
+		} else if current == nil || !s.side.owns(current.ID) {
+			if current != nil {
+				err = s.m.pg.FinishOrphanSideRequest(r.Context(), current.ID, "failed", "旁路回答状态同步中断")
+			} else {
+				err = nil
+			}
+			if err == nil {
+				e, created, err = s.m.pg.StartSideRequest(r.Context(), *snap, in.ClientID, in.Question)
+			}
+		}
+	}
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
@@ -441,13 +572,14 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		s.side.mu.Lock()
 		s.side.runs[e.ID] = sideRun{key: key, parent: p, cancel: cancel, done: make(chan struct{})}
 		s.side.mu.Unlock()
+		admitted = true
 		go s.runSide(ctx, cancel, *e, p, provider, *snap, agentQuestion)
 	}
 	writeJSON(w, 202, e)
 }
 
 func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sidequestion.Exchange, parent sidequestion.Parent, provider llm.Provider, snapshot sidequestion.Snapshot, agentQuestion string) {
-	defer cancel()
+	defer s.side.wg.Done()
 	defer func() {
 		s.side.mu.Lock()
 		if run, ok := s.side.runs[e.ID]; ok {
@@ -462,7 +594,13 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	}
 	// Deletions can race between request insertion and registration. Observe the
 	// persisted lifecycle even while a provider is blocked without emitting text.
+	watchDone := make(chan struct{})
+	defer func() {
+		cancel()
+		<-watchDone
+	}()
 	go func() {
+		defer close(watchDone)
 		tick := time.NewTicker(500 * time.Millisecond)
 		defer tick.Stop()
 		for {
@@ -527,15 +665,20 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		if _, err := persist(); err == nil {
-			break
+			return
 		}
 		if attempt < 2 {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
+	s.side.mu.Lock()
+	s.side.pendingTerminal[e.ID] = e
+	s.side.mu.Unlock()
 }
 
 func (s *Server) cancelSideRequest(w http.ResponseWriter, r *http.Request) {
+	s.side.commands.Lock()
+	defer s.side.commands.Unlock()
 	e, err := s.m.pg.SideRequest(r.Context(), r.PathValue("requestID"))
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -546,21 +689,32 @@ func (s *Server) cancelSideRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.side.mu.Lock()
-	if run, ok := s.side.runs[e.ID]; ok {
-		run.cancel()
-	}
+	run, running := s.side.runs[e.ID]
 	s.side.mu.Unlock()
+	if running {
+		run.cancel()
+	} else if e.Running() {
+		if err := s.m.pg.FinishOrphanSideRequest(r.Context(), e.ID, "cancelled", "回答已停止"); err != nil {
+			writeErr(w, 503, "暂时无法保存取消状态")
+			return
+		}
+		s.side.mu.Lock()
+		delete(s.side.pendingTerminal, e.ID)
+		s.side.mu.Unlock()
+	}
 	writeJSON(w, 200, map[string]bool{"cancelled": true})
 }
 
 func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		writeErr(w, 500, "streaming unavailable")
 		return
 	}
+	ctx, stop := s.streamContext(r)
+	defer stop()
+	r = r.WithContext(ctx)
 	id := r.PathValue("requestID")
-	first, err := s.m.pg.SideRequest(r.Context(), id)
+	first, err := s.m.pg.SideRequest(ctx, id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -587,31 +741,30 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if e == nil {
-			fmt.Fprint(w, "event: cleared\ndata: {}\n\n")
-			flusher.Flush()
+			writeStreamFrame(ctx, w, "event: cleared\ndata: {}\n\n")
 			return
 		}
 		if e.Sequence > seq {
 			b, _ := json.Marshal(e)
-			fmt.Fprintf(w, "id: %d\nevent: snapshot\ndata: %s\n\n", e.Sequence, b)
-			flusher.Flush()
+			if !writeStreamFrame(ctx, w, "id: %d\nevent: snapshot\ndata: %s\n\n", e.Sequence, b) {
+				return
+			}
 			seq = e.Sequence
 		}
 		if !e.Running() {
 			return
 		}
 		select {
-		case <-r.Context().Done():
-			return
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-tick.C:
 		case <-heartbeat.C:
 			if valid, err := s.validAuth(r); err == nil && !valid {
 				return
 			}
-			fmt.Fprint(w, ": keepalive\n\n")
-			flusher.Flush()
+			if !writeStreamFrame(ctx, w, ": keepalive\n\n") {
+				return
+			}
 		}
 	}
 }

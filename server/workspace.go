@@ -85,21 +85,16 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	fi, err := root.Stat(abs)
+	dir, info, err := workspaceOpen(root, abs)
 	if err != nil {
-		writeErr(w, 404, "路径不存在")
-		return
-	}
-	if !fi.IsDir() {
-		writeErr(w, 400, "不是目录")
-		return
-	}
-	dir, err := root.Open(abs)
-	if err != nil {
-		writeErr(w, 400, "无法访问目录")
+		workspaceReadError(w, err)
 		return
 	}
 	defer dir.Close()
+	if !info.IsDir() {
+		writeErr(w, 400, "不是目录")
+		return
+	}
 	ents, err := dir.ReadDir(-1)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -109,14 +104,14 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	parentReadOnly := workspaceReadOnly(root, abs)
 	managed := workspaceManagedFiles(root)
 	for _, e := range ents {
-		if workspacePrivatePath(e.Name()) {
+		if workspaceManagedPath(filepath.Join(abs, e.Name())) || workspacePrivatePath(e.Name()) {
 			continue
 		}
 		info, err := e.Info()
-		if err != nil {
+		if err != nil || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || workspaceSameManaged(info, managed) {
 			continue
 		}
-		readOnly := parentReadOnly || workspaceManagedPath(filepath.Join(abs, e.Name())) || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || workspaceSameManaged(info, managed)
+		readOnly := parentReadOnly
 		out = append(out, wsEntry{
 			ReadOnly:  readOnly,
 			CanDelete: !workspaceDeletionProtected(filepath.Join(abs, e.Name())) && !readOnly,
@@ -159,11 +154,12 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	fi, err := root.Stat(abs)
+	file, fi, err := workspaceOpen(root, abs)
 	if err != nil {
-		writeErr(w, 404, "文件不存在")
+		workspaceReadError(w, err)
 		return
 	}
+	defer file.Close()
 	if fi.IsDir() {
 		writeErr(w, 400, "是目录，不能作为文件读取")
 		return
@@ -172,12 +168,6 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "too_large": true, "binary": true})
 		return
 	}
-	file, err := root.Open(abs)
-	if err != nil {
-		writeErr(w, 400, "无法访问文件")
-		return
-	}
-	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, maxWorkspaceRead+1))
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -205,8 +195,8 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		Path    string `json:"path"`
 		Content string `json:"content"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	abs, ok := s.wsResolve(req.Path)
@@ -237,8 +227,8 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	abs, ok := s.wsResolve(req.Path)
@@ -312,20 +302,19 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	fi, err := root.Stat(abs)
-	if err != nil || fi.IsDir() {
+	file, fi, err := workspaceOpen(root, abs)
+	if err != nil {
+		workspaceReadError(w, err)
+		return
+	}
+	defer file.Close()
+	if fi.IsDir() {
 		writeErr(w, 404, "文件不存在")
 		return
 	}
 	name := filepath.Base(abs)
 	// RFC 5987 filename* keeps non-ASCII names intact; plain filename is the fallback.
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+sanitizeFilename(name)+"\"; filename*=UTF-8''"+url.PathEscape(name))
-	file, err := root.Open(abs)
-	if err != nil {
-		writeErr(w, 400, "无法访问文件")
-		return
-	}
-	defer file.Close()
 	http.ServeContent(w, r, name, fi.ModTime(), file)
 }
 
@@ -341,7 +330,13 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	if fi, err := root.Stat(dirAbs); err != nil || !fi.IsDir() {
+	dir, info, err := workspaceOpen(root, dirAbs)
+	if err != nil {
+		workspaceReadError(w, err)
+		return
+	}
+	dir.Close()
+	if !info.IsDir() {
 		writeErr(w, 400, "目标目录不存在")
 		return
 	}
@@ -387,6 +382,14 @@ func saveUpload(root *os.Root, hdr *multipart.FileHeader, dest string) error {
 	}
 	defer parent.Close()
 	return workspaceAtomicWrite(parent, base, src)
+}
+
+func workspaceReadError(w http.ResponseWriter, err error) {
+	if os.IsNotExist(err) {
+		writeErr(w, http.StatusNotFound, "路径不存在")
+		return
+	}
+	workspaceMutationError(w, err)
 }
 
 // sanitizeFilename strips characters unsafe for a Content-Disposition filename token.

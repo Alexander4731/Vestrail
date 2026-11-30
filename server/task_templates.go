@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -29,15 +28,9 @@ type taskTemplateRequest struct {
 // decodeTaskTemplateRequest decodes the body into req and returns the set of
 // top-level keys present in the JSON (for PATCH presence detection).
 func decodeTaskTemplateRequest(w http.ResponseWriter, r *http.Request, req *taskTemplateRequest) (map[string]struct{}, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskTemplateRequestBytes)
-	body, err := io.ReadAll(r.Body)
+	body, err := readRequestBody(w, r, maxTaskTemplateRequestBytes)
 	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
-		} else {
-			writeErr(w, http.StatusBadRequest, err.Error())
-		}
+		writeBodyDecodeError(w, err, err.Error())
 		return nil, false
 	}
 	var raw map[string]json.RawMessage

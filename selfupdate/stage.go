@@ -147,6 +147,7 @@ func stageVerifiedArchive(p Paths, zipPath, currentVersion, tag string, proof *s
 		prog(PhaseStaged, -1, "警告：写入升级标记失败，本次升级将没有自动回滚保护")
 	}
 
+	_ = os.Remove(p.Marker + ".result")
 	prog(PhaseStaged, 100, "新版本已就绪，正在重启…")
 	return nil
 }
@@ -329,6 +330,21 @@ func extractBinary(zipPath, dst string) error {
 		return err
 	}
 	return os.Rename(f.Name(), dst)
+}
+
+// CanSelfUpdate reports whether the executable directory accepts staged files.
+func CanSelfUpdate() (bool, string) {
+	p, err := ResolvePaths()
+	if err == nil {
+		err = checkWritable(p.Dir)
+	}
+	if err == nil {
+		return true, ""
+	}
+	if InDocker() {
+		return false, "容器程序目录不可写，请拉取新镜像并重建容器"
+	}
+	return false, err.Error()
 }
 
 // checkWritable 提前确认目录可写。没有这一步，非 root 运行、或二进制被放在系统

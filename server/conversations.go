@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -25,14 +24,8 @@ const (
 )
 
 func decodeConversationRequest(w http.ResponseWriter, r *http.Request, value any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxConversationRequestBytes)
-	if err := decode(r, value); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
-		} else {
-			writeErr(w, http.StatusBadRequest, err.Error())
-		}
+	if err := decodeLimited(w, r, value, maxConversationRequestBytes, false); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return false
 	}
 	return true
@@ -393,8 +386,8 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 		Message     string           `json:"message"`
 		Attachments []chatAttachment `json:"attachments,omitempty"` // 方式1 上传的文件(路径相对会话工作目录)
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	msg := strings.TrimSpace(req.Message)

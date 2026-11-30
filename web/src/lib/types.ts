@@ -1916,7 +1916,7 @@ export interface FindingTrafficDetail {
 export interface UpdateCheck {
   /** 当前运行的版本；开发构建为 "dev" 或 git describe 的带后缀形式。 */
   current: string;
-  /** 运行形态。docker 下换装只作用于容器可写层，重建容器会退回镜像版本。 */
+  /** 运行形态。 */
   mode: "docker" | "binary";
   os: string;
   arch: string;
@@ -1926,6 +1926,9 @@ export interface UpdateCheck {
   /** 本次启动时自更新自举的结论（换装失败 / 已回滚等），无事发生时为空。 */
   boot_notice?: string;
   rolled_back?: boolean;
+  boot_state?: UpdateBootState;
+  self_update_supported?: boolean;
+  self_update_reason?: string;
   /** 查询 GitHub 失败时给出原因，此时下面的字段都不会有。 */
   error?: string;
   latest?: string;
@@ -1943,6 +1946,13 @@ export interface UpdateCheck {
   reason?: string;
 }
 
+export interface UpdateBootState {
+  rolled_back: boolean;
+  failed_stage: boolean;
+  target?: string;
+  detail?: string;
+}
+
 /** /api/update/stream 推送的一条更新进度。 */
 export interface UpdateProgress {
   phase: "idle" | "downloading" | "verifying" | "extracting" | "staged" | "failed";
@@ -1950,7 +1960,13 @@ export interface UpdateProgress {
   percent: number;
   message: string;
   version?: string;
+  target?: string;
   error?: string;
+}
+
+export interface UpdateStatus extends UpdateProgress {
+  running: boolean;
+  boot_state?: UpdateBootState;
 }
 
 // Original execution selected from an approval, never submitted to the reviewer.

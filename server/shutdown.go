@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/Alexander4731/Vestrail/agent"
@@ -21,12 +23,40 @@ func (s *Server) background(fn func()) bool {
 	return true
 }
 
+func (s *Server) streamContext(r *http.Request) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(r.Context())
+	if s.ctx == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(s.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func writeStreamFrame(ctx context.Context, w http.ResponseWriter, format string, args ...any) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	controller := http.NewResponseController(w)
+	_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	defer controller.SetWriteDeadline(time.Time{})
+	if _, err := fmt.Fprintf(w, format, args...); err != nil {
+		return false
+	}
+	return controller.Flush() == nil
+}
+
 // Shutdown stops admission and waits for background writers before the caller
 // closes the manager's database connection.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.backgroundMu.Lock()
 	s.stopping = true
 	s.backgroundMu.Unlock()
+	if s.side != nil {
+		s.side.stopAdmission()
+	}
 	if s.stop != nil {
 		s.stop(agent.AbortShutdown)
 	}
@@ -68,7 +98,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			pending = pending || s.engine.taskOperationCount(task.ID) > 0
 		}
 		if !pending {
-			return nil
+			return s.shutdownSideQuestions(ctx)
 		}
 		if sleepCtx(ctx, 50*time.Millisecond) {
 			return ctx.Err()

@@ -65,7 +65,11 @@ Thumbs.db
 /vestrail.new*
 /vestrail.old*
 /vestrail.failed*
-/vestrail.upgrade.json
+/vestrail.upgrade.json*
+/artex.upgrade.json.result
+/.vestrail-install.lock
+/vestrail.exe.failed
+/artex.exe.failed
 /artex.new.exe*
 /artex.old.exe
 /artex.failed.exe

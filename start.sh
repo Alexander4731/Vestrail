@@ -21,14 +21,28 @@ set -u
 
 cd "$(dirname "$0")" || exit 1
 
-BIN=./vestrail
-[ -x "$BIN" ] || BIN=./artex
-[ -x "$BIN" ] || { echo "[vestrail] 找不到可执行文件 $BIN" >&2; exit 1; }
+find_engine() {
+	for name in vestrail artex; do
+		if [ ! -e "./$name" ] && [ ! -L "./$name" ] && [ -f "./$name.upgrade.json" ] && [ -x "./$name.old" ]; then
+			# Publish only if the name is still free. Keep the backup intact.
+			if ln "./$name.old" "./$name"; then
+				echo "[vestrail] 已恢复启动路径 ./$name" >&2
+			fi
+		fi
+		if [ -x "./$name" ]; then
+			BIN=./$name
+			return 0
+		fi
+	done
+	echo "[vestrail] 找不到启动程序，请检查 .old 备份和 .failed 文件" >&2
+	return 1
+}
 
 RESTART_CODE=75
 MAX_DELAY=60
 
 child=0
+sleeper=0
 stopping=0
 
 # 转发停止信号给 vestrail 本体。
@@ -41,13 +55,19 @@ forward() {
 	if [ "$child" -ne 0 ]; then
 		kill -TERM "$child" 2>/dev/null || true
 	fi
+	if [ "$sleeper" -ne 0 ]; then
+		kill -TERM "$sleeper" 2>/dev/null || true
+	fi
 }
 trap forward INT TERM
 
 delay=1
-while :; do
+while [ "$stopping" -eq 0 ]; do
+	find_engine || exit 1
+	[ "$stopping" -eq 0 ] || break
 	"$BIN" "$@" &
 	child=$!
+	[ "$stopping" -eq 0 ] || forward
 
 	# 信号会打断 wait 并让它返回 >128。此时子进程其实还在做优雅关闭，
 	# 必须再 wait 一次才能拿到它真正的退出码。
@@ -80,9 +100,18 @@ while :; do
 			;;
 		*)
 			echo "[vestrail] 异常退出 (code=$code)，${delay}s 后重启" >&2
-			sleep "$delay"
+			sleep "$delay" &
+			sleeper=$!
+			[ "$stopping" -eq 0 ] || forward
+			wait "$sleeper" 2>/dev/null || true
+			if [ "$stopping" -ne 0 ]; then
+				wait "$sleeper" 2>/dev/null || true
+				break
+			fi
+			sleeper=0
 			delay=$((delay * 2))
 			[ "$delay" -gt "$MAX_DELAY" ] && delay=$MAX_DELAY
 			;;
 	esac
 done
+echo "[vestrail] 已停止"

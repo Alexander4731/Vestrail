@@ -250,13 +250,12 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 }
 
 func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 	var req struct {
 		TaskIDs []string `json:"task_ids"`
 		Action  string   `json:"action"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	if err := decodeLimited(w, r, &req, 256<<10, false); err != nil {
+		writeBodyDecodeError(w, err, "bad json: "+err.Error())
 		return
 	}
 	if req.Action != "pause" && req.Action != "resume" {

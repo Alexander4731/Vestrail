@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -95,17 +94,11 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad finding id")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req struct {
 		Description string `json:"description"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
-		} else {
-			writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
-		}
+	if err := decodeLimited(w, r, &req, 32<<10, false); err != nil {
+		writeBodyDecodeError(w, err, "bad json: "+err.Error())
 		return
 	}
 	description := strings.TrimSpace(req.Description)

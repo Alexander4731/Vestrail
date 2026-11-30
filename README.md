@@ -216,6 +216,12 @@ CGO_ENABLED=0 go build -tags embedui -o vestrail ./cmd/vestrail
 
 **常用参数**：`./start.sh -addr :8787 -proxy :8788`（`-addr` 前端+API，`-proxy` 流量录制代理）。启动脚本会把参数原样透传给 `vestrail`。
 
+对于由系统管理员维护的只读安装目录，部署时在程序旁预建 `.vestrail-install.lock`，仅授予该服务账户文件读写权限。应用持有文件锁期间请保留该文件。
+
+### Docker 镜像升级
+
+默认镜像以 UID/GID 1000 运行，程序目录保持只读，更新请使用 `docker compose pull vestrail` 后执行 `docker compose up -d vestrail`。持久卷应挂载到 `/app/data` 和 `/app/state`。迁移旧容器时，在停止旧容器后将已有的 `jwt.key` 原样放到状态卷根目录，使 `VESTRAIL_JWT_KEY_DIR=/app/state` 能继续签发和验证会话。旧的 root 属主绑定卷可在宿主机用 `chown -R 1000:1000 ./data ./state` 调整属主。保留密钥文件的 0600 权限。
+
 ### 反向代理部署（HTTPS / 只开放 443）
 
 前端和 API/SSE 都由同一个后端端口（默认 `:8787`）提供，实时活动流默认走**同源**地址，因此**无需配置 `NEXT_PUBLIC_SSE_BASE`**，公网只开放 443、把 8787 留在内网即可。
@@ -230,7 +236,8 @@ server {
 
     location / {
         proxy_pass http://127.0.0.1:8787;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
 
         # SSE 关键项：关缓冲、长超时、HTTP/1.1
@@ -243,7 +250,9 @@ server {
 }
 ```
 
-> 仅当 SSE 需要走与页面不同的来源（如独立子域）时，才在**构建期**设置 `NEXT_PUBLIC_SSE_BASE`（该变量在 `next build` 时固化进静态包，容器运行时再设无效）。
+非环回反代需在 Vestrail 启动环境中配置 `VESTRAIL_TRUSTED_PROXIES`，用逗号分隔代理的具体 IP 或专用网段，如 `172.20.0.2/32,fd00:1234::2/128`。留空时仅信任环回。反代应覆盖客户端来路的两个转发头，后端端口仅供受信代理访问。
+
+生产使用同源反代提供 UI、API 和 SSE。构建期 `NEXT_PUBLIC_SSE_BASE` 供本地前后端分离开发使用，开发代理仍须处理 Cookie 和来源条件。
 
 ---
 

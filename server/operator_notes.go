@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -26,8 +25,8 @@ func (s *Server) saveOperatorNote(w http.ResponseWriter, r *http.Request) {
 		RequestID string `json:"request_id"`
 		Text      string `json:"text"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
-		writeErr(w, 400, "无效的留言")
+	if err := decodeLimited(w, r, &req, 32<<10, false); err != nil {
+		writeBodyDecodeError(w, err, "无效的留言")
 		return
 	}
 	req.Text = strings.TrimSpace(req.Text)

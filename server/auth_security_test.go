@@ -155,20 +155,41 @@ func TestAuthRejectsQueryTokenAndCrossSiteWrite(t *testing.T) {
 
 func TestAuthOriginMatchesSchemeHostAndPort(t *testing.T) {
 	for _, tc := range []struct {
-		request, origin, forwarded string
-		want                       bool
+		request, origin, forwarded, remote string
+		want                               bool
 	}{
-		{"http://127.0.0.1:8787/api/auth/login", "http://127.0.0.1:8787", "", true},
-		{"http://127.0.0.1:8787/api/auth/login", "http://127.0.0.1:3000", "", false},
-		{"http://localhost:8787/api/auth/login", "http://127.0.0.1:8787", "", false},
-		{"https://example.com/api/auth/login", "http://example.com", "", false},
-		{"http://example.com/api/auth/login", "https://example.com", "https", true},
+		{"http://127.0.0.1:8787/api/auth/login", "http://127.0.0.1:8787", "", "", true},
+		{"http://127.0.0.1:8787/api/auth/login", "http://127.0.0.1:3000", "", "", false},
+		{"http://localhost:8787/api/auth/login", "http://127.0.0.1:8787", "", "", false},
+		{"https://example.com/api/auth/login", "http://example.com", "", "", false},
+		{"http://example.com/api/auth/login", "https://example.com", "https", "127.0.0.1:8000", true},
+		{"http://example.com/api/auth/login", "https://example.com", "https", "192.0.2.1:8000", false},
 	} {
 		r := httptest.NewRequest("POST", tc.request, nil)
 		r.Header.Set("Origin", tc.origin)
 		r.Header.Set("X-Forwarded-Proto", tc.forwarded)
+		if tc.remote != "" {
+			r.RemoteAddr = tc.remote
+		}
 		if got := allowedOrigin(r); got != tc.want {
 			t.Errorf("request=%s origin=%s: allowed=%v", tc.request, tc.origin, got)
+		}
+	}
+}
+
+func TestAuthCookiesOnlyTrustLoopbackForwardedHTTPS(t *testing.T) {
+	for _, tc := range []struct {
+		remote string
+		secure bool
+	}{{"192.0.2.1:8000", false}, {"[::1]:8000", true}} {
+		r := httptest.NewRequest(http.MethodPost, "http://example.test/login", nil)
+		r.RemoteAddr = tc.remote
+		r.Header.Set("X-Forwarded-Proto", "https")
+		w := httptest.NewRecorder()
+		setAuthCookie(w, r, "fixture")
+		cookies := w.Result().Cookies()
+		if len(cookies) != 2 || cookies[0].Secure != tc.secure || cookies[1].Secure != tc.secure {
+			t.Fatalf("unexpected Secure flag with peer %s", tc.remote)
 		}
 	}
 }

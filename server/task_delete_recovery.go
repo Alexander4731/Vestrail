@@ -14,9 +14,10 @@ import (
 )
 
 type taskFileDeleteJournal struct {
-	Version int              `json:"version"`
-	TaskID  int64            `json:"task_id"`
-	Moves   []stagedTaskPath `json:"moves"`
+	Version       int              `json:"version"`
+	TaskID        int64            `json:"task_id"`
+	ExplorationID int64            `json:"exploration_id,omitempty"`
+	Moves         []stagedTaskPath `json:"moves"`
 }
 
 func recoverTaskFileDeleteStages(ctx context.Context, dataDir string, pg *pgdb.DB) error {
@@ -72,7 +73,11 @@ func validTaskFileDeleteJournal(dataDir, root string, journal taskFileDeleteJour
 		if err != nil || !filepath.IsLocal(staged) || staged == "." || filepath.Dir(staged) != "." {
 			return false
 		}
-		if filepath.Clean(move.Source) != filepath.Join(dataDir, "tasks", id) {
+		sourcePath := filepath.Clean(move.Source)
+		if filepath.Dir(sourcePath) == filepath.Join(dataDir, "noa") && isTaskNOADir(filepath.Base(sourcePath), journal.ExplorationID) {
+			continue
+		}
+		if sourcePath != filepath.Join(dataDir, "tasks", id) {
 			source, err := filepath.Rel(filepath.Join(dataDir, "transcripts"), move.Source)
 			if err != nil || !filepath.IsLocal(source) || source == "." {
 				return false

@@ -1,9 +1,7 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 
@@ -45,14 +43,8 @@ func (s *Server) startFindingVerification(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req verification.Request
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&req); err != nil {
-		writeErr(w, 400, "invalid verification request")
-		return
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		writeErr(w, 400, "expected one JSON object")
+	if err := decodeLimited(w, r, &req, 32<<10, true); err != nil {
+		writeBodyDecodeError(w, err, "invalid verification request")
 		return
 	}
 	result, created, err := (verification.Service{Store: s.evidenceStore()}).Run(r.Context(), id, "human:Vestrail", req)

@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -124,7 +126,10 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		URL    string `json:"url"`
 		APIKey string `json:"api_key"`
 	}
-	_ = decode(r, &body) // empty body = just create the placeholder
+	if err := decode(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeBodyDecodeError(w, err, err.Error())
+		return
+	}
 	body.URL = strings.TrimSpace(body.URL)
 	body.APIKey = strings.TrimSpace(body.APIKey)
 
@@ -266,8 +271,8 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req ssSyncReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "invalid JSON: "+err.Error())
 		return
 	}
 	if req.Dimension != "project" && req.Dimension != "task" {

@@ -22,6 +22,7 @@ import (
 	"github.com/Alexander4731/Vestrail/agent"
 	"github.com/Alexander4731/Vestrail/config"
 	"github.com/Alexander4731/Vestrail/db"
+	"github.com/Alexander4731/Vestrail/internal/env"
 	"github.com/Alexander4731/Vestrail/selfupdate"
 	"github.com/Alexander4731/Vestrail/server"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -70,6 +71,9 @@ func run() int {
 		}
 		if err := selfupdate.StageLocal(*stageZip, *stageTag, version); err != nil {
 			log.Printf("离线暂存失败: %v", err)
+			if errors.Is(err, selfupdate.ErrInstallLockHeld) {
+				return exitRuntimeLockHeld
+			}
 			return 1
 		}
 		log.Print("发布包已验签并暂存，下次启动时换装")
@@ -85,6 +89,21 @@ func run() int {
 	// capture backend logs into the in-memory sink (still to stderr) so the /logs
 	// page can show a live log stream. Do this first, to catch startup logs too.
 	server.StartLogCapture()
+
+	paths, err := selfupdate.ResolvePaths()
+	if err != nil {
+		log.Printf("定位安装目录失败：%v", err)
+		return 1
+	}
+	installLock, err := selfupdate.AcquireInstallLock(paths.Dir)
+	if err != nil {
+		log.Printf("初始化安装目录失败：%v", err)
+		if errors.Is(err, selfupdate.ErrInstallLockHeld) {
+			return exitRuntimeLockHeld
+		}
+		return 1
+	}
+	defer installLock.Close()
 
 	// Self-update bootstrap: swap in a staged binary, or count a post-swap boot
 	// attempt and roll back if the new build keeps dying. Must run before we open
@@ -150,7 +169,11 @@ func run() int {
 		skillDir = abs
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
-	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
+	keyDir := env.Get("VESTRAIL_JWT_KEY_DIR")
+	if keyDir == "" {
+		keyDir = config.BaseDir()
+	}
+	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir)
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
@@ -186,11 +209,15 @@ func run() int {
 		shutdown(err)
 	}
 
+	shutdown(agent.AbortShutdown)
 	mgr.CloseProxy()
 	log.Println("shutting down...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = httpSrv.Shutdown(shutdownCtx)
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("HTTP 服务关闭超时: %v", err)
+		_ = httpSrv.Close()
+	}
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer drainCancel()
 	if err := srv.Shutdown(drainCtx); err != nil {

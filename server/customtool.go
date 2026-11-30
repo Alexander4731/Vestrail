@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Alexander4731/Vestrail/agent"
 	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -49,8 +50,8 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req customToolReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	req.Key = strings.TrimSpace(req.Key)
@@ -96,8 +97,8 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req customToolReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if req.Kind != "command" && req.Kind != "script" && req.Kind != "http" && req.Kind != "shell" {
@@ -150,8 +151,8 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req testToolReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "无效的请求体")
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "无效的请求体")
 		return
 	}
 	params := req.Params
@@ -464,8 +465,8 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	defer cancel()
 	c := exec.CommandContext(runCtx, interp, tmp)
 	c.Dir = workDir
-	c.Env = append(os.Environ(), sessionEnv...) // 会话代理 env
-	for k, v := range params {                  // 标量参数镜像成 TOOL_<NAME>
+	c.Env = pythonToolEnvironment(os.Environ(), sessionEnv)
+	for k, v := range params { // 标量参数镜像成 TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
 			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}
@@ -483,6 +484,32 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 		return body, runCtx.Err()
 	}
 	return body, err
+}
+
+func pythonToolEnvironment(processEnv, sessionEnv []string) []string {
+	filtered := make([]string, 0, len(processEnv)+len(sessionEnv))
+	for index, group := range [][]string{processEnv, sessionEnv} {
+		for _, entry := range group {
+			name, _, ok := strings.Cut(entry, "=")
+			if !ok {
+				continue
+			}
+			switch strings.ToUpper(name) {
+			case "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC",
+				"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+				"TEMP", "TMP", "TMPDIR", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+				"PYTHONHOME", "PYTHONPATH", "PYTHONUTF8", "PYTHONIOENCODING",
+				"SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+				"GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY", "CHROMIUM":
+				filtered = append(filtered, entry)
+			case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+				if index == 1 {
+					filtered = append(filtered, entry)
+				}
+			}
+		}
+	}
+	return filtered
 }
 
 // ---------- http:原生请求 + 代理 ----------
@@ -511,40 +538,61 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
-	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
-	if tr := s.httpProxyTransport(spec); tr != nil {
-		client.Transport = tr
+	if s.m == nil || s.m.Assets() == nil {
+		return actool.Errorf("资产禁测规则不可用"), nil
 	}
+	base, forwardProxy, err := s.httpProxyTransport(spec)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	transport := agent.NewAssetGatedHTTPTransport(base, s.m.Assets(), agent.RunInfoFrom(ctx).TaskID, forwardProxy)
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return actool.Errorf("请求失败: " + err.Error()), nil
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	out := map[string]any{"status": resp.StatusCode, "body": string(respBody)}
+	const maxCustomHTTPBody = 1 << 20
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxCustomHTTPBody+1))
+	if err != nil {
+		return actool.Errorf(fmt.Sprintf("读取响应失败 (HTTP %d, 已读取 %d 字节): %v", resp.StatusCode, len(respBody), err)), nil
+	}
+	truncated := len(respBody) > maxCustomHTTPBody
+	if truncated {
+		respBody = respBody[:maxCustomHTTPBody]
+	}
+	out := map[string]any{"status": resp.StatusCode, "body": string(respBody), "truncated": truncated}
 	b, _ := json.Marshal(out)
 	return actool.Text(actool.Capture(tc, string(b))), nil
 }
 
-// httpProxyTransport builds a Transport for the http tool's proxy config, or nil
-// (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
+// httpProxyTransport returns a direct transport unless the tool config selects a
+// proxy. The recording proxy uses the CA of the active server instance.
+func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, bool, error) {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
 		if addr := s.m.ProxyAddr(); addr != "" {
-			proxyStr = "http://" + addr
+			proxyStr = addr
 			caFile = s.m.ProxyCACert()
 		}
 	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
 	if proxyStr == "" {
-		return nil
+		return tr, false, nil
 	}
 	pu, err := url.Parse(proxyStr)
-	if err != nil {
-		return nil
+	if err != nil || pu.Hostname() == "" || (pu.Scheme != "http" && pu.Scheme != "https" && pu.Scheme != "socks5" && pu.Scheme != "socks5h") {
+		return nil, false, errors.New("自定义 HTTP 工具的代理地址无效")
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	tr.Proxy = http.ProxyURL(pu)
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
 			pool := x509.NewCertPool()
@@ -553,7 +601,7 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 			}
 		}
 	}
-	return tr
+	return tr, pu.Scheme == "http" || pu.Scheme == "https", nil
 }
 
 // ---------- helpers ----------

@@ -109,8 +109,7 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 			return nil, err
 		}
 		if err := stage.applyMoves(); err != nil {
-			_ = stage.rollback()
-			return nil, err
+			return nil, joinArchiveRollback(err, stage.rollback())
 		}
 		return stage, nil
 	} else if !os.IsNotExist(err) {
@@ -142,6 +141,13 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 			Source: filepath.Join(transcriptDir, name), Relative: filepath.Join("files", "transcripts", name),
 		})
 	}
+	noaDirs, err := taskNOADirs(dataDir, explorationID)
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range noaDirs {
+		targets = append(targets, archiveFileMove{Source: path, Relative: filepath.Join("files", "noa", filepath.Base(path))})
+	}
 	for _, id := range executionIDs {
 		if id <= 0 {
 			return nil, errors.New("invalid execution ID")
@@ -168,12 +174,10 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	// roll back any prefix of the moves after an abrupt process termination.
 	stage.journal.Moves = targets
 	if err := writeArchiveJournal(journalPath, stage.journal); err != nil {
-		_ = stage.rollback()
-		return nil, err
+		return nil, joinArchiveRollback(err, stage.rollback())
 	}
 	if err := stage.applyMoves(); err != nil {
-		_ = stage.rollback()
-		return nil, err
+		return nil, joinArchiveRollback(err, stage.rollback())
 	}
 	return stage, nil
 }
@@ -255,7 +259,7 @@ func (s *taskArchiveFileStage) commit() error {
 	return os.RemoveAll(s.root)
 }
 
-func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int64) (*taskArchiveRestoreFiles, error) {
+func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID, explorationID int64) (*taskArchiveRestoreFiles, error) {
 	stage := &taskArchiveRestoreFiles{extracted: extractedDir}
 	numericTaskID, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil || numericTaskID <= 0 {
@@ -276,6 +280,24 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	for _, entry := range entries {
 		sources = append(sources, restoredArchivePath{
 			Source: filepath.Join(transcripts, entry.Name()), Destination: filepath.Join(dataDir, "transcripts", entry.Name()),
+		})
+	}
+	noa := filepath.Join(extractedDir, "files", "noa")
+	noaEntries, err := os.ReadDir(noa)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if len(noaEntries) > 0 {
+		if _, err := taskNOADirs(dataDir, explorationID); err != nil {
+			return nil, err
+		}
+	}
+	for _, entry := range noaEntries {
+		if !entry.IsDir() || !isTaskNOADir(entry.Name(), explorationID) {
+			return nil, fmt.Errorf("invalid archived NOA session directory: %s", entry.Name())
+		}
+		sources = append(sources, restoredArchivePath{
+			Source: filepath.Join(noa, entry.Name()), Destination: filepath.Join(dataDir, "noa", entry.Name()),
 		})
 	}
 	executionDirs, err := os.ReadDir(filepath.Join(extractedDir, "executions"))
@@ -320,12 +342,10 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	}
 	for _, move := range sources {
 		if err := os.MkdirAll(filepath.Dir(move.Destination), 0o755); err != nil {
-			_ = stage.rollback()
-			return nil, err
+			return nil, joinArchiveRollback(err, stage.rollback())
 		}
 		if err := os.Rename(move.Source, move.Destination); err != nil {
-			_ = stage.rollback()
-			return nil, err
+			return nil, joinArchiveRollback(err, stage.rollback())
 		}
 	}
 	return stage, nil

@@ -52,7 +52,7 @@ func TestTaskArchiveExecutionSpoolRoundTrip(t *testing.T) {
 	if err = os.WriteFile(name, []byte("原文"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	installed, err := installTaskArchiveFiles(root, stage.payload, "42", 1)
+	installed, err := installTaskArchiveFiles(root, stage.payload, "42", 1, 7)
 	if err != nil {
 		t.Fatal(err)
 	}

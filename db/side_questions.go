@@ -222,6 +222,14 @@ WHERE r.id=$1 AND r.status='running' AND r.sequence<$5 AND EXISTS(SELECT 1 FROM 
 	return n == 1, err
 }
 
+// FinishOrphanSideRequest clears a persisted running state without changing
+// the last saved answer or overwriting a concurrent terminal update.
+func (d *DB) FinishOrphanSideRequest(ctx context.Context, id, status, reason string) error {
+	_, err := d.ExecContext(ctx, `UPDATE side_question_requests
+SET status=$2,error=$3,sequence=sequence+1 WHERE id=$1 AND status='running'`, id, status, reason)
+	return err
+}
+
 func (d *DB) ClearSideHistory(ctx context.Context, key string, clearSnapshot ...bool) error {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {

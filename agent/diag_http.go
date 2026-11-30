@@ -19,7 +19,8 @@ import (
 // on reused connections. The checked IP is also the transport/proxy destination;
 // Host and TLS SNI retain the original virtual host.
 type diagnosticTransport struct {
-	tools        *ToolSet
+	assets       *db.AssetStore
+	taskID       int64
 	base         *http.Transport
 	forwardProxy bool
 	mu           sync.Mutex
@@ -27,19 +28,26 @@ type diagnosticTransport struct {
 }
 
 func (t *ToolSet) allowedTargetIPs(ctx context.Context, target *url.URL) ([]net.IPAddr, error) {
+	if t == nil {
+		return allowedAssetTargetIPs(ctx, target, nil, 0)
+	}
+	return allowedAssetTargetIPs(ctx, target, t.as, t.taskID)
+}
+
+func allowedAssetTargetIPs(ctx context.Context, target *url.URL, assets *db.AssetStore, taskID int64) ([]net.IPAddr, error) {
 	if target == nil || target.Hostname() == "" || (target.Scheme != "http" && target.Scheme != "https") {
 		return nil, fmt.Errorf("目标 URL 必须是合法的 http:// 或 https:// 地址")
 	}
 	host := strings.TrimSuffix(strings.ToLower(target.Hostname()), ".")
 	var blocks, allows []db.AssetInterceptRule
-	if t != nil && t.as != nil {
+	if assets != nil {
 		var err error
-		blocks, err = t.as.ListAssetInterceptRules()
+		blocks, err = assets.ListAssetInterceptRules()
 		if err != nil {
 			return nil, fmt.Errorf("读取全局禁测规则失败: %w", err)
 		}
-		if t.taskID > 0 {
-			taskBlocks, taskAllows, err := t.as.TaskInterceptRulesSplit(t.taskID)
+		if taskID > 0 {
+			taskBlocks, taskAllows, err := assets.TaskInterceptRulesSplit(taskID)
 			if err != nil {
 				return nil, fmt.Errorf("读取任务禁测规则失败: %w", err)
 			}
@@ -90,8 +98,17 @@ func (t *ToolSet) checkTargetURLAllowed(ctx context.Context, rawURL string) erro
 	return err
 }
 
+// NewAssetGatedHTTPTransport applies the global and task deny rules before
+// sending an HTTP request and binds the selected address to that decision.
+func NewAssetGatedHTTPTransport(base *http.Transport, assets *db.AssetStore, taskID int64, forwardProxy bool) *diagnosticTransport {
+	return &diagnosticTransport{
+		assets: assets, taskID: taskID, base: base, forwardProxy: forwardProxy,
+		transports: make(map[string]*http.Transport),
+	}
+}
+
 func (d *diagnosticTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	addresses, err := d.tools.allowedTargetIPs(request.Context(), request.URL)
+	addresses, err := allowedAssetTargetIPs(request.Context(), request.URL, d.assets, d.taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +119,9 @@ func (d *diagnosticTransport) RoundTrip(request *http.Request) (*http.Response, 
 	transport := d.transports[key]
 	if transport == nil {
 		transport = d.base.Clone()
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		}
 		transport.TLSClientConfig.ServerName = request.URL.Hostname()
 		d.transports[key] = transport
 	}
@@ -163,8 +183,13 @@ func (t *ToolSet) newDiagHTTPClient(proxyAddr string, timeout time.Duration) (*h
 		base.Proxy = http.ProxyURL(proxy)
 		forwardProxy = proxy.Scheme == "http" || proxy.Scheme == "https"
 	}
+	var assets *db.AssetStore
+	var taskID int64
+	if t != nil {
+		assets, taskID = t.as, t.taskID
+	}
 	return &http.Client{
-		Transport:     &diagnosticTransport{tools: t, base: base, forwardProxy: forwardProxy, transports: make(map[string]*http.Transport)},
+		Transport:     NewAssetGatedHTTPTransport(base, assets, taskID, forwardProxy),
 		Timeout:       timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}, nil

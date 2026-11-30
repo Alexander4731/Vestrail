@@ -74,12 +74,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'The bundled Chrome browser test failed.' }
     $result.browser = $browser | ConvertFrom-Json
     $body = @{password = 'PortableSmoke!2026'} | ConvertTo-Json
-    $auth = Invoke-RestMethod -Method Post -Uri "$url/api/auth/init" -ContentType 'application/json' -Body $body
-    $headers = @{Authorization = "Bearer $($auth.token)"}
-    $settings = Invoke-RestMethod -Headers $headers -Uri "$url/api/settings"
+    $null = Invoke-RestMethod -Method Post -Uri "$url/api/auth/init" -ContentType 'application/json' -Body $body -SessionVariable 'session' -TimeoutSec 5
+    $authStatus = Invoke-RestMethod -WebSession $session -Uri "$url/api/auth/status" -TimeoutSec 5
+    if (-not ($authStatus.initialized -and $authStatus.authenticated)) {
+        throw 'Portable admin session was not authenticated after init.'
+    }
+    $settings = Invoke-RestMethod -WebSession $session -Uri "$url/api/settings" -TimeoutSec 5
     $result.python_detected = $settings.python_interpreter -eq (Join-Path $root 'runtime\python\python3.exe')
     if (-not $result.python_detected) { throw 'Vestrail did not detect the bundled Python path correctly.' }
-    $result.admin_initialized = (Invoke-RestMethod -Uri "$url/api/auth/status").initialized
+    $result.admin_initialized = $authStatus.initialized
     $initialPort = $cfg.database.port
     Stop-Portable
     $launcher = Start-Portable 'restart'

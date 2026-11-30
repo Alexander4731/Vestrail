@@ -237,74 +237,56 @@ function TaskDetailInner() {
   }, [id]);
   useSingleFlightPoll(pollApprovals, 5000);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: A route change must clear the previous task before its replacement loads.
-  React.useEffect(() => {
-    setTask(null);
-    setLoaded(false);
-    setReadError(null);
-    setLastLoaded(undefined);
-  }, [id]);
-
   const taskRevision = React.useRef(0);
   const controlPending = React.useRef(false);
   const [controlling, setControlling] = React.useState(false);
   const [refresh, setRefresh] = React.useState(0);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: The refresh counter intentionally restarts polling after a successful task update.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A route change must invalidate results and clear the previous task.
   React.useEffect(() => {
-    let alive = true;
-    let request: AbortController | null = null;
     ++taskRevision.current;
-    const load = async () => {
-      if (request || controlPending.current) return;
-      const revision = taskRevision.current;
-      const controller = new AbortController();
-      request = controller;
-      // A hung request must not permanently occupy the single polling slot.
-      const timeout = setTimeout(() => controller.abort(), 15000);
-      try {
-        const [task, stats] = await Promise.all([
-          api.task(id, controller.signal),
-          api.stats(id, controller.signal).catch(() => null),
-        ]);
-        if (!alive || revision !== taskRevision.current) return;
-        const base = { ...task };
-        const active = stats?.active_task;
-        if (active) {
-          base.in_flight = active.in_flight;
-          base.goals_total = active.goals_total;
-          base.goals_met = active.goals_met;
-          base.engine_mode = stats?.engine_mode ?? active.engine_mode;
-          base.execution_phase = active.execution_phase;
-          base.paused = active.paused;
-        }
-        setTask(base);
-        setReadError(null);
-        setLastLoaded(Date.now());
-        setPaused(active?.paused ?? base.paused ?? false);
-      } catch (error) {
-        if (!alive || revision !== taskRevision.current) return;
-        if (error instanceof ApiError && error.status === 404) {
-          setTask(null);
-          setReadError(null);
-        } else {
-          setReadError("暂时无法读取任务数据");
-        }
-      } finally {
-        clearTimeout(timeout);
-        request = null;
-        if (alive && revision === taskRevision.current) setLoaded(true);
+    setTask(null);
+    setLoaded(!id);
+    setReadError(null);
+    setLastLoaded(undefined);
+  }, [id]);
+
+  const pollTask = React.useCallback(async (signal: AbortSignal) => {
+    if (!id || controlPending.current) return;
+    const revision = taskRevision.current;
+    try {
+      const [task, stats] = await Promise.all([
+        api.task(id, signal),
+        api.stats(id, signal).catch(() => null),
+      ]);
+      if (revision !== taskRevision.current || (signal.aborted && signal.reason?.name !== "TimeoutError")) return;
+      const base = { ...task };
+      const active = stats?.active_task;
+      if (active) {
+        base.in_flight = active.in_flight;
+        base.goals_total = active.goals_total;
+        base.goals_met = active.goals_met;
+        base.engine_mode = stats?.engine_mode ?? active.engine_mode;
+        base.execution_phase = active.execution_phase;
+        base.paused = active.paused;
       }
-    };
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      ++taskRevision.current;
-      clearInterval(timer);
-      request?.abort();
-    };
-  }, [id, refresh]);
+      setTask(base);
+      setReadError(null);
+      setLastLoaded(Date.now());
+      setPaused(active?.paused ?? base.paused ?? false);
+      setLoaded(true);
+    } catch (error) {
+      if (revision !== taskRevision.current || (signal.aborted && signal.reason?.name !== "TimeoutError")) return;
+      if (error instanceof ApiError && error.status === 404) {
+        setTask(null);
+        setReadError(null);
+      } else {
+        setReadError("暂时无法读取任务数据");
+      }
+      setLoaded(true);
+    }
+  }, [id]);
+  useSingleFlightPoll(pollTask, 5000, refresh);
 
   const reloadTask = React.useCallback(() => {
     ++taskRevision.current;

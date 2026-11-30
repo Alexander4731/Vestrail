@@ -132,10 +132,9 @@ func (s *Server) executionPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPut {
-		r.Body = http.MaxBytesReader(w, r.Body, 1024)
 		var p db.ExecutionPolicy
-		if decode(r, &p) != nil || (p.Mode != "legacy" && p.Mode != "observe" && p.Mode != "auto") {
-			writeErr(w, 400, "mode must be legacy, observe or auto")
+		if err := decodeLimited(w, r, &p, 1024, false); err != nil || (p.Mode != "legacy" && p.Mode != "observe" && p.Mode != "auto") {
+			writeBodyDecodeError(w, err, "mode must be legacy, observe or auto")
 			return
 		}
 		if err := pg.SetExecutionPolicy(r.Context(), id, p.Mode); err != nil {
@@ -203,9 +202,8 @@ func (s *Server) executionRecoveryDecision(w http.ResponseWriter, r *http.Reques
 		Decision string `json:"decision"`
 		Note     string `json:"note"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 8192)
-	if decode(r, &body) != nil || strings.TrimSpace(body.Note) == "" || (body.Decision != "recheck" && body.Decision != "park" && body.Decision != "accept_partial") {
-		writeErr(w, 400, "提供版本、处理方式和依据")
+	if err := decodeLimited(w, r, &body, 8192, false); err != nil || strings.TrimSpace(body.Note) == "" || (body.Decision != "recheck" && body.Decision != "park" && body.Decision != "accept_partial") {
+		writeBodyDecodeError(w, err, "提供版本、处理方式和依据")
 		return
 	}
 	e, err := pg.GetExecution(r.Context(), strconv.FormatInt(taskID, 10), id)

@@ -2,7 +2,8 @@
 
 import { useEffect } from "react";
 
-export function useSingleFlightPoll(poll: (signal: AbortSignal) => Promise<void>, delay: number) {
+export function useSingleFlightPoll(poll: (signal: AbortSignal) => Promise<void>, delay: number, restartKey?: number) {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: An explicit refresh restarts the polling cycle.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let current: AbortController | undefined;
@@ -16,7 +17,7 @@ export function useSingleFlightPoll(poll: (signal: AbortSignal) => Promise<void>
       }
       const controller = new AbortController();
       current = controller;
-      const timeout = setTimeout(() => controller.abort(), 15_000);
+      const timeout = setTimeout(() => controller.abort(new DOMException("Polling timed out", "TimeoutError")), 15_000);
       try {
         await poll(controller.signal);
       } catch {
@@ -40,5 +41,5 @@ export function useSingleFlightPoll(poll: (signal: AbortSignal) => Promise<void>
       current?.abort();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [poll, delay]);
+  }, [poll, delay, restartKey]);
 }

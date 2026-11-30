@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -659,9 +658,9 @@ func (s *Server) patchTaskBudget(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	bodyBytes, err := io.ReadAll(r.Body)
+	bodyBytes, err := readRequestBody(w, r, maxJSONBodyBytes)
 	if err != nil {
-		writeErr(w, 400, err.Error())
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	var rawPatch map[string]json.RawMessage

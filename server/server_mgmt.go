@@ -83,10 +83,6 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 	return n, err == nil
 }
 
-func decode(r *http.Request, v any) error {
-	return json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20)).Decode(v)
-}
-
 // ---------- tasks (delete) ----------
 
 const taskDeleteDrainTimeout = 10 * time.Second
@@ -150,8 +146,8 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var opts DeleteTaskOptions
-	if err := decode(r, &opts); err != nil && err != io.EOF {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if err := decode(w, r, &opts); err != nil && err != io.EOF {
+		writeBodyDecodeError(w, err, "invalid JSON: "+err.Error())
 		return
 	}
 	if !s.beginTaskDelete(id) {
@@ -264,8 +260,8 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct{ Key, Name, Description string }
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	req.Key, req.Name = strings.TrimSpace(req.Key), strings.TrimSpace(req.Name)
@@ -304,8 +300,8 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct{ Name, Description string }
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
@@ -385,8 +381,8 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		TriggerMergeMode   *string `json:"trigger_merge_mode"`
 		TriggerMaxParallel *int    `json:"trigger_max_parallel"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if req.RunSeconds != nil && (*req.RunSeconds < 0 || int64(*req.RunSeconds) > math.MaxInt32) {
@@ -556,8 +552,8 @@ func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct{ Template, Note string }
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	vars, _ := pg.PromptVars(a.ID)
@@ -605,8 +601,8 @@ func (s *Server) pgSaveWrapup(w http.ResponseWriter, r *http.Request) {
 		Prompt   string `json:"prompt"`
 		MaxTurns *int   `json:"max_turns"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if err := pg.SetAgentWrapupPrompt(a.Key, body.Prompt); err != nil {
@@ -659,8 +655,8 @@ func (s *Server) pgSaveTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request)
 		Prompt   string `json:"prompt"`
 		MaxTurns *int   `json:"max_turns"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	turns := a.TaskTimeoutWrapupMaxTurns // 未传则保留原值
@@ -729,7 +725,10 @@ func (s *Server) pgPreviewPrompt(w http.ResponseWriter, r *http.Request) {
 		Template string            `json:"template"`
 		Sample   map[string]string `json:"sample"`
 	}
-	_ = decode(r, &body)
+	if err := decode(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeBodyDecodeError(w, err, err.Error())
+		return
+	}
 	vars, _ := pg.PromptVars(a.ID)
 	if body.Template == "" {
 		body.Template, _ = pg.CurrentPrompt(a.ID)
@@ -764,8 +763,8 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 		MCP   []int64  `json:"mcp"`
 		Skill []string `json:"skill"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if err := pg.SetAgentVisibilityKind(a.ID, "mcp", body.MCP); err != nil {
@@ -832,8 +831,8 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		Agents      []string        `json:"agents"`
 		Enabled     bool            `json:"enabled"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	agents, _ := json.Marshal(body.Agents)
@@ -910,8 +909,8 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var m db.MCPServer
-	if err := decode(r, &m); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &m); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	isNew := m.ID == 0
@@ -1135,8 +1134,8 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		MCPs          []string `json:"mcps"`          // optional; MCP servers this skill unlocks
 		Instructions  string   `json:"instructions"`  // optional; scaffolded if empty
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if !validSkillName(body.Name) {
@@ -1204,8 +1203,8 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		License       *string   `json:"license"`
 		Compatibility *string   `json:"compatibility"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	skillMD := filepath.Join(s.skillDir, name, "SKILL.md")
@@ -1685,8 +1684,8 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Content string `json:"content"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	skillPath := filepath.Join(s.skillDir, name)
@@ -1718,8 +1717,8 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Path string `json:"path"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	dir, errMsg := skillRelPath(body.Path)
@@ -1789,8 +1788,8 @@ func (s *Server) pgToggleSkillVisibility(w http.ResponseWriter, r *http.Request)
 		SkillName string `json:"skill_name"`
 		Visible   bool   `json:"visible"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if err := pg.ToggleSkillVisibility(body.AgentID, body.SkillName, body.Visible); err != nil {
@@ -1827,8 +1826,8 @@ func (s *Server) pgToggleVisibility(w http.ResponseWriter, r *http.Request) {
 		ResourceID int64  `json:"resource_id"`
 		Visible    bool   `json:"visible"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if err := pg.ToggleVisibility(body.AgentID, body.Kind, body.ResourceID, body.Visible); err != nil {
@@ -1870,8 +1869,8 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		OmitThoughtSignatures *bool  `json:"omit_thought_signatures"`
 		ClientCompat          *bool  `json:"client_compat"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	p := body.LLMProfile
@@ -1958,8 +1957,8 @@ func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var pol db.LLMRetryPolicy
-	if err := decode(r, &pol); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &pol); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if err := pg.SetLLMRetryPolicy(pol); err != nil {
@@ -2030,8 +2029,8 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID int64 `json:"id"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if err := pg.SetActiveProfile(body.ID); err != nil {
@@ -2064,8 +2063,8 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 		ID    int64  `json:"id"`    // 0 / omitted = all
 		Model string `json:"model"` // optional: reset a single model slot inside profile ID
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &body); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if body.ID > 0 {
@@ -2098,8 +2097,8 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		ProfileID    *int64 `json:"profile_id"` // fallback: use stored key from this profile
 		ClientCompat *bool  `json:"client_compat"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	// Resolve API key: form input > profile stored key.

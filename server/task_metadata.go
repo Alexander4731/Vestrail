@@ -23,20 +23,14 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskMetadataRequestSize)
 	var request struct {
 		Name        *string `json:"name"`
 		Pinned      *bool   `json:"pinned"`
 		Description *string `json:"description"`
 		Goal        *string `json:"goal"`
 	}
-	if err := decode(r, &request); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
-		} else {
-			writeErr(w, http.StatusBadRequest, err.Error())
-		}
+	if err := decodeLimited(w, r, &request, maxTaskMetadataRequestSize, false); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	if request.Name == nil && request.Pinned == nil && request.Description == nil && request.Goal == nil {

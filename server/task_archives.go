@@ -71,7 +71,7 @@ func (s *Server) startTaskArchiveWorker() {
 		ticker := time.NewTicker(taskArchivePollInterval)
 		defer ticker.Stop()
 		for {
-			if err := s.runOneTaskArchiveJob(); err != nil {
+			if err := runMaintenance("task archive queue", s.runOneTaskArchiveJob); err != nil {
 				log.Printf("[task-archive] worker: %v", err)
 			}
 			select {
@@ -138,17 +138,18 @@ func (s *Server) runOneTaskArchiveJob() error {
 	if err != nil || job == nil {
 		return err
 	}
-	var runErr error
-	switch job.State {
-	case pgdb.Archiving:
-		runErr = s.archiveTask(job)
-	case pgdb.Restoring:
-		runErr = s.restoreTaskArchive(job)
-	case pgdb.Deleting:
-		runErr = s.deleteTaskArchive(job)
-	default:
-		runErr = fmt.Errorf("unknown claimed archive state %q", job.State)
-	}
+	runErr := runMaintenance(fmt.Sprintf("archive job %d", job.ID), func() error {
+		switch job.State {
+		case pgdb.Archiving:
+			return s.archiveTask(job)
+		case pgdb.Restoring:
+			return s.restoreTaskArchive(job)
+		case pgdb.Deleting:
+			return s.deleteTaskArchive(job)
+		default:
+			return fmt.Errorf("unknown claimed archive state %q", job.State)
+		}
+	})
 	if runErr != nil {
 		var incomplete *incompleteArchiveRollback
 		if s.ctx.Err() != nil && errors.Is(runErr, s.ctx.Err()) && !errors.As(runErr, &incomplete) {
@@ -170,6 +171,13 @@ type incompleteArchiveRollback struct{ err error }
 
 func (e *incompleteArchiveRollback) Error() string { return e.err.Error() }
 func (e *incompleteArchiveRollback) Unwrap() error { return e.err }
+
+func joinArchiveRollback(cause, rollbackErr error) error {
+	if rollbackErr != nil {
+		return errors.Join(cause, &incompleteArchiveRollback{rollbackErr})
+	}
+	return cause
+}
 
 func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	taskID := strconv.FormatInt(job.TaskID, 10)
@@ -215,7 +223,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	}
 	defer func() {
 		if !committed {
-			runErr = errors.Join(runErr, fileStage.rollback())
+			runErr = joinArchiveRollback(runErr, fileStage.rollback())
 		}
 	}()
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_database", 20)
@@ -418,7 +426,7 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 	}
 	defer closeStreams()
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_files", 35)
-	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID)
+	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID, snapshot.ExplorationID)
 	if err != nil {
 		return err
 	}
@@ -656,8 +664,8 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var request archiveBatchRequest
-	if err := decode(r, &request); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &request); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	parsed := normalizeBatchTaskIDs(request.TaskIDs)
@@ -703,8 +711,8 @@ func (s *Server) queueTaskArchiveActionBatch(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var request archiveBatchRequest
-	if err := decode(r, &request); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(w, r, &request); err != nil {
+		writeBodyDecodeError(w, err, err.Error())
 		return
 	}
 	ids, err := normalizeArchiveIDs(request.ArchiveIDs)

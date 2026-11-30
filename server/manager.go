@@ -1790,6 +1790,11 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64, executionIDs ..
 		}
 		targets = append(targets, filepath.Join(transcriptDir, name))
 	}
+	noaDirs, err := taskNOADirs(dataDir, explorationID)
+	if err != nil {
+		return nil, err
+	}
+	targets = append(targets, noaDirs...)
 	for _, executionID := range executionIDs {
 		name := strconv.FormatInt(executionID, 10)
 		executionDir := filepath.Join(transcriptDir, "execution-receipts")
@@ -1823,7 +1828,7 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64, executionIDs ..
 		stage.moves = append(stage.moves, stagedTaskPath{Source: source, Staged: staged})
 	}
 	if err := writeArchiveJournal(filepath.Join(stage.stageDir, "journal.json"), taskFileDeleteJournal{
-		Version: 1, TaskID: numericID, Moves: stage.moves,
+		Version: 1, TaskID: numericID, ExplorationID: explorationID, Moves: stage.moves,
 	}); err != nil {
 		return nil, errors.Join(err, stage.rollback())
 	}

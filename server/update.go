@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -115,6 +117,7 @@ type updateProgress struct {
 	Phase   selfupdate.Phase `json:"phase"`
 	Percent int              `json:"percent"` // 仅下载阶段有意义；其余为 -1
 	Message string           `json:"message"`
+	Target  string           `json:"target,omitempty"`
 	Version string           `json:"version,omitempty"`
 	Error   string           `json:"error,omitempty"`
 }
@@ -139,11 +142,11 @@ var updHub = &updateHub{
 func (h *updateHub) begin(version string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.running {
+	if h.running || h.cur.Phase == selfupdate.PhaseStaged {
 		return false
 	}
 	h.running = true
-	h.cur = updateProgress{Phase: selfupdate.PhaseDownload, Percent: 0, Message: "准备中…", Version: version}
+	h.cur = updateProgress{Phase: selfupdate.PhaseDownload, Percent: 0, Message: "准备中…", Version: version, Target: version}
 	h.fanout(h.cur)
 	return true
 }
@@ -154,9 +157,9 @@ func (h *updateHub) finish(err error) {
 	defer h.mu.Unlock()
 	h.running = false
 	if err != nil {
-		h.cur = updateProgress{Phase: selfupdate.PhaseFailed, Percent: -1, Message: "更新失败", Error: err.Error(), Version: h.cur.Version}
+		h.cur.Phase, h.cur.Percent, h.cur.Message, h.cur.Error = selfupdate.PhaseFailed, -1, "更新失败", err.Error()
 	} else {
-		h.cur = updateProgress{Phase: selfupdate.PhaseStaged, Percent: 100, Message: "新版本已就绪，正在重启…", Version: h.cur.Version}
+		h.cur.Phase, h.cur.Percent, h.cur.Message = selfupdate.PhaseStaged, 100, "新版本已就绪，正在重启…"
 	}
 	h.fanout(h.cur)
 }
@@ -164,7 +167,7 @@ func (h *updateHub) finish(err error) {
 func (h *updateHub) publish(ph selfupdate.Phase, pct int, msg string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.cur = updateProgress{Phase: ph, Percent: pct, Message: msg, Version: h.cur.Version}
+	h.cur.Phase, h.cur.Percent, h.cur.Message = ph, pct, msg
 	h.fanout(h.cur)
 }
 
@@ -201,6 +204,35 @@ func (h *updateHub) subscribe() (<-chan updateProgress, func()) {
 	}
 }
 
+type updateBootResult struct {
+	RolledBack  bool   `json:"rolled_back"`
+	FailedStage bool   `json:"failed_stage"`
+	Target      string `json:"target,omitempty"`
+	Detail      string `json:"detail,omitempty"`
+}
+
+func updateBootStatus() updateBootResult {
+	state := bootUpdateState()
+	return updateBootResult{state.RolledBack, state.FailedStage, state.Target, state.Detail}
+}
+
+func (s *Server) updateStatus(w http.ResponseWriter, _ *http.Request) {
+	cur, running := updHub.snapshot()
+	writeJSON(w, http.StatusOK, struct {
+		updateProgress
+		Running bool             `json:"running"`
+		Boot    updateBootResult `json:"boot_state"`
+	}{cur, running, updateBootStatus()})
+}
+
+func requireSelfUpdate(w http.ResponseWriter) bool {
+	if supported, reason := selfupdate.CanSelfUpdate(); !supported {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": reason, "code": "self_update_unsupported"})
+		return false
+	}
+	return true
+}
+
 // updateCheck 查询 GitHub 上的最新正式版并与当前版本比较。
 //
 // 前端也会直连 api.github.com（GitHub 的 CORS 是 *），但**以本接口为准**：
@@ -214,15 +246,19 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 		mode = "docker"
 	}
 	boot := bootUpdateState()
+	supported, supportReason := selfupdate.CanSelfUpdate()
 	out := map[string]any{
-		"current":     current,
-		"mode":        mode,
-		"os":          runtime.GOOS,
-		"arch":        runtime.GOARCH,
-		"has_backup":  selfupdate.HasBackup(),
-		"repo":        selfupdate.Repo,
-		"boot_notice": boot.Detail,
-		"rolled_back": boot.RolledBack,
+		"current":               current,
+		"mode":                  mode,
+		"os":                    runtime.GOOS,
+		"arch":                  runtime.GOARCH,
+		"has_backup":            selfupdate.HasBackup(),
+		"repo":                  selfupdate.Repo,
+		"boot_notice":           boot.Detail,
+		"rolled_back":           boot.RolledBack,
+		"boot_state":            updateBootStatus(),
+		"self_update_supported": supported,
+		"self_update_reason":    supportReason,
 	}
 
 	// 顶栏提示走缓存（默认）；用户点"检查更新"时带 force=1 强制回源。
@@ -269,6 +305,16 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 // 立刻返回 202，实际工作在后台 goroutine 上跑：整包下载可能要几分钟，
 // 挂在请求上会被反代超时掐断。进度走 /api/update/stream。
 func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Target string `json:"target"`
+	}
+	if err := decode(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeBodyDecodeError(w, err, "更新请求格式错误")
+		return
+	}
+	if !requireSelfUpdate(w) {
+		return
+	}
 	if reasons := s.UpdateDegradation(); len(reasons) > 0 && r.URL.Query().Get("confirm_degraded") != "true" {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error":            "组件处于降级状态，请先排障或显式确认更新",
@@ -279,11 +325,15 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 	}
 	current := BuildVersion
 
-	// 走缓存：确保装上的就是用户在界面上看到并确认的那个版本。
+	// Use the cached release, then verify the user's exact target before staging.
 	client := selfupdate.NewClient(s.m.GlobalProxy())
 	rel, err := relCache.get(r.Context(), client, false)
 	if err != nil {
 		writeErr(w, 502, err.Error())
+		return
+	}
+	if target := strings.TrimSpace(req.Target); target != "" && strings.TrimPrefix(target, "v") != strings.TrimPrefix(rel.TagName, "v") {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "最新版本已变化，请重新检查后确认更新", "code": "update_target_changed", "target": rel.TagName})
 		return
 	}
 	cmp, comparable := selfupdate.CompareVersions(current, rel.TagName)
@@ -295,12 +345,15 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("当前已是最新版本 %s", current))
 		return
 	}
-	if !updHub.begin(rel.TagName) {
+	s.archiveMutationMu.RLock()
+	defer s.archiveMutationMu.RUnlock()
+	if s.rollbackPending || !updHub.begin(rel.TagName) {
 		writeErr(w, 409, "已有一个更新正在进行中")
 		return
 	}
 
-	go func() {
+	SetBootUpdateState(selfupdate.State{})
+	if !s.background(func() {
 		// 刻意用 s.ctx 而不是请求的 ctx：HTTP 响应一返回请求就结束了，
 		// 挂在它上面下载会立刻被取消。
 		err := selfupdate.Stage(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
@@ -313,15 +366,23 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("[update] %s → %s 已暂存，即将退出以完成换装", current, rel.TagName)
 		// 留一点时间把最后一条进度推给前端，再触发退出。
-		time.Sleep(1500 * time.Millisecond)
-		requestRestart()
-	}()
+		if !sleepCtx(s.ctx, 1500*time.Millisecond) {
+			requestRestart()
+		}
+	}) {
+		updHub.finish(context.Canceled)
+		writeErr(w, 503, "服务正在关闭")
+		return
+	}
 
 	writeJSON(w, 202, map[string]any{"ok": true, "target": rel.TagName})
 }
 
 // updateRollback 主动退回上一版本（换装前备份的 vestrail.old）。
 func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
+	if !requireSelfUpdate(w) {
+		return
+	}
 	if !s.archiveMutationMu.TryLock() {
 		writeJSON(w, 409, map[string]string{"error": "正在处理归档、还原或删除，请完成后重试", "code": "rollback_data_busy"})
 		return
@@ -331,11 +392,13 @@ func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "回滚正在进行中")
 		return
 	}
-	if _, running := updHub.snapshot(); running {
+	if cur, running := updHub.snapshot(); running || cur.Phase == selfupdate.PhaseStaged {
 		writeErr(w, 409, "更新正在进行中，无法回滚")
 		return
 	}
+	var targetVersion string
 	guard := func(target string) error {
+		targetVersion = target
 		return selfupdate.CheckRollbackData(s.m.dir, target, func() (string, error) {
 			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 			defer cancel()
@@ -353,7 +416,7 @@ func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	s.rollbackPending = true
 	log.Printf("[update] 已手动回滚到上一版本，即将退出以完成切换")
-	writeJSON(w, 202, map[string]any{"ok": true})
+	writeJSON(w, 202, map[string]any{"ok": true, "target": targetVersion})
 	go func() {
 		time.Sleep(500 * time.Millisecond)
 		requestRestart()
@@ -362,8 +425,7 @@ func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
 
 // updateStream 以 SSE 推送更新进度。
 func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		writeErr(w, 500, "streaming unsupported")
 		return
 	}
@@ -375,16 +437,18 @@ func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 	ch, unsub := updHub.subscribe()
 	defer unsub()
 
-	send := func(p updateProgress) {
+	ctx, stop := s.streamContext(r)
+	defer stop()
+	r = r.WithContext(ctx)
+	send := func(p updateProgress) bool {
 		b, _ := json.Marshal(p)
-		fmt.Fprintf(w, "data: %s\n\n", b)
-		flusher.Flush()
+		return writeStreamFrame(ctx, w, "data: %s\n\n", b)
 	}
 	// 先补一条当前状态，页面刷新后能立刻看到进行中的升级。
 	cur, _ := updHub.snapshot()
-	send(cur)
-
-	ctx := r.Context()
+	if !send(cur) {
+		return
+	}
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
@@ -392,16 +456,16 @@ func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case p, ok := <-ch:
-			if !ok {
+			if !ok || !send(p) {
 				return
 			}
-			send(p)
 		case <-ping.C:
 			if valid, err := s.validAuth(r); err == nil && !valid {
 				return
 			}
-			fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
+			if !writeStreamFrame(ctx, w, ": ping\n\n") {
+				return
+			}
 		}
 	}
 }

@@ -3,19 +3,24 @@ chcp 65001 >nul 2>&1
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
-set "BIN=vestrail.exe"
-if not exist "%BIN%" set "BIN=artex.exe"
-if not exist "%BIN%" (
-	echo [vestrail] 找不到可执行文件 %BIN% 1>&2
-	exit /b 1
-)
-
 set "RESTART_CODE=75"
 set "MAX_DELAY=60"
 set /a delay=1
 
 :loop
-"%BIN%" %*
+set "BIN=vestrail.exe"
+if not exist "!BIN!" if exist "vestrail.upgrade.json" if exist "vestrail.old.exe" (
+	mklink /H "!BIN!" "vestrail.old.exe" >nul 2>&1
+)
+if not exist "!BIN!" set "BIN=artex.exe"
+if not exist "!BIN!" if exist "artex.upgrade.json" if exist "artex.old.exe" (
+	mklink /H "!BIN!" "artex.old.exe" >nul 2>&1
+)
+if not exist "!BIN!" (
+	echo [vestrail] 找不到启动程序，请检查 .old 备份和 .exe.failed 文件 1>&2
+	exit /b 1
+)
+"!BIN!" %*
 set "code=!ERRORLEVEL!"
 
 if "!code!"=="0" (

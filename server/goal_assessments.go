@@ -30,9 +30,8 @@ func (s *Server) acceptGoal(w http.ResponseWriter, r *http.Request) {
 		EvidenceID string `json:"evidence_id"`
 		Reason     string `json:"reason"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
-	if err := decode(r, &input); err != nil {
-		writeErr(w, 400, "invalid assessment")
+	if err := decodeLimited(w, r, &input, 32<<10, false); err != nil {
+		writeBodyDecodeError(w, err, "invalid assessment")
 		return
 	}
 	evidenceID, err := strconv.ParseInt(input.EvidenceID, 10, 64)

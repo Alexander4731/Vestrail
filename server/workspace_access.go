@@ -12,11 +12,16 @@ import (
 )
 
 var errWorkspaceManaged = errors.New("系统数据或链接路径不可修改，请使用对应的任务或数据管理入口")
-var workspaceManagedNames = []string{"traffic", "evidence", "archives", "transcripts", "sessions", "nuclei-templates", "config.json", "jwt.key"}
+var workspaceManagedNames = []string{
+	"traffic", "evidence", "archives", "transcripts", "sessions", "nuclei-templates",
+	"postgres", "postgres-admin.dpapi", "postgres-admin.json", "logs", "noa", "config.json", "jwt.key",
+}
 
 func workspaceManagedPath(rel string) bool {
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	first := parts[0]
+	first, _, _ := strings.Cut(filepath.ToSlash(filepath.Clean(rel)), "/")
+	if first != "." && strings.HasPrefix(first, ".") {
+		return true
+	}
 	for _, name := range workspaceManagedNames {
 		if first == name || runtime.GOOS == "windows" && strings.EqualFold(first, name) {
 			return true
@@ -32,8 +37,20 @@ func workspaceManagedFiles(root *os.Root) []os.FileInfo {
 			out = append(out, info)
 		}
 	}
+	if dir, err := root.Open("."); err == nil {
+		defer dir.Close()
+		entries, _ := dir.ReadDir(-1)
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".") {
+				if info, err := root.Lstat(entry.Name()); err == nil {
+					out = append(out, info)
+				}
+			}
+		}
+	}
 	return out
 }
+
 func workspaceSameManaged(info os.FileInfo, managed []os.FileInfo) bool {
 	for _, other := range managed {
 		if os.SameFile(info, other) {
@@ -111,6 +128,36 @@ func workspaceParent(root *os.Root, rel string, create bool) (*os.Root, string, 
 		return nil, "", err
 	}
 	return current, base, nil
+}
+
+// workspaceOpen checks the opened file before exposing its contents.
+func workspaceOpen(root *os.Root, rel string) (*os.File, os.FileInfo, error) {
+	parent, name := root, "."
+	if rel != "." {
+		var err error
+		parent, name, err = workspaceParent(root, rel, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer parent.Close()
+	}
+	before, err := parent.Lstat(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !before.IsDir() && !before.Mode().IsRegular() {
+		return nil, nil, errWorkspaceManaged
+	}
+	file, err := parent.Open(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(before, info) || rel != "." && workspaceManagedInfo(root, info) {
+		file.Close()
+		return nil, nil, errWorkspaceManaged
+	}
+	return file, info, nil
 }
 
 func workspaceAtomicWrite(parent *os.Root, name string, src io.Reader) error {

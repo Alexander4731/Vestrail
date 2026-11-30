@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -39,6 +40,15 @@ func TestWorkspaceProtectsManagedFilesAndLinks(t *testing.T) {
 		}
 	}
 	paths = append(paths, "alias/canary.txt")
+	for _, handler := range []http.HandlerFunc{s.wsList, s.wsRead, s.wsDownload} {
+		for _, path := range []string{"alias", "alias/canary.txt"} {
+			response := httptest.NewRecorder()
+			handler(response, httptest.NewRequest("GET", "/?path="+url.QueryEscape(path), nil))
+			if response.Code != http.StatusForbidden {
+				t.Fatalf("protected alias %q returned %d", path, response.Code)
+			}
+		}
+	}
 	for _, path := range paths {
 		t.Run(path, func(t *testing.T) {
 			body := `{"path":"` + path + `","content":"changed"}`

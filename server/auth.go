@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/Alexander4731/Vestrail/internal/env"
 )
 
 const (
@@ -157,7 +160,58 @@ func (s *Server) validSession(token, epoch string) bool {
 	return !s.revokedSessions[sha256.Sum256([]byte(token))].After(time.Now())
 }
 
-func allowedOrigin(r *http.Request) bool {
+func configuredTrustedProxies() []netip.Prefix {
+	raw := strings.TrimSpace(env.Get("VESTRAIL_TRUSTED_PROXIES"))
+	if raw == "" {
+		return nil
+	}
+	prefixes := make([]netip.Prefix, 0)
+	for entry := range strings.SplitSeq(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(entry); err == nil && addr.Zone() == "" {
+			addr = addr.Unmap()
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil {
+			log.Printf("[auth] 忽略无效的 VESTRAIL_TRUSTED_PROXIES 条目 %q", entry)
+			continue
+		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	return prefixes
+}
+
+func trustsForwardedHeaders(r *http.Request, proxies ...netip.Prefix) bool {
+	remote, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(remote)
+	if err != nil {
+		return false
+	}
+	ip = ip.WithZone("")
+	if proxies == nil {
+		return ip.IsLoopback()
+	}
+	for _, prefix := range proxies {
+		if prefix.Contains(ip) || prefix.Contains(ip.Unmap()) {
+			return true
+		}
+	}
+	return false
+}
+
+func requestUsesHTTPS(r *http.Request, proxies ...netip.Prefix) bool {
+	return r.TLS != nil || (trustsForwardedHeaders(r, proxies...) && r.Header.Get("X-Forwarded-Proto") == "https")
+}
+
+func allowedOrigin(r *http.Request, proxies ...netip.Prefix) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return r.Header.Get("Sec-Fetch-Site") != "cross-site"
@@ -167,28 +221,28 @@ func allowedOrigin(r *http.Request) bool {
 		return false
 	}
 	scheme := "http"
-	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+	if requestUsesHTTPS(r, proxies...) {
 		scheme = "https"
 	}
 	host := r.Host
-	remote, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if ip := net.ParseIP(remote); ip != nil && ip.IsLoopback() && r.Header.Get("X-Forwarded-Host") != "" {
-		host = r.Header.Get("X-Forwarded-Host")
+	if forwarded := r.Header.Get("X-Forwarded-Host"); forwarded != "" && trustsForwardedHeaders(r, proxies...) {
+		host = forwarded
 	}
 	return u.Scheme == scheme && strings.EqualFold(u.Host, host) && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
 }
 
-func setAuthCookie(w http.ResponseWriter, r *http.Request, token string) {
+func setAuthCookie(w http.ResponseWriter, r *http.Request, token string, proxies ...netip.Prefix) {
 	age := int(jwtTTL.Seconds())
 	if token == "" {
 		age = -1
 	}
+	secure := requestUsesHTTPS(r, proxies...)
 	http.SetCookie(w, &http.Cookie{Name: authCookieName, Value: token, Path: "/", MaxAge: age,
-		HttpOnly: true, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", SameSite: http.SameSiteLaxMode})
+		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
 	// Delete the old cookie on both login and logout, so a stale legacy session
 	// cannot become active again after the new cookie is removed.
 	http.SetCookie(w, &http.Cookie{Name: legacyAuthCookieName, Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", SameSite: http.SameSiteLaxMode})
+		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
 	w.Header().Set("Cache-Control", "no-store")
 }
 
@@ -208,7 +262,7 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 		s.revokedSessions[sha256.Sum256([]byte(token))] = claims.ExpiresAt.Time
 		s.authMu.Unlock()
 	}
-	setAuthCookie(w, r, "")
+	setAuthCookie(w, r, "", s.trustedProxies...)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -217,7 +271,7 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && !allowedOrigin(r) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && !allowedOrigin(r, s.trustedProxies...) {
 			writeErr(w, 403, "请求来源不受信任")
 			return
 		}
@@ -280,8 +334,8 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := decode(r, &req); err != nil || req.Password == "" {
-		writeErr(w, 400, "密码不能为空")
+	if err := decode(w, r, &req); err != nil || req.Password == "" {
+		writeBodyDecodeError(w, err, "密码不能为空")
 		return
 	}
 	if msg := validatePassword(req.Password); msg != "" {
@@ -310,7 +364,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
-	setAuthCookie(w, r, tok)
+	setAuthCookie(w, r, tok, s.trustedProxies...)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -335,8 +389,8 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "请求格式错误")
 		return
 	}
 	if req.NewPassword == "" {
@@ -380,7 +434,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
-	setAuthCookie(w, r, tok)
+	setAuthCookie(w, r, tok, s.trustedProxies...)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -399,8 +453,8 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "请求格式错误")
 		return
 	}
 	if req.Username != adminUsername && req.Username != legacyAdminUsername {
@@ -426,7 +480,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
-	setAuthCookie(w, r, tok)
+	setAuthCookie(w, r, tok, s.trustedProxies...)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 

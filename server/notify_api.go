@@ -187,8 +187,8 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req notifyChannelRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "请求体不是合法 JSON: "+err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
 	if req.Kind == nil || !notify.ValidKind(*req.Kind) {
@@ -273,8 +273,8 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req notifyChannelRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "请求体不是合法 JSON: "+err.Error())
+	if err := decode(w, r, &req); err != nil {
+		writeBodyDecodeError(w, err, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
 

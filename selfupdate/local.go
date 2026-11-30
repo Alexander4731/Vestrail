@@ -24,6 +24,15 @@ func StageLocal(zipPath, tag, currentVersion string) error {
 	if filepath.Base(zipPath) != name {
 		return fmt.Errorf("离线发布包名称应为 %s", name)
 	}
+	p, err := ResolvePaths()
+	if err != nil {
+		return err
+	}
+	lock, err := AcquireInstallLock(p.Dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	dir := filepath.Dir(zipPath)
 	manifest, err := readLocalReleaseAsset(dir, sumsAsset, maxReleaseManifestBytes)
 	if err != nil {
@@ -39,10 +48,6 @@ func StageLocal(zipPath, tag, currentVersion string) error {
 	want, ok := parseSums(string(manifest))[name]
 	if !ok {
 		return fmt.Errorf("%s 未收录 %s", sumsAsset, name)
-	}
-	p, err := ResolvePaths()
-	if err != nil {
-		return err
 	}
 	// Copy the bytes being hashed so extraction uses the exact verified input.
 	input, err := os.Open(zipPath)

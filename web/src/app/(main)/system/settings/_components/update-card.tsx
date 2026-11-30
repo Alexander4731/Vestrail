@@ -35,7 +35,61 @@ function humanSize(n?: number): string {
   return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const normalizeVersion = (version: string) => version.trim().replace(/^v/, "");
+
+function wait(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+function requestSignal(signal: AbortSignal) {
+  return AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+}
+
+async function healthVersion(signal: AbortSignal) {
+  const response = await fetch("/api/health", { cache: "no-store", signal: requestSignal(signal) });
+  if (!response.ok) throw new Error("健康检查暂不可用");
+  return ((await response.json()) as { version?: string }).version;
+}
+
+function readUpdateStream(target: string, signal: AbortSignal, onProgress: (progress: UpdateProgress) => void) {
+  return new Promise<UpdateProgress | undefined>((resolve) => {
+    if (signal.aborted) return resolve(undefined);
+    const stream = new EventSource(sseUrl("/api/update/stream"), { withCredentials: true });
+    const finish = (progress?: UpdateProgress) => {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", abort);
+      stream.close();
+      resolve(progress);
+    };
+    const abort = () => finish();
+    const timeout = setTimeout(abort, 6000);
+    signal.addEventListener("abort", abort, { once: true });
+    stream.onerror = abort;
+    stream.onmessage = (event) => {
+      let progress: UpdateProgress;
+      try {
+        progress = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      const observed = progress.target ?? progress.version;
+      if (!observed || normalizeVersion(observed) !== normalizeVersion(target)) return;
+      onProgress(progress);
+      if (progress.phase === "failed" || progress.phase === "staged") finish(progress);
+    };
+  });
+}
 
 export function UpdateCard() {
   const [info, setInfo] = React.useState<UpdateCheck | null>(null);
@@ -44,6 +98,7 @@ export function UpdateCard() {
   // 与 progress 分开：暂存完成后进程就没了，SSE 会断，此时要切到轮询 /api/health。
   const [restarting, setRestarting] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const operation = React.useRef<AbortController | null>(null);
 
   // quiet 同时决定要不要绕过后端缓存：进页面时的自动检查用缓存（顶栏刚查过），
   // 用户手动点「检查更新」则强制回源，否则刚发布的版本要等缓存过期才看得到。
@@ -67,113 +122,114 @@ export function UpdateCard() {
 
   React.useEffect(() => {
     check(true);
+    return () => operation.current?.abort();
   }, [check]);
 
-  // 轮询 /api/health 直到版本号变化。
-  //
-  // 判据必须是"版本变了"而不是"能连上了"：换装过程中旧版本会短暂地重新起来一次
-  // （那一次只负责把 vestrail.new 换上去然后立刻退出），只看连通性会误判成功。
-  const waitForNewVersion = React.useCallback(async (fromVersion: string) => {
+  async function waitForNewVersion(from: string, target: string | undefined, signal: AbortSignal) {
     setRestarting(true);
     const deadline = Date.now() + RESTART_TIMEOUT_MS;
+    const previous = normalizeVersion(from);
+    const expected = target && normalizeVersion(target);
+    let oldReads = 0;
     while (Date.now() < deadline) {
-      await sleep(2000);
-      try {
-        const r = await fetch("/api/health", { cache: "no-store" });
-        if (r.ok) {
-          const j = (await r.json()) as { version?: string };
-          if (j.version && j.version !== fromVersion) {
-            toast.success(`已更新到 ${j.version}，正在重新加载页面`);
-            await sleep(800);
-            window.location.reload();
-            return;
-          }
+      await wait(2000, signal);
+      const version = await healthVersion(signal).catch(() => undefined);
+      signal.throwIfAborted();
+      if (!version) continue;
+      const actual = normalizeVersion(version);
+      if (expected ? actual === expected : actual !== previous) {
+        toast.success("已切换到 " + version + "，正在重新加载页面");
+        await wait(800, signal);
+        window.location.reload();
+        return;
+      }
+      if (actual !== previous) throw new Error("服务报告版本 " + version + "，目标是 " + target);
+      if (++oldReads >= 2) {
+        const status = await api.updateStatus(requestSignal(signal)).catch(() => undefined);
+        let boot = status?.boot_state;
+        if (!boot && oldReads === 2) {
+          const check = await api.checkUpdate(false, requestSignal(signal)).catch(() => undefined);
+          boot = check?.boot_state;
+          if (!boot && check?.rolled_back) throw new Error(check.boot_notice || "已回滚到旧版本");
         }
-      } catch {
-        // 重启窗口内连不上是预期的，继续轮询。
+        if ((boot?.rolled_back || boot?.failed_stage) &&
+            (!boot.target || !expected || normalizeVersion(boot.target) === expected)) {
+          throw new Error(boot.detail || "新版本启动失败，服务已恢复");
+        }
       }
     }
-    setRestarting(false);
-    toast.error("等待服务重启超时。请检查后端日志，或确认 vestrail 是通过 start.sh / start.bat 启动的。");
-  }, []);
+    throw new Error("等待服务切换版本超时，请检查后端日志");
+  }
 
-  // 订阅更新进度。SSE 不走 Next 的 /api 重写（那层会缓冲，事件推不出来）。
-  const openStream = React.useCallback(
-    (fromVersion: string) => {
-      const es = new EventSource(sseUrl("/api/update/stream"), { withCredentials: true });
-      es.onmessage = (ev) => {
-        let p: UpdateProgress;
-        try {
-          p = JSON.parse(ev.data) as UpdateProgress;
-        } catch {
-          return;
+  async function trackUpdate(from: string, target: string, signal: AbortSignal) {
+    const deadline = Date.now() + 33 * 60_000;
+    for (let attempt = 0; Date.now() < deadline; attempt++) {
+      const frame = attempt < 5 ? await readUpdateStream(target, signal, setProgress) : undefined;
+      signal.throwIfAborted();
+      const status = frame ? undefined : await api.updateStatus(requestSignal(signal)).catch(() => undefined);
+      signal.throwIfAborted();
+      if (!frame && !status) return waitForNewVersion(from, target, signal);
+      const progress = frame ?? status!;
+      if (progress.phase === "idle") {
+        const boot = status?.boot_state;
+        if (boot?.rolled_back || boot?.failed_stage) throw new Error(boot.detail || "新版本启动失败");
+        const version = await healthVersion(signal).catch(() => undefined);
+        if (version && normalizeVersion(version) === normalizeVersion(target)) {
+          return waitForNewVersion(from, target, signal);
         }
-        setProgress(p);
-        if (p.phase === "failed") {
-          es.close();
-          setBusy(false);
-          toast.error("更新失败：" + (p.error || p.message));
-          return;
-        }
-        if (p.phase === "staged") {
-          es.close();
-          void waitForNewVersion(fromVersion);
-        }
-      };
-      es.onerror = () => {
-        // 进程退出时 SSE 必然断开。如果已经进入等待重启，这属于正常现象，
-        // 交给 /api/health 轮询继续判定即可。
-        es.close();
-      };
-      return es;
-    },
-    [waitForNewVersion],
-  );
+        throw new Error("服务未报告进行中的更新，请重新检查版本");
+      }
+      const observed = progress.target ?? progress.version;
+      if (observed && normalizeVersion(observed) !== normalizeVersion(target)) {
+        throw new Error("服务正在处理另一个版本，请重新检查更新");
+      }
+      setProgress(progress);
+      if (progress.phase === "failed") throw new Error(progress.error || progress.message);
+      if (progress.phase === "staged") return waitForNewVersion(from, target, signal);
+      if (!status?.running) throw new Error("更新已停止，请重新检查版本");
+      await wait(1500, signal);
+    }
+    throw new Error("等待更新进度超时，请检查后端日志");
+  }
 
-  const doUpdate = () => {
-    if (!info) return;
-    const from = info.current;
-    const ok = window.confirm(
-      `确定更新到 ${info.latest}？\n\n` +
-        "更新会重启程序，正在运行的任务会被中断。\n" +
-        (info.mode === "docker"
-          ? "\n注意：容器内更新只替换程序本身，不会更新镜像里的 playwright / nmap 等工具链；" +
-            "若新版本依赖新工具，请改用 docker compose pull。"
-          : ""),
-    );
-    if (!ok) return;
-
+  async function runOperation(work: (signal: AbortSignal) => Promise<void>) {
+    if (operation.current) return;
+    const controller = new AbortController();
+    operation.current = controller;
     setBusy(true);
     setProgress({ phase: "downloading", percent: 0, message: "准备中…" });
-    const es = openStream(from);
-    api.applyUpdate().catch((e) => {
-      es.close();
-      setBusy(false);
-      setProgress(null);
-      toast.error("启动更新失败：" + (e as Error).message);
+    try {
+      await work(controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted) toast.error((error as Error).message);
+    } finally {
+      operation.current = null;
+      if (!controller.signal.aborted) {
+        setBusy(false);
+        setRestarting(false);
+        setProgress(null);
+      }
+    }
+  }
+
+  const supported = info?.self_update_supported !== false;
+  const doUpdate = () => {
+    const target = info?.latest;
+    if (!info || !target || !supported) return;
+    if (!window.confirm("确定更新到 " + target + "？更新会重启程序，正在运行的任务会被中断。")) return;
+    void runOperation(async (signal) => {
+      await api.applyUpdate({ target }, requestSignal(signal));
+      await trackUpdate(info.current, target, signal);
     });
   };
 
   const doRollback = () => {
-    if (!info) return;
-    if (
-      !window.confirm(
-        "回滚到上一版本？\n\n程序会重启，正在运行的任务会被中断。\n注意：数据库结构不会回退，旧版本可能无法识别新版写入的数据。",
-      )
-    )
-      return;
-    const from = info.current;
-    setBusy(true);
-    api
-      .rollbackUpdate()
-      .then(() => {
-        toast.success("已切换到上一版本，正在重启…");
-        void waitForNewVersion(from);
-      })
-      .catch((e) => {
-        setBusy(false);
-        toast.error("回滚失败：" + (e as Error).message);
-      });
+    if (!info || !supported) return;
+    if (!window.confirm("回滚到上一版本？程序会重启。数据库结构会保持当前版本。")) return;
+    void runOperation(async (signal) => {
+      const response = await api.rollbackUpdate(requestSignal(signal));
+      await waitForNewVersion(info.current, response.target, signal);
+    });
   };
 
   const phase = progress?.phase;
@@ -251,7 +307,7 @@ export function UpdateCard() {
           </p>
         )}
 
-        {info?.has_update && info.asset_available !== false && (
+        {supported && info?.has_update && info.asset_available !== false && (
           <p className="text-xs text-muted-foreground">
             将下载 <span className="font-mono">{info.asset}</span>
             {info.size ? `（${humanSize(info.size)}）` : ""}，校验 SHA256 并冒烟测试后才会替换，失败自动保留当前版本。
@@ -265,12 +321,12 @@ export function UpdateCard() {
           </p>
         )}
 
-        {info?.mode === "docker" && info.has_update && (
+        {!supported && (
           <p className="text-xs text-muted-foreground">
-            Docker 下的更新只替换程序本身，不更新镜像里的 playwright / nmap 等工具链，且
-            <span className="font-mono"> docker compose up -d </span>
-            重建容器后会退回镜像自带的版本。需要连镜像一起升级请执行
-            <span className="font-mono"> docker compose pull vestrail &amp;&amp; docker compose up -d vestrail</span>。
+            {info?.self_update_reason || "当前安装不支持原地更新。"}
+            {info?.mode === "docker" && (
+              <> 使用 <code>docker compose pull vestrail</code> 和 <code>docker compose up -d vestrail</code> 更新。</>
+            )}
           </p>
         )}
 
@@ -291,12 +347,12 @@ export function UpdateCard() {
           <Button
             size="sm"
             onClick={doUpdate}
-            disabled={busy || restarting || !info?.has_update || info?.asset_available === false}
+            disabled={!supported || busy || restarting || !info?.has_update || info?.asset_available === false}
           >
             <DownloadIcon className="size-4" />
             {info?.has_update ? `更新到 ${info.latest}` : "立即更新"}
           </Button>
-          {info?.has_backup && (
+          {supported && info?.has_backup && (
             <Button variant="ghost" size="sm" onClick={doRollback} disabled={busy || restarting}>
               <RotateCcwIcon className="size-4" />
               回滚到上一版本

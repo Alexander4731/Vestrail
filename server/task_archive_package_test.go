@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,6 +36,13 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 		}
 	}
 
+	noaFile := filepath.Join(dataDir, "noa", fmt.Sprintf("exp%d-worker-i4", explorationID), "archive.txt")
+	if err := os.MkdirAll(filepath.Dir(noaFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(noaFile, []byte("NOA original"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	stage, err := stageTaskArchiveFiles(dataDir, 1, taskID, explorationID)
 	if err != nil {
 		t.Fatal(err)
@@ -79,9 +87,12 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(extracted, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))); err != nil || !bytes.Equal(got, streamBody) {
 		t.Fatalf("streamed LLM archive payload=%q err=%v", got, err)
 	}
-	installed, err := installTaskArchiveFiles(dataDir, extracted, taskID, 1)
+	installed, err := installTaskArchiveFiles(dataDir, extracted, taskID, 1, explorationID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if content, err := os.ReadFile(noaFile); err != nil || string(content) != "NOA original" {
+		t.Fatalf("NOA payload not restored: %q %v", content, err)
 	}
 	if err := installed.commit(); err != nil {
 		t.Fatal(err)
@@ -178,7 +189,7 @@ func TestTaskArchiveRestoreJournalRollsBackInterruptedInstall(t *testing.T) {
 	if err := os.WriteFile(source, []byte("evidence"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := installTaskArchiveFiles(dataDir, extracted, "42", 11)
+	_, err := installTaskArchiveFiles(dataDir, extracted, "42", 11, 73)
 	if err != nil {
 		t.Fatal(err)
 	}

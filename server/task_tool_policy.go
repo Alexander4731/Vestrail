@@ -26,12 +26,11 @@ func (s *Server) taskToolPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPut {
-		r.Body = http.MaxBytesReader(w, r.Body, 1024)
 		var req struct {
 			AllowAll *bool `json:"allow_all"`
 		}
-		if err := decode(r, &req); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		if err := decodeLimited(w, r, &req, 1024, false); err != nil {
+			writeBodyDecodeError(w, err, err.Error())
 			return
 		}
 		if req.AllowAll == nil {
