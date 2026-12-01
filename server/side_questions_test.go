@@ -535,3 +535,73 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 		t.Fatalf("restored runtime lost checkpoint publisher: %+v %v", snap, err)
 	}
 }
+
+func TestSideProductionWorkerPublishesCheckpointWithoutMainRun(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming=%v", streaming), func(t *testing.T) {
+			testSideProductionWorkerCheckpoint(t, streaming)
+		})
+	}
+}
+
+func testSideProductionWorkerCheckpoint(t *testing.T, streaming bool) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	s := New(t.Context(), m, t.TempDir(), m.dir, t.TempDir())
+	defer shutdownTestServer(t, s)
+	provider := &sideHTTPProvider{started: make(chan llm.CompletionRequest, 16), release: make(chan struct{})}
+	close(provider.release)
+	cfg := agent.Config{Format: llm.FormatOpenAI, BaseURL: "http://fixture.invalid", Model: "fixture", Stream: streaming}
+	bound := bindSideProvider(provider, cfg, 0, "fixture")
+	s.cfgMu.Lock()
+	s.llmCfg, s.llmDirect, s.llmOn = cfg, bound, true
+	s.cfgMu.Unlock()
+	task, err := m.CreateTask("worker side context", "local fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	defer m.pg.DeleteTask(taskID)
+	defer s.engine.StopTask(task.ID)
+	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "worker-only-context-marker"}, 1, "running", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := task.Store.GetNode(iid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := s.engine.registerTaskRoutines(s.ctx, task.ID, 0)
+	worker := agent.NewWorker(bound, cfg.Model, t.TempDir(), nil, 100000, 1)
+	worker.SetNonStreaming(func() bool { return !streaming })
+	if _, _, err := worker.Execute(runtime.ctx, "work#1", taskID, m.assets, task.Store, intent, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.flushSideSnapshots()
+	parent := sidequestion.Parent{TaskID: taskID, ExplorationID: task.ExpID, IntentID: iid}
+	snapshot, err := m.pg.SideSnapshot(t.Context(), parent.Key())
+	if err != nil || snapshot == nil {
+		t.Fatalf("production worker did not publish a checkpoint: %+v, %v", snapshot, err)
+	}
+	raw, _ := json.Marshal(snapshot)
+	if !strings.Contains(string(raw), "worker-only-context-marker") || snapshot.Parent != parent {
+		t.Fatalf("worker checkpoint lost its context or identity: %s", raw)
+	}
+	token, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &sideHTTPFixture{s: s, m: m, provider: provider, handler: s.Handler(), token: token}
+	path := fmt.Sprintf("/api/tasks/%d/intents/%d/side-questions", taskID, iid)
+	var history struct {
+		Snapshot *struct{ Available bool } `json:"snapshot"`
+	}
+	if err := json.Unmarshal(f.call(t, "GET", path, nil, 200).Body.Bytes(), &history); err != nil || history.Snapshot == nil || !history.Snapshot.Available {
+		t.Fatalf("worker side question unavailable: %+v, %v", history, err)
+	}
+	exchange := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "Summarize this worker", "client_request_id": "production-worker-side"}, 202))
+	waitSide(t, m.pg, exchange.ID, "completed")
+}

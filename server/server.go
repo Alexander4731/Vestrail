@@ -186,7 +186,7 @@ func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, lock
 	if len(locks) > 0 {
 		lock = locks[0]
 	}
-	s := &Server{browserNotify: newBrowserNotifyHub(), installLock: lock, m: m, engine: newEngine(m, ctx), ctx: ctx, stop: stop, skillDir: skillDir, jwtKey: key, trustedProxies: configuredTrustedProxies(), chatBusy: map[string]bool{},
+	s := &Server{browserNotify: newBrowserNotifyHub(), installLock: lock, m: m, ctx: ctx, stop: stop, skillDir: skillDir, jwtKey: key, trustedProxies: configuredTrustedProxies(), chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -194,6 +194,9 @@ func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, lock
 		pacerByProfile: map[int64]*agent.RequestPacer{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
+	// Task runtimes inherit the publisher installed by initSideQuestions. Using
+	// the earlier root here leaves every Worker without checkpoint capture.
+	s.engine = newEngine(m, s.ctx)
 	s.engine.recoverExecution = s.recoverTaskExecutions
 	llmrec.SetUsageObserver(func(u db.LLMUsage) {
 		s.engine.OnLLMUsageRecorded(u)
