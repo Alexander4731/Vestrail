@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -40,6 +41,9 @@ func TestPortableDatabaseConfigSwitchKeepsCustomFields(t *testing.T) {
 	pending, err := prepareDatabaseRole(root, cfg.Database, false, true)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(pending.AppPassword) < 26 || strings.Trim(pending.AppPassword, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") != "" {
+		t.Fatal("application password must use the crypto/rand.Text base32 format with at least 128 random bits")
 	}
 	resumed, err := prepareDatabaseRole(root, cfg.Database, false, false)
 	if err != nil || resumed.AppPassword != pending.AppPassword || string(resumed.Original) != original {

@@ -57,13 +57,17 @@ try {
     $status = Invoke-RestMethod -Uri "$url/api/auth/status" -TimeoutSec 5
     $result.fresh_admin_setup = -not $status.initialized
     $cfg = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
-    $result.generated_password = $cfg.database.password.Length -ge 32
+    # crypto/rand.Text uses RFC 4648 base32 with at least 128 random bits.
+    $result.generated_password = $cfg.database.password -cmatch '^[A-Z2-7]{26,}$'
     $result.local_database_host = $cfg.database.host
     $env:PGPASSWORD = $cfg.database.password
     $env:PGCONNECT_TIMEOUT = '5'
     $sql = & $psql -X -w -h 127.0.0.1 -p $cfg.database.port -U $cfg.database.user -d $cfg.database.dbname -At -c 'SELECT 1;'
     if ($LASTEXITCODE -ne 0 -or $sql -ne '1') { throw 'The bundled PostgreSQL query failed.' }
     $result.database_query = $true
+    $role = & $psql -X -w -h 127.0.0.1 -p $cfg.database.port -U $cfg.database.user -d $cfg.database.dbname -At -c "SELECT current_user = 'vestrail_app' AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls FROM pg_roles WHERE rolname = current_user;"
+    if ($LASTEXITCODE -ne 0 -or $role -ne 't') { throw 'The application database role has unexpected privileges.' }
+    $result.database_role_restricted = $true
     $result.node_version = (& (Join-Path $root 'runtime\node\node.exe') --version)
     if ($LASTEXITCODE -ne 0) { throw 'The bundled Node.js did not run.' }
     $result.python_version = (& (Join-Path $root 'runtime\python\python3.exe') --version)
@@ -94,7 +98,7 @@ try {
     $status2 = Invoke-RestMethod -Uri "$url/api/auth/status"
     $result.restart = $status2.initialized -and $initialPort -eq $cfg2.database.port -and $cfg.database.password -eq $cfg2.database.password
     $result.configuration_key_preserved = $initialKeyHash -eq (Get-FileHash -LiteralPath $keyPath -Algorithm SHA256).Hash
-    $result.passed = $result.configuration_key_created -and $result.configuration_key_preserved -and $result.isolated_path -and $result.fresh_admin_setup -and $result.generated_password -and $result.database_query -and $result.browser.passed -and $result.python_detected -and $result.admin_initialized -and $result.restart -and $result.local_database_host -eq '127.0.0.1'
+    $result.passed = $result.configuration_key_created -and $result.configuration_key_preserved -and $result.isolated_path -and $result.fresh_admin_setup -and $result.generated_password -and $result.database_query -and $result.database_role_restricted -and $result.browser.passed -and $result.python_detected -and $result.admin_initialized -and $result.restart -and $result.local_database_host -eq '127.0.0.1'
     if (-not $result.passed) { throw 'A portable package acceptance check failed.' }
 } catch {
     $result.error = $_.Exception.Message
