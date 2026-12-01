@@ -3,9 +3,48 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
+
+	"github.com/Alexander4731/Vestrail/selfupdate"
 )
+
+const configCipherRollbackSetting = "schema.config_cipher_min_app_version"
+const unversionedConfigCipher = "unversioned"
+
+// ReadRollbackFloor returns the strongest persisted archive and configuration requirement.
+func ReadRollbackFloor(ctx context.Context, conn *sql.DB) (string, error) {
+	var archive, cipher string
+	err := conn.QueryRowContext(ctx, `SELECT
+COALESCE(MAX(value) FILTER (WHERE key=$1),''),
+COALESCE(MAX(value) FILTER (WHERE key=$2),'')
+FROM settings WHERE key IN ($1,$2)`, selfupdate.RollbackFloorSetting, configCipherRollbackSetting).Scan(&archive, &cipher)
+	if err != nil {
+		return "", errors.New("database compatibility metadata unavailable")
+	}
+	return stricterRollbackFloor(archive, cipher)
+}
+
+func stricterRollbackFloor(archive, cipher string) (string, error) {
+	if cipher == unversionedConfigCipher {
+		return "", errors.New("configuration encryption was enabled by an unversioned build")
+	}
+	if archive == "" {
+		return cipher, nil
+	}
+	if cipher == "" {
+		return archive, nil
+	}
+	order, valid := selfupdate.CompareVersions(archive, cipher)
+	if !valid {
+		return "", errors.New("invalid database compatibility version")
+	}
+	if order < 0 {
+		return cipher, nil
+	}
+	return archive, nil
+}
 
 func (d *DB) CompareAndSetPassword(ctx context.Context, passwordKey, epochKey, oldHash, newHash, epoch string) (bool, error) {
 	tx, err := d.BeginTx(ctx, nil)

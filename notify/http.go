@@ -3,6 +3,7 @@ package notify
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -141,9 +142,78 @@ func newNotifyTransport(base http.RoundTripper, environment bool) *http.Transpor
 	return t
 }
 
+type environmentNotifyTransport struct {
+	*http.Transport
+	proxy  func(*http.Request) (*url.URL, error)
+	lookup func(context.Context, string, string) ([]netip.Addr, error)
+}
+
+// A CONNECT or SOCKS proxy normally resolves the hostname itself. For HTTPS,
+// pin the dial target while retaining the original hostname for TLS and HTTP.
+func (t *environmentNotifyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	proxy, err := t.proxy(req)
+	if err != nil {
+		return nil, err
+	}
+	if proxy == nil || req.URL.Scheme != "https" {
+		return t.Transport.RoundTrip(req)
+	}
+	switch proxy.Scheme {
+	case "http", "socks5", "socks5h":
+	default:
+		return t.Transport.RoundTrip(req)
+	}
+	host := req.URL.Hostname()
+	if _, err := netip.ParseAddr(host); err == nil {
+		return t.Transport.RoundTrip(req)
+	}
+
+	addresses, err := t.lookup(req.Context(), "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	var target netip.Addr
+	for _, addr := range addresses {
+		if addr.IsValid() && !alwaysBlockedDialIP(addr) &&
+			(allowLocalTargets() || !isBlockedDialIP(net.IP(addr.WithZone("").AsSlice()))) {
+			target = addr.Unmap()
+			break
+		}
+	}
+	if !target.IsValid() {
+		return nil, errors.New("通知主机没有可代理投递的地址")
+	}
+	port := req.URL.Port()
+	if port == "" {
+		port = "443"
+	}
+	pinned := req.Clone(req.Context())
+	pinned.URL.Host = net.JoinHostPort(target.String(), port)
+	if pinned.Host == "" {
+		pinned.Host = req.URL.Host
+	}
+	transport := t.Transport.Clone()
+	defer transport.CloseIdleConnections()
+	transport.Proxy = func(*http.Request) (*url.URL, error) { return proxy, nil }
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	transport.TLSClientConfig.ServerName = host
+	response, err := transport.RoundTrip(pinned)
+	if response != nil {
+		response.Request = req
+	}
+	return response, err
+}
+
 func newNotifyClient(environment bool) *http.Client {
+	base := newNotifyTransport(http.DefaultTransport, environment)
+	var transport http.RoundTripper = base
+	if environment {
+		transport = &environmentNotifyTransport{base, http.ProxyFromEnvironment, net.DefaultResolver.LookupNetIP}
+	}
 	return &http.Client{Timeout: 15 * time.Second,
-		Transport: newNotifyTransport(http.DefaultTransport, environment),
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("重定向次数过多")

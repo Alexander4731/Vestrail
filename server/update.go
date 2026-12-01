@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Alexander4731/Vestrail/selfupdate"
 )
 
@@ -406,8 +407,7 @@ func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
 		return selfupdate.CheckRollbackData(s.m.dir, target, func() (string, error) {
 			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 			defer cancel()
-			value, _, err := s.m.pg.GetSettingContext(ctx, selfupdate.RollbackFloorSetting)
-			return value, err
+			return db.ReadRollbackFloor(ctx, s.m.pg.DB)
 		})
 	}
 	if err := selfupdate.Rollback(BuildVersion, guard); err != nil {

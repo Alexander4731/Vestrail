@@ -8,7 +8,8 @@ import (
 	"testing"
 )
 
-func TestReleaseSignatureBindsRepositoryTagAndManifest(t *testing.T) {
+func testReleaseKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
 	key, privateKey, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -16,6 +17,11 @@ func TestReleaseSignatureBindsRepositoryTagAndManifest(t *testing.T) {
 	previousKey := ReleasePublicKey
 	t.Cleanup(func() { ReleasePublicKey = previousKey })
 	ReleasePublicKey = base64.StdEncoding.EncodeToString(key)
+	return privateKey
+}
+
+func TestReleaseSignatureBindsRepositoryTagAndManifest(t *testing.T) {
+	privateKey := testReleaseKey(t)
 	manifest := []byte("release checksum fixture\n")
 	payload := append([]byte("vestrail-release-v1\nowner/repo\nv1.2.3\n"), manifest...)
 	signature := []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, payload)))
@@ -39,13 +45,7 @@ func TestReleaseSignatureBindsRepositoryTagAndManifest(t *testing.T) {
 }
 
 func TestStagedSignatureRequiresSignedBinaryDigestAndNewerTag(t *testing.T) {
-	key, privateKey, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	previousKey := ReleasePublicKey
-	t.Cleanup(func() { ReleasePublicKey = previousKey })
-	ReleasePublicKey = base64.StdEncoding.EncodeToString(key)
+	privateKey := testReleaseKey(t)
 
 	const tag = "v1.2.3"
 	name := AssetName(tag, runtime.GOOS, runtime.GOARCH)

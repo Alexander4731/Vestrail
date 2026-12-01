@@ -1760,6 +1760,12 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	created, err := rootio.OpenDir(parent, base)
+	if err != nil {
+		workspaceMutationError(w, err)
+		return
+	}
+	created.Close()
 	writeJSON(w, 201, map[string]any{"dir": dir})
 }
 

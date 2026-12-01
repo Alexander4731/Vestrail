@@ -35,6 +35,15 @@ func TestEnrichBashDescriptionWithScripts(t *testing.T) {
 		t.Fatalf("expected referenced script body in enriched description, got %s", string(enriched))
 	}
 
+	firstScript := filepath.Join(dir, "note.py")
+	if err := os.WriteFile(firstScript, []byte("# local report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scripts, err := collectReferencedScripts(dir, "python note.py; cd i1292; python p_secondary.py")
+	if err != nil || len(scripts) != 2 || scripts[0].Path != "note.py" || scripts[1].Path != "i1292/p_secondary.py" {
+		t.Fatalf("expected both scripts in execution order, got %+v: %v", scripts, err)
+	}
+
 	traversalJSON, _ := json.Marshal(map[string]string{
 		"command": "python ../secret_outside.py",
 	})

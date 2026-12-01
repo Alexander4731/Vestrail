@@ -36,6 +36,7 @@ export default function SystemSettingsPage() {
   const [tavilyKeyInput, setTavilyKeyInput] = React.useState("");
   const [savingTavilyKey, setSavingTavilyKey] = React.useState(false);
   const [proxyInput, setProxyInput] = React.useState("");
+  const [savedProxy, setSavedProxy] = React.useState("");
   const [savingProxy, setSavingProxy] = React.useState(false);
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
@@ -75,6 +76,7 @@ export default function SystemSettingsPage() {
     setBraveKeySet(!!s.brave_key_set);
     setTavilyKeySet(!!s.tavily_key_set);
     setProxyInput(s.web_search_proxy ?? "");
+    setSavedProxy(s.web_search_proxy ?? "");
     setGlobalProxyInput(s.global_proxy ?? "");
     setPyInterp(s.python_interpreter ?? "");
     setWorkers(String(s.workers ?? 3));
@@ -288,13 +290,25 @@ export default function SystemSettingsPage() {
       .finally(() => setSavingTavilyKey(false));
   };
 
+  const proxyChanged = proxyInput.trim() !== savedProxy.trim();
+  const proxyNeedsBraveKey = proxyChanged && braveKeySet;
+  const proxyNeedsTavilyKey = proxyChanged && tavilyKeySet;
+  const proxyKeysMissing =
+    (proxyNeedsBraveKey && !braveKeyInput.trim()) || (proxyNeedsTavilyKey && !tavilyKeyInput.trim());
+
   const saveProxy = () => {
+    const proxy = proxyInput.trim();
+    const patch: Partial<Settings> = { web_search_proxy: proxy };
+    if (proxyChanged && braveKeyInput.trim()) patch.brave_search_api_key = braveKeyInput.trim();
+    if (proxyChanged && tavilyKeyInput.trim()) patch.tavily_search_api_key = tavilyKeyInput.trim();
     setSavingProxy(true);
     api
-      .setSettings({ web_search_proxy: proxyInput.trim() })
+      .setSettings(patch)
       .then((s) => {
         apply(s);
-        toast.success(proxyInput.trim() ? "已保存出口代理" : "已清除出口代理（改为直连）");
+        if (patch.brave_search_api_key) setBraveKeyInput("");
+        if (patch.tavily_search_api_key) setTavilyKeyInput("");
+        toast.success(proxy ? "已保存出口代理" : "已清除出口代理（改为直连）");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingProxy(false));
@@ -587,7 +601,7 @@ export default function SystemSettingsPage() {
               </div>
             )}
 
-            {webSearch && backend === "brave-free" && (
+            {webSearch && (backend === "brave-free" || proxyNeedsBraveKey) && (
               <div className="flex flex-col gap-2">
                 <Label htmlFor="brave-key" className="text-sm font-normal text-muted-foreground">
                   Brave Search API Key
@@ -600,13 +614,13 @@ export default function SystemSettingsPage() {
                     autoComplete="off"
                     placeholder={braveKeySet ? "已配置（留空则不变）" : "输入 Brave API Key"}
                     value={braveKeyInput}
-                    disabled={!loaded || savingKey}
+                    disabled={!loaded || savingKey || savingProxy}
                     onChange={(e) => setBraveKeyInput(e.target.value)}
                   />
                   <Button
                     type="button"
                     onClick={saveBraveKey}
-                    disabled={!loaded || savingKey || braveKeyInput.trim() === ""}
+                    disabled={!loaded || savingKey || savingProxy || proxyChanged || braveKeyInput.trim() === ""}
                   >
                     保存
                   </Button>
@@ -622,7 +636,7 @@ export default function SystemSettingsPage() {
               </div>
             )}
 
-            {webSearch && backend === "tavily" && (
+            {webSearch && (backend === "tavily" || proxyNeedsTavilyKey) && (
               <div className="flex flex-col gap-2">
                 <Label htmlFor="tavily-key" className="text-sm font-normal text-muted-foreground">
                   Tavily Search API Key
@@ -635,13 +649,13 @@ export default function SystemSettingsPage() {
                     autoComplete="off"
                     placeholder={tavilyKeySet ? "已配置（留空则不变）" : "输入 Tavily API Key（tvly-…）"}
                     value={tavilyKeyInput}
-                    disabled={!loaded || savingTavilyKey}
+                    disabled={!loaded || savingTavilyKey || savingProxy}
                     onChange={(e) => setTavilyKeyInput(e.target.value)}
                   />
                   <Button
                     type="button"
                     onClick={saveTavilyKey}
-                    disabled={!loaded || savingTavilyKey || tavilyKeyInput.trim() === ""}
+                    disabled={!loaded || savingTavilyKey || savingProxy || proxyChanged || tavilyKeyInput.trim() === ""}
                   >
                     保存
                   </Button>
@@ -669,13 +683,20 @@ export default function SystemSettingsPage() {
                     disabled={!loaded || savingProxy}
                     onChange={(e) => setProxyInput(e.target.value)}
                   />
-                  <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
+                  <Button
+                    type="button"
+                    onClick={saveProxy}
+                    disabled={!loaded || savingProxy || savingKey || savingTavilyKey || proxyKeysMissing}
+                  >
                     保存
                   </Button>
                 </div>
                 <p className="text-muted-foreground text-xs">
                   独立出口代理，仅用于访问搜索端点（VPN/SOCKS 等）。与记录流量的 MITM 代理无关；网络不通时经此代理访问。
                 </p>
+                {(proxyNeedsBraveKey || proxyNeedsTavilyKey) && (
+                  <p className="text-muted-foreground text-xs">更改出口代理时，请重新输入已配置的 API Key，并在此保存。</p>
+                )}
               </div>
             )}
 

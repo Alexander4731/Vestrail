@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/Alexander4731/Vestrail/agent"
 	"github.com/Alexander4731/Vestrail/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -81,8 +83,19 @@ func TestEnsureSchema(t *testing.T) {
 }
 
 func TestShellQuote(t *testing.T) {
-	if got := shellQuote("a'b"); got != `'a'\''b'` {
-		t.Fatalf("shellQuote(a'b) = %q", got)
+	name := "O'Connor"
+	program, args := "bash", []string{"-c", "printf '%s' " + shellQuote(name)}
+	if runtime.GOOS == "windows" {
+		name += " and O’Connor"
+		program = actool.ActiveWindowsShell()
+		args = []string{"-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Write(" + shellQuote(name) + ")"}
+	}
+	if _, err := exec.LookPath(program); err != nil {
+		t.Skip("platform shell not available")
+	}
+	out, err := exec.CommandContext(t.Context(), program, args...).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != name {
+		t.Fatalf("shell did not receive the literal value: output=%q, err=%v", out, err)
 	}
 }
 

@@ -411,7 +411,7 @@ func OpenRuntimeManager(ctx context.Context, dir, proxyAddr string, lost func(er
 		return nil, nil, err
 	}
 	log.Printf("[pg] 数据库配置来源: %s", source)
-	pg, lock, err := pgdb.OpenRuntime(ctx, dsn, lost)
+	pg, lock, err := pgdb.OpenRuntime(ctx, dsn, BuildVersion, lost)
 	if err != nil {
 		return nil, nil, err
 	}

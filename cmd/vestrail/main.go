@@ -242,12 +242,7 @@ func readRollbackFloor() (string, error) {
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	var floor string
-	err = conn.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=$1", selfupdate.RollbackFloorSetting).Scan(&floor)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", errors.New("database compatibility metadata unavailable")
-	}
-	return floor, nil
+	return db.ReadRollbackFloor(ctx, conn)
 }
 
 func retryableDatabaseStartup(err error) bool {

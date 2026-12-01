@@ -49,9 +49,6 @@ func TestRenderTemplateExpandsSourceOnly(t *testing.T) {
 			t.Fatalf("rendered %q, want %q", got, want)
 		}
 	}
-	if got := shellQuote("O'Connor"); got != "'O'\\''Connor'" {
-		t.Fatalf("quote = %q", got)
-	}
 }
 
 func TestWorkerSlotCannotReviveAfterTakingExit(t *testing.T) {
@@ -68,6 +65,33 @@ func TestWorkerSlotCannotReviveAfterTakingExit(t *testing.T) {
 		}
 		if exiting && slot.state.CompareAndSwap(slotDraining, slotActive) {
 			t.Fatal("an exiting slot was revived")
+		}
+	}
+}
+
+func TestSkillCreateDirValidatesExistingEntryType(t *testing.T) {
+	s := &Server{skillDir: t.TempDir()}
+	skillDir := filepath.Join(s.skillDir, "fixture")
+	if err := os.Mkdir(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "note.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"nested/reports", http.StatusCreated},
+		{"nested/reports", http.StatusCreated},
+		{"note.txt", http.StatusBadRequest},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"path":%q}`, tc.path)))
+		req.SetPathValue("name", "fixture")
+		rec := httptest.NewRecorder()
+		s.fsCreateDir(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("create %s: status=%d, want %d: %s", tc.path, rec.Code, tc.want, rec.Body)
 		}
 	}
 }

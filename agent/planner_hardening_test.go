@@ -40,6 +40,13 @@ func TestPlannerAssemblyRejectsInjectedDirectTools(t *testing.T) {
 	}
 }
 
+func TestStableSessionToolsPreservesExplicitEmptyList(t *testing.T) {
+	tools, _ := stableSessionTools(make([]actool.CoreTool, 0), DeferredInfo{})
+	if tools == nil || len(tools) != 0 {
+		t.Fatalf("expected an explicit empty tool list, got %v", tools)
+	}
+}
+
 func TestRunScriptReviewUsesLiteralArguments(t *testing.T) {
 	_, command, err := resolveScript(json.RawMessage(`{"path":"note.py","content":"print('fixture')","args":["O'Connor","one value"]}`))
 	if err != nil || !strings.HasSuffix(command, " "+shellWord("O'Connor")+" "+shellWord("one value")) {

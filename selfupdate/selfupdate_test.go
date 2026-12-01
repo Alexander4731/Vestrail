@@ -2,6 +2,8 @@ package selfupdate
 
 import (
 	"archive/zip"
+	"crypto/ed25519"
+	"encoding/base64"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -42,7 +44,9 @@ func itoa(n int) string {
 	return string(rune('0' + n))
 }
 
-// stage 把 bin 布置成"已暂存待换装"的样子：写好 vestrail.new 和它的校验和。
+const stagedTestTag = "v0.3.36"
+
+// stage 写入待换装的二进制、校验和和签名清单。
 func stage(t *testing.T, p Paths, marker string, exitCode int) {
 	t.Helper()
 	fakeBin(t, p.New, marker, exitCode)
@@ -52,6 +56,17 @@ func stage(t *testing.T, p Paths, marker string, exitCode int) {
 	}
 	if err := os.WriteFile(p.Sum, []byte(sum), 0o644); err != nil {
 		t.Fatalf("写入校验和: %v", err)
+	}
+	privateKey := testReleaseKey(t)
+	archive := AssetName(stagedTestTag, runtime.GOOS, runtime.GOARCH)
+	manifest := []byte(binaryDigestPrefix + sum + "  " + archive + "\n")
+	payload := append([]byte("vestrail-release-v1\n"+Repo+"\n"+stagedTestTag+"\n"), manifest...)
+	proof := &signedRelease{
+		Tag: stagedTestTag, Archive: archive, Manifest: manifest,
+		Signature: []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, payload))),
+	}
+	if err := storeStagedSignature(p, proof); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -150,7 +165,7 @@ func TestApplyStagedHappyPath(t *testing.T) {
 	p := testPaths(t)
 	fakeBin(t, p.Current, "old", 0)
 	stage(t, p, "new", 0)
-	if err := writeMarker(p.Marker, marker{From: "0.3.7", To: "0.3.8"}); err != nil {
+	if err := writeMarker(p.Marker, marker{From: "0.3.35", To: "0.3.36"}); err != nil {
 		t.Fatalf("写标记: %v", err)
 	}
 

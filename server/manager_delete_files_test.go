@@ -107,7 +107,7 @@ func TestDeleteTaskFilesReportsTranscriptOnlyDeletion(t *testing.T) {
 	path := filepath.Join("transcripts", "exp44-main.jsonl")
 	createDeleteFixture(t, dataDir, path, false)
 
-	deleted, err := deleteTaskFiles(dataDir, "missing-task", 44)
+	deleted, err := deleteTaskFiles(dataDir, "44", 44)
 	if err != nil {
 		t.Fatalf("delete task files: %v", err)
 	}

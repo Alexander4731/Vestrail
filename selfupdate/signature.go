@@ -21,7 +21,7 @@ const maxReleaseManifestBytes = 1 << 20
 const binaryDigestPrefix = "# vestrail-binary "
 
 // ReleasePublicKey is the base64-encoded Ed25519 public key configured at build time.
-// Source builds without a release key retain the legacy online update contract.
+// Builds without a release key cannot install updates.
 var ReleasePublicKey string
 
 func releaseKeyConfigured() error {

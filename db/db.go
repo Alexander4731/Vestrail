@@ -158,7 +158,7 @@ func Open(dsn string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := d.initialize(ctx); err != nil {
+	if err := d.initialize(ctx, ""); err != nil {
 		d.Close()
 		return nil, err
 	}
@@ -166,7 +166,7 @@ func Open(dsn string) (*DB, error) {
 }
 
 // OpenRuntime obtains runtime ownership before applying schema or seeding rows.
-func OpenRuntime(ctx context.Context, dsn string, lost func(error)) (*DB, *RuntimeLock, error) {
+func OpenRuntime(ctx context.Context, dsn, appVersion string, lost func(error)) (*DB, *RuntimeLock, error) {
 	d, err := connectOrCreate(ctx, dsn)
 	if err != nil {
 		return nil, nil, err
@@ -176,7 +176,7 @@ func OpenRuntime(ctx context.Context, dsn string, lost func(error)) (*DB, *Runti
 		d.Close()
 		return nil, nil, err
 	}
-	if err := d.initialize(ctx); err != nil {
+	if err := d.initialize(ctx, appVersion); err != nil {
 		lock.Close()
 		d.Close()
 		return nil, nil, err
@@ -222,7 +222,7 @@ func connect(ctx context.Context, dsn string) (*DB, error) {
 	return &DB{DB: sqlDB, dsn: dsn, configCipher: configCipher}, nil
 }
 
-func (d *DB) initialize(ctx context.Context) error {
+func (d *DB) initialize(ctx context.Context, appVersion string) error {
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.
@@ -230,7 +230,7 @@ func (d *DB) initialize(ctx context.Context) error {
 		if err := applySchemaWithRetry(ctx, conn, time.Sleep); err != nil {
 			return fmt.Errorf("apply schema: %w", err)
 		}
-		if err := d.migrateConfigSecrets(ctx, conn); err != nil {
+		if err := d.migrateConfigSecrets(ctx, conn, appVersion); err != nil {
 			return fmt.Errorf("load protected configuration: %w", err)
 		}
 		if err := d.seedBuiltins(); err != nil {

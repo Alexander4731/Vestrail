@@ -49,6 +49,23 @@ func TestConfigSecretsAuthenticateAndRetainLegacyReads(t *testing.T) {
 	}
 }
 
+func TestStricterRollbackFloor(t *testing.T) {
+	for _, tc := range []struct{ archive, cipher, want string }{
+		{"", "", ""},
+		{"v0.3.32", "", "v0.3.32"},
+		{"", "0.3.35", "0.3.35"},
+		{"v0.3.34", "0.3.35", "0.3.35"},
+		{"v0.3.36", "0.3.35", "v0.3.36"},
+	} {
+		if got, err := stricterRollbackFloor(tc.archive, tc.cipher); err != nil || got != tc.want {
+			t.Fatalf("floors %q and %q: got %q, want %q, err=%v", tc.archive, tc.cipher, got, tc.want, err)
+		}
+	}
+	if _, err := stricterRollbackFloor("v0.3.35", unversionedConfigCipher); err == nil {
+		t.Fatal("unversioned protected configuration must block rollback")
+	}
+}
+
 func TestDSLBoundsAndLiteralPatterns(t *testing.T) {
 	node, err := ParseDSL(`domain="name_%\value"`)
 	if err != nil {

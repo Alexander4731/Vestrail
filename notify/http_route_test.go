@@ -2,8 +2,11 @@ package notify
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"sync/atomic"
@@ -60,6 +63,46 @@ func TestNotificationDirectAndInvalidRoute(t *testing.T) {
 				t.Fatal("unsafe redirect accepted")
 			}
 		}
+	}
+}
+
+func TestNotificationHTTPSProxyPinsDestination(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "")
+	var connects atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != "192.0.2.10:443" {
+			t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+		}
+		connects.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := newNotifyTransport(http.DefaultTransport, true)
+	// The fixture proxy listens locally. The destination policy remains enabled.
+	base.DialContext = (&net.Dialer{}).DialContext
+	transport := &environmentNotifyTransport{
+		Transport: base,
+		proxy:     func(*http.Request) (*url.URL, error) { return proxyURL, nil },
+		lookup: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, nil
+		},
+	}
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://notify.example/hook", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transport.RoundTrip(request); err == nil || connects.Load() != 1 {
+		t.Fatalf("expected a single pinned request to the fixture proxy: connects=%d, err=%v", connects.Load(), err)
+	}
+	transport.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	if _, err := transport.RoundTrip(request); err == nil || connects.Load() != 1 {
+		t.Fatalf("a protected destination must be rejected before proxying: connects=%d, err=%v", connects.Load(), err)
 	}
 }
 

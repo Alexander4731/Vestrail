@@ -397,23 +397,27 @@ func advanceArchiveSequences(tx *sql.Tx) error {
 	_, err := tx.Exec(`DO $advance$
 DECLARE
     table_name text;
+    sequence_column text;
     sequence_name regclass;
     highest bigint;
     allocated bigint;
     used boolean;
     cache_size bigint;
 BEGIN
-    FOREACH table_name IN ARRAY ARRAY[
-        'activity','assets','coverage_attempts','coverage_checks','coverage_plans',
-        'execution_recovery_decisions','exploration_nodes','explorations',
-        'finding_retests','finding_traffic_bindings','finding_verification_attempts',
-        'findings','goal_assessments','intent_run_receipts','intercept_pending',
-        'llm_records','llm_usage','skill_usage','task_constraints','task_scope','tasks',
-        'tool_execution_events','tool_usage','traffic_evidence_snapshots'
-    ] LOOP
-        sequence_name := pg_get_serial_sequence(table_name, 'id')::regclass;
+    FOR table_name, sequence_column IN
+        SELECT name, 'id' FROM unnest(ARRAY[
+            'activity','assets','coverage_attempts','coverage_checks','coverage_plans',
+            'execution_recovery_decisions','exploration_nodes','explorations',
+            'finding_retests','finding_traffic_bindings','finding_verification_attempts',
+            'findings','goal_assessments','intent_run_receipts','intercept_pending',
+            'llm_records','llm_usage','skill_usage','task_constraints','task_scope','tasks',
+            'tool_execution_events','tool_usage','traffic_evidence_snapshots'
+        ]) AS ids(name)
+        UNION ALL SELECT 'side_question_requests', 'ordinal'
+    LOOP
+        sequence_name := pg_get_serial_sequence(table_name, sequence_column)::regclass;
         CONTINUE WHEN sequence_name IS NULL;
-        EXECUTE format('SELECT max(id) FROM %I', table_name) INTO highest;
+        EXECUTE format('SELECT max(%I) FROM %I', sequence_column, table_name) INTO highest;
         CONTINUE WHEN highest IS NULL;
         EXECUTE format('SELECT last_value, is_called FROM %s', sequence_name) INTO allocated, used;
         CONTINUE WHEN allocated > highest OR (allocated = highest AND used);

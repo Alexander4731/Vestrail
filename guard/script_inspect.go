@@ -27,9 +27,7 @@ type inspectedScript struct {
 // `node ./scan.cjs`, `pwsh -File run.ps1`, `bash test.sh`).
 var reScriptInvocation = regexp.MustCompile(`(?i)(?:^|[;&|\s(])(?:python3?|py|node|bun|deno|pwsh|powershell|bash|sh|ruby|perl)(?:\.exe)?(?:\s+-[a-z0-9-]+)*\s+['"]?([./\\a-zA-Z0-9_:-]+\.(?:py|js|cjs|mjs|ts|ps1|sh|rb|pl|bat|cmd))['"]?(?:$|[;&|\s)])`)
 
-// reCdDir extracts an explicit `cd <dir>` prefix inside a shell command so
-// commands like `cd D:\...\i1292; python p_secondary.py` resolve relative to
-// the target directory as well as the agent's working directory.
+// reCdDir matches explicit directory changes before a script invocation.
 var reCdDir = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)cd\s+(?:/d\s+)?(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))`)
 
 // enrichBashDescriptionWithScripts inspects a Bash tool review payload and,
@@ -65,7 +63,7 @@ func enrichBashDescriptionWithScripts(workingDir string, description json.RawMes
 }
 
 func collectReferencedScripts(workingDir, cmd string) ([]inspectedScript, error) {
-	matches := reScriptInvocation.FindAllStringSubmatch(cmd, -1)
+	matches := reScriptInvocation.FindAllStringSubmatchIndex(cmd, -1)
 	if len(matches) == 0 {
 		return nil, nil
 	}
@@ -81,28 +79,22 @@ func collectReferencedScripts(workingDir, cmd string) ([]inspectedScript, error)
 		return nil, err
 	}
 	defer root.Close()
-	baseDirs := []string{absWorkDir}
-	if cdm := reCdDir.FindStringSubmatch(cmd); len(cdm) > 0 {
-		dir := firstNonEmpty(cdm[1], cdm[2], cdm[3])
-		if dir != "" {
-			if !filepath.IsAbs(dir) {
-				dir = filepath.Join(absWorkDir, dir)
-			}
-			absCD, err := filepath.Abs(dir)
-			if err != nil || !isWithinDir(absWorkDir, absCD) {
-				return nil, rootio.ErrUnsafePath
-			}
-			baseDirs = []string{absCD}
-		}
-	}
 	seen := map[string]bool{}
 	var out []inspectedScript
 	for _, m := range matches {
-		candidate := strings.TrimSpace(m[1])
-		if candidate == "" {
-			continue
+		baseDir := absWorkDir
+		for _, cdm := range reCdDir.FindAllStringSubmatch(cmd[:m[2]], -1) {
+			dir := firstNonEmpty(cdm[1], cdm[2], cdm[3])
+			if !filepath.IsAbs(dir) {
+				dir = filepath.Join(baseDir, dir)
+			}
+			baseDir, err = filepath.Abs(dir)
+			if err != nil || !isWithinDir(absWorkDir, baseDir) {
+				return nil, rootio.ErrUnsafePath
+			}
 		}
-		resolved := resolveScriptInRoots(absWorkDir, baseDirs, candidate)
+		candidate := cmd[m[2]:m[3]]
+		resolved := resolveScriptInRoots(absWorkDir, []string{baseDir}, candidate)
 		if resolved == "" {
 			return nil, fmt.Errorf("无法审查工作目录内的脚本 %q", candidate)
 		}

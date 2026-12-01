@@ -54,10 +54,6 @@ func TestCompletedDeliveryDuringSettlementKeepsDoneState(t *testing.T) {
 	// fallback for standalone workers without the server's live budget resolver.
 	turnLimit := 1
 	task.SetBudgetOverrides(kernel.TaskBudgetOverrides{WorkerMaxTurns: &turnLimit})
-	artifact := filepath.Join(t.TempDir(), "proof.txt")
-	if err := os.WriteFile(artifact, []byte("local validated delivery\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	id, err := task.Store.AddIntent(map[string]any{"summary": "local artifact delivery"}, 5, nil, "fixture")
 	if err != nil {
 		t.Fatal(err)
@@ -66,6 +62,14 @@ func TestCompletedDeliveryDuringSettlementKeepsDoneState(t *testing.T) {
 	node := e.claimNext(task, "worker")
 	if node == nil || node.ID != id {
 		t.Fatal("claim failed")
+	}
+	runDir := filepath.Join(m.dir, "tasks", task.ID, fmt.Sprintf("i%d", id))
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	artifact := filepath.Join(runDir, "proof.txt")
+	if err := os.WriteFile(artifact, []byte("local validated delivery\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	calls := 0
 	provider := retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {

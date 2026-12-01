@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -609,8 +610,15 @@ func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, bool, error
 
 func identity(s string) string { return s }
 
-// shellQuote single-quotes a value for safe shell interpolation.
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+var powerShellSingleQuotes = strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛")
+
+// shellQuote quotes a literal for the shell used by Norma's Bash tool.
+func shellQuote(s string) string {
+	if runtime.GOOS == "windows" {
+		return "'" + powerShellSingleQuotes.Replace(s) + "'"
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
 
 var toolPlaceholder = regexp.MustCompile(`\{[A-Za-z0-9_]+\}`)
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -166,7 +167,7 @@ func currentIntentInput(intent *db.Node, overview string) string {
 
 // Canonical order prevents host maps and MCP discovery order from breaking the prefix.
 func stableSessionTools(tools []actool.CoreTool, def DeferredInfo) ([]actool.CoreTool, DeferredInfo) {
-	tools = append([]actool.CoreTool(nil), tools...)
+	tools = slices.Clone(tools)
 	sort.SliceStable(tools, func(i, j int) bool { return tools[i].Name() < tools[j].Name() })
 	def.Deferred = append([]string(nil), def.Deferred...)
 	sort.Strings(def.Deferred)

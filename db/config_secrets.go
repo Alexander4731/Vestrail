@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Alexander4731/Vestrail/internal/privatefile"
+	"github.com/Alexander4731/Vestrail/selfupdate"
 )
 
 const ConfigMasterKeyEnv = "VESTRAIL_CONFIG_MASTER_KEY"
@@ -93,7 +94,7 @@ func secretSetting(key string) bool {
 	return key == "brave_search_api_key" || key == "tavily_search_api_key"
 }
 
-func (d *DB) migrateConfigSecrets(ctx context.Context, conn *sql.Conn) error {
+func (d *DB) migrateConfigSecrets(ctx context.Context, conn *sql.Conn, appVersion string) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -157,6 +158,16 @@ func (d *DB) migrateConfigSecrets(ctx context.Context, conn *sql.Conn) error {
 			if _, err := tx.ExecContext(ctx, source.updateSQL, change.id, change.value); err != nil {
 				return err
 			}
+		}
+	}
+	if d.configCipher != nil {
+		if _, valid := selfupdate.CompareVersions(appVersion, appVersion); !valid {
+			appVersion = unversionedConfigCipher
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES($1,$2)
+ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()
+WHERE settings.value=$3 AND EXCLUDED.value<>$3`, configCipherRollbackSetting, appVersion, unversionedConfigCipher); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()

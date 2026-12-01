@@ -323,7 +323,7 @@ func healthy(url string) bool {
 }
 
 func openBrowser(url string) {
-	if err := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url).Run(); err != nil {
+	if err := command("rundll32.exe", "url.dll,FileProtocolHandler", url).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "Open", url, "in your browser.")
 	}
 }
