@@ -171,31 +171,11 @@ WHERE id=$1`, archiveID, ArchiveReady, archivePath, sha256, originalSize, compre
 		return err
 	}
 	if snapshot.FormatVersion == TaskArchiveStreamingVersion {
-		if err := recordArchiveRollbackFloor(tx, snapshot.MinimumAppVersion); err != nil {
+		if err := raiseRollbackFloor(ctx, tx, snapshot.MinimumAppVersion); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
-}
-
-func recordArchiveRollbackFloor(tx *sql.Tx, version string) error {
-	var floor string
-	err := tx.QueryRow("SELECT value FROM settings WHERE key=$1 FOR UPDATE", selfupdate.RollbackFloorSetting).Scan(&floor)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if floor != "" {
-		order, valid := selfupdate.CompareVersions(version, floor)
-		if !valid {
-			return errors.New("invalid archive rollback floor")
-		}
-		if order <= 0 {
-			return nil
-		}
-	}
-	_, err = tx.Exec(`INSERT INTO settings(key,value) VALUES($1,$2)
-ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()`, selfupdate.RollbackFloorSetting, version)
-	return err
 }
 
 // RestoreTaskArchive restores PostgreSQL rows from a verified manifest. It is

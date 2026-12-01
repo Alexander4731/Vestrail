@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Alexander4731/Vestrail/kernel"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -33,6 +34,7 @@ func TestFinishWorkRawDecoderThroughAssemblyAndHarness(t *testing.T) {
 			}
 			defer database.Exec(`DELETE FROM explorations WHERE id=$1`, exp)
 			ts := NewToolSet(database.Exploration(exp), "worker")
+			ts.SetExecutionContract(filepath.Dir(path), kernel.IntentContract{})
 			tools, _, cleanup := AugmentTools(t.Context(), "worker", []tool.CoreTool{DecorateTool(ts.finishWork(), "", nil)})
 			defer cleanup()
 			provider := captureUsageProvider{stream: func(_ context.Context, yield func(llm.StreamEvent, error) bool) {

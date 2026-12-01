@@ -268,11 +268,30 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err != nil || claimed == nil || claimed.State != Restoring {
 		t.Fatalf("restore claim = %+v, %v", claimed, err)
 	}
+	trigger, err := d.CreateTrigger(&AgentTrigger{
+		AgentKey: fmt.Sprintf("archive-trigger-fixture-%d", task.ID),
+		Enabled:  true, OnFinding: true, FindingMessage: "fixture",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTrigger(trigger.ID)
+	defer d.Exec(`DELETE FROM trigger_runs WHERE trigger_id=$1`, trigger.ID)
 	warnings, err := d.RestoreTaskArchiveWithLLMRecords(
 		archive.ID, snapshot, int64((10 * time.Minute).Seconds()), bytes.NewReader(llmRecords.Bytes()),
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var triggerRuns int
+	if err := d.QueryRow(`SELECT count(*) FROM trigger_runs WHERE trigger_id=$1 AND task_id=$2`, trigger.ID, task.ID).Scan(&triggerRuns); err != nil || triggerRuns != 0 {
+		t.Fatalf("restore replayed finding triggers: %d, err=%v", triggerRuns, err)
+	}
+	if _, err := store.AddNode(KindFinding, map[string]any{"summary": "new live finding"}, 1, "confirmed", "fixture", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT count(*) FROM trigger_runs WHERE trigger_id=$1 AND task_id=$2`, trigger.ID, task.ID).Scan(&triggerRuns); err != nil || triggerRuns != 1 {
+		t.Fatalf("expected one live trigger after restore: %d, err=%v", triggerRuns, err)
 	}
 	warningFound := false
 	for _, warning := range warnings {

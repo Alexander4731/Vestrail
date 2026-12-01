@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,13 +54,15 @@ func TestHighRiskApprovalPausesOnlyTriggeringWorkerAndEmitsBrowserNotify(t *test
 	// Acquire a shared channel slot for worker#1 and verify it is released during approval pause.
 	pool := newChannelPoolTracker()
 	_, _, _, rel1 := pool.acquire("host:target", 101, 2)
-	released := false
+	released := make(chan struct{})
+	var releaseOnce sync.Once
 	release1 := func() {
-		if !released {
-			released = true
+		releaseOnce.Do(func() {
 			rel1()
-		}
+			close(released)
+		})
 	}
+	t.Cleanup(release1)
 
 	// Worker #1 enters HandleAsk on high-risk restoreFactorySettings.
 	w1Ctx := eng.phaseContext(t.Context(), taskID)
@@ -100,7 +103,9 @@ func TestHighRiskApprovalPausesOnlyTriggeringWorkerAndEmitsBrowserNotify(t *test
 	if eng.IsPaused(taskID) {
 		t.Fatal("whole task must NOT be paused when only worker#1 awaits approval")
 	}
-	if !released {
+	select {
+	case <-released:
+	case <-time.After(3 * time.Second):
 		t.Fatal("worker#1 shared channel slot should be released while awaiting approval")
 	}
 

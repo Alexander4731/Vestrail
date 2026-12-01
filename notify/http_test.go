@@ -71,49 +71,10 @@ func TestDoJSONClassifiesHTTPStatus(t *testing.T) {
 	}
 }
 
-// TestDoJSONIncludesResponseSnippet 覆盖 snippet：对端返回的错误说明要带回来，
-// 否则用户只知道「失败了」，不知道对端为什么拒绝。
-func TestDoJSONIncludesResponseSnippet(t *testing.T) {
-	srv := replyServer(t, 400, `{"error":"invalid webhook token"}`)
-	_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
-	if err == nil {
-		t.Fatal("应报错")
-	}
-	if !strings.Contains(err.Error(), "invalid webhook token") {
-		t.Errorf("错误信息应带回对端的说明，得到 %v", err)
-	}
-}
-
-// TestDoJSONSnippetIsSingleLineAndBounded 约束 snippet 的形态：
-// 它对端响应会原样进 last_error 列与前端表格，多行/超长会破坏排版与载荷。
-func TestDoJSONSnippetIsSingleLineAndBounded(t *testing.T) {
-	// 带换行、制表符与 5000 字符超长内容的响应。
-	long := strings.Repeat("x", 5000)
-	srv := replyServer(t, 500, "line1\nline2\r\n\tline3 "+long)
-	_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
-	if err == nil {
-		t.Fatal("应报错")
-	}
-	msg := err.Error()
-	if strings.ContainsAny(msg, "\r\n\t") {
-		t.Errorf("错误信息应压成单行，得到 %q", msg)
-	}
-	// snippet 上限 200 字符 + 固定前缀，总量必须远小于原始响应。
-	if len(msg) > 400 {
-		t.Errorf("错误信息过长（%d 字节），应被 snippet 截断: %q", len(msg), msg)
-	}
-}
-
-// TestDoJSONRejectsOversizedResponse 确认读取有上限：对端异常返回超大内容时
-// 不能把整个响应读进内存（投递历史里每一条都会存一份 last_error）。
-func TestDoJSONRejectsOversizedResponse(t *testing.T) {
-	huge := strings.Repeat("A", 1<<20) // 1 MiB
-	srv := replyServer(t, 400, huge)
-	_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
-	if err == nil {
-		t.Fatal("应报错")
-	}
-	if len(err.Error()) > 400 {
-		t.Errorf("超大响应应被限长读取并截断，错误信息长度 %d", len(err.Error()))
+func TestDoJSONBoundsSuccessfulResponse(t *testing.T) {
+	srv := replyServer(t, http.StatusOK, strings.Repeat("A", 1<<20))
+	raw, err := doJSON(t.Context(), http.MethodGet, srv.URL, nil, nil)
+	if err != nil || len(raw) != respBodyLimit {
+		t.Fatalf("response = %d bytes, err = %v", len(raw), err)
 	}
 }

@@ -106,10 +106,13 @@ func NewClient(proxy string) *http.Client {
 	}
 }
 
-// checkURL 强制 https + 域名白名单。
+// checkURL only allows standard HTTPS routes to GitHub release hosts.
 func checkURL(u *url.URL) error {
 	if u.Scheme != "https" {
 		return fmt.Errorf("拒绝非 HTTPS 地址: %s", u.Scheme+"://"+u.Host)
+	}
+	if u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return fmt.Errorf("升级地址不允许内嵌凭据或非标准 HTTPS 端口")
 	}
 	if !allowedHosts[strings.ToLower(u.Hostname())] {
 		return fmt.Errorf("拒绝非 GitHub 域名: %s", u.Hostname())

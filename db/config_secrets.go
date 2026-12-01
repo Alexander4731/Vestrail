@@ -169,6 +169,15 @@ ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()
 WHERE settings.value=$3 AND EXCLUDED.value<>$3`, configCipherRollbackSetting, appVersion, unversionedConfigCipher); err != nil {
 			return err
 		}
+		var floor string
+		if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, configCipherRollbackSetting).Scan(&floor); err != nil {
+			return err
+		}
+		if floor != unversionedConfigCipher {
+			if err := raiseRollbackFloor(ctx, tx, floor); err != nil {
+				return err
+			}
+		}
 	}
 	return tx.Commit()
 }

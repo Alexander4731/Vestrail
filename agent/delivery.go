@@ -50,9 +50,12 @@ func VerifyArtifact(ctx context.Context, dir string, ref kernel.ArtifactRef) (ke
 	if ref.PathType != "" && ref.PathType != "file" {
 		return ref, nil, fmt.Errorf("交付产物必须为具体文件；目录仅可作为输入上下文")
 	}
+	if dir == "" {
+		return ref, nil, fmt.Errorf("未配置产物工作目录")
+	}
 	path := ref.Path
 	if !filepath.IsAbs(path) {
-		if dir == "" || !filepath.IsLocal(path) {
+		if !filepath.IsLocal(path) {
 			return ref, nil, fmt.Errorf("产物必须提供可定位的文件路径")
 		}
 		path = filepath.Join(dir, path)
@@ -60,9 +63,6 @@ func VerifyArtifact(ctx context.Context, dir string, ref kernel.ArtifactRef) (ke
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return ref, nil, err
-	}
-	if dir == "" {
-		dir = filepath.VolumeName(abs) + string(filepath.Separator)
 	}
 	rootDir, err := filepath.Abs(dir)
 	if err != nil {

@@ -24,9 +24,7 @@ import (
 // 默认拒绝。这几段地址不是 IM 机器人或公网邮件服务器会出现的地方，而它们能
 // 打到的东西很敏感：同机另一个服务的管理端口、以及云环境的元数据端点
 // （169.254.169.254，可读出实例凭据）。投递地址是管理员配的，但一个被 XSS/CSRF
-// 借用的管理会话、或共用同一 JWT 的第二个人，都能靠改配置把响应内容读回来
-// ——doJSON 会把 4xx/5xx 的响应体前 200 字节写进 last_error，而投递历史接口
-// 会把它回显出来，这就是一条半盲读原语。
+// 借用的管理会话仍不应让通知功能连接到这些端点。
 //
 // 但「本机 SMTP 中继」（127.0.0.1:25 上的 postfix）是自建邮件的常见配置，
 // 一刀切会把人卡住。所以留一个显式逃生口而不是硬编码放行：
@@ -241,8 +239,7 @@ func notificationClient(ctx context.Context) (*http.Client, error) {
 	}
 }
 
-// respBodyLimit 限制读取响应体的大小。对端异常时可能吐回超大内容，而我们只需要
-// 错误码和一小段错误描述用于展示在投递历史里。
+// respBodyLimit 限制读取成功响应的大小，用于解析平台业务错误码。
 const respBodyLimit = 8 << 10
 
 // doJSON 发送一次请求并返回响应体（已限长）。
@@ -291,27 +288,23 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		return nil, fmt.Errorf("请求失败: %s", redactTransportError(err))
 	}
 	defer resp.Body.Close()
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, respBodyLimit))
-	if readErr != nil {
-		return nil, fmt.Errorf("读取响应失败: %w", readErr)
-	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, respBodyLimit))
+		if readErr != nil {
+			return nil, fmt.Errorf("读取通知响应失败: %s", redactTransportError(readErr))
+		}
 		return raw, nil
 	}
+	// An upstream body can echo webhook credentials or message content.
+	// Delivery history should retain the status, not the peer's text.
 	// 429（限流）与 408（超时）值得重试；其余 4xx 是配置或权限问题，重试无意义。
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
-		return nil, fmt.Errorf("对方限流或超时 (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("对方限流或超时 (HTTP %d)", resp.StatusCode)
 	}
 	if resp.StatusCode >= 500 {
-		return nil, fmt.Errorf("对方服务异常 (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("对方服务异常 (HTTP %d)", resp.StatusCode)
 	}
-	return nil, Permanent(fmt.Errorf("对方拒绝请求 (HTTP %d): %s", resp.StatusCode, snippet(raw)))
-}
-
-// snippet 把响应体压成一行短文本，用于错误信息。响应里可能带换行与大量空白，
-// 直接塞进 last_error 会让投递历史页面排版崩掉。
-func snippet(raw []byte) string {
-	return OneLine(string(raw), 200)
+	return nil, Permanent(fmt.Errorf("对方拒绝请求 (HTTP %d)", resp.StatusCode))
 }
 
 // redactRequestTarget 把投递地址压成「scheme://host/…」，用于错误信息。

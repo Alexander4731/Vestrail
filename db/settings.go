@@ -13,6 +13,33 @@ import (
 const configCipherRollbackSetting = "schema.config_cipher_min_app_version"
 const unversionedConfigCipher = "unversioned"
 
+// raiseRollbackFloor keeps the shared key understood by older builds monotonic.
+// Inserting first also serializes concurrent initial writers on the unique key.
+func raiseRollbackFloor(ctx context.Context, tx *sql.Tx, version string) error {
+	if _, valid := selfupdate.CompareVersions(version, version); !valid {
+		return errors.New("invalid database compatibility version")
+	}
+	key := selfupdate.RollbackFloorSetting
+	if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING`, key, version); err != nil {
+		return err
+	}
+	var floor string
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1 FOR UPDATE`, key).Scan(&floor); err != nil {
+		return err
+	}
+	if floor != "" {
+		order, valid := selfupdate.CompareVersions(version, floor)
+		if !valid {
+			return errors.New("invalid database compatibility version")
+		}
+		if order <= 0 {
+			return nil
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE settings SET value=$2,updated_at=now() WHERE key=$1`, key, version)
+	return err
+}
+
 // ReadRollbackFloor returns the strongest persisted archive and configuration requirement.
 func ReadRollbackFloor(ctx context.Context, conn *sql.DB) (string, error) {
 	var archive, cipher string

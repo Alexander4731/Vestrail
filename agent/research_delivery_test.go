@@ -48,7 +48,7 @@ func TestVerifiedInputBatchesSupportRemainingDelivery(t *testing.T) {
 	if err := os.WriteFile(path, append(body, '\n'), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, verified, err := VerifyArtifact(t.Context(), "", kernel.ArtifactRef{Path: path, Valid: true})
+	_, verified, err := VerifyArtifact(t.Context(), filepath.Dir(path), kernel.ArtifactRef{Path: path, Valid: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestVerifyArtifactReadsBatchesBeyondPreviewAndRejectsInvalidTail(t *testing
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	verified, batches, err := VerifyArtifact(t.Context(), "", kernel.ArtifactRef{Path: path, Valid: true, Provenance: "target_response"})
+	verified, batches, err := VerifyArtifact(t.Context(), filepath.Dir(path), kernel.ArtifactRef{Path: path, Valid: true, Provenance: "target_response"})
 	if err != nil || verified.Size <= 256*1024 || len(batches) != 1 || !CompleteScopeCovered("ports 1-4096", batches) {
 		t.Fatalf("size=%d batches=%d err=%v", verified.Size, len(batches), err)
 	}
@@ -183,7 +183,7 @@ func TestVerifyArtifactReadsBatchesBeyondPreviewAndRejectsInvalidTail(t *testing
 		t.Fatal(err)
 	}
 	f.Close()
-	if _, _, err := VerifyArtifact(t.Context(), "", kernel.ArtifactRef{Path: path, Valid: true}); err == nil {
+	if _, _, err := VerifyArtifact(t.Context(), filepath.Dir(path), kernel.ArtifactRef{Path: path, Valid: true}); err == nil {
 		t.Fatal("invalid batch beyond the preview accepted")
 	}
 }
@@ -193,7 +193,7 @@ func TestSourceArtifactSchemaLiteralIsNotBatchEvidence(t *testing.T) {
 	if err := os.WriteFile(path, []byte("print({'schema':'vestrail.batch.v1'})\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ref, batches, err := VerifyArtifact(t.Context(), "", kernel.ArtifactRef{Path: path, Valid: true, Provenance: "source_code"})
+	ref, batches, err := VerifyArtifact(t.Context(), filepath.Dir(path), kernel.ArtifactRef{Path: path, Valid: true, Provenance: "source_code"})
 	if err != nil || !ref.Valid || len(batches) != 0 {
 		t.Fatalf("source=%+v batches=%d err=%v", ref, len(batches), err)
 	}
