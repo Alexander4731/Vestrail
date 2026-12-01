@@ -21,6 +21,7 @@ func TestTaskContentEditingKeepsLifecycleAndExplorationConsistent(t *testing.T) 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer shutdownTestServer(t, s)
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +91,7 @@ func TestTaskMetadataPatchReturnsRenameAndPin(t *testing.T) {
 	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
 	defer func() { _ = m.pg.DeleteTask(taskID) }()
 	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer shutdownTestServer(t, s)
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -132,6 +134,7 @@ func TestConversationBatchDeleteReportsMissing(t *testing.T) {
 	}
 	defer m.Close()
 	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer shutdownTestServer(t, s)
 	first, err := m.pg.CreateConversation("mainagent", "batch-http-first", nil)
 	if err != nil {
 		t.Fatal(err)

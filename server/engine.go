@@ -145,14 +145,16 @@ type Engine struct {
 	approvalMu     sync.Mutex
 	approvalPaused map[int64]ApprovalPausedWorker
 
-	plannerRound   sync.Map // taskID -> int, planner round counter (for UI round separators)
-	plannerHealth  sync.Map // taskID -> PlannerHealthSnapshot
-	budgetConfigMu sync.Mutex
-	budgetConfigAt time.Time
-	budgetConfig   globalBudgetSnapshot
-	workerSettle   sync.Map // intentID -> workerSettleEntry (graceful wrap-up on task token cap)
-	workerPools    sync.Map // taskID -> *taskWorkerPool (elastic live worker pool)
-	llmRecoveryGen atomic.Uint64
+	plannerRound           sync.Map // taskID -> int, planner round counter (for UI round separators)
+	plannerHealth          sync.Map // taskID -> PlannerHealthSnapshot
+	budgetConfigMu         sync.Mutex
+	budgetConfigIO         ioSequence
+	budgetConfigGeneration uint64
+	budgetConfigAt         time.Time
+	budgetConfig           globalBudgetSnapshot
+	workerSettle           sync.Map // intentID -> workerSettleEntry (graceful wrap-up on task token cap)
+	workerPools            sync.Map // taskID -> *taskWorkerPool (elastic live worker pool)
+	llmRecoveryGen         atomic.Uint64
 
 	// 任务级超时(见 docs/任务级超时与收尾设计.md):
 	settling      sync.Map // taskID -> bool, 任务已进入收尾时序(停止派/领新意图)
@@ -180,11 +182,17 @@ type taskRuntime struct {
 }
 
 type workExecution struct {
-	cancel   context.CancelCauseFunc
-	done     chan error
-	action   string // user action: pause | cancel
-	settling bool
-	steering []string
+	waitingOperator bool
+	taskID          string
+	startedAt       time.Time
+	lastPatrol      time.Time
+	guard           *workerFailureGuard
+	closing         bool
+	cancel          context.CancelCauseFunc
+	done            chan error
+	action          string // user action: pause | cancel
+	settling        bool
+	steering        []*chatInput
 }
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
@@ -643,34 +651,58 @@ func transitionIntentState(store *db.ExplorationStore, intentID int64, expected,
 // planner's steer_work tool). The worker delivers it before its next tool call and
 // re-plans — no kill. Errors if no work is currently running that intent.
 func (e *Engine) SteerWork(intentID int64, msg string) error {
-	if strings.TrimSpace(msg) == "" {
-		return fmt.Errorf("纠偏消息不能为空")
+	input, err := e.admitWorkSteer(intentID, msg)
+	if err == nil {
+		close(input.ready)
 	}
-	e.workMu.Lock()
-	defer e.workMu.Unlock()
-	run := e.work[intentID]
-	if run == nil || run.settling || run.action != "" {
-		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或未被领取）", intentID)
-	}
-	if len(run.steering) >= 16 {
-		return fmt.Errorf("纠偏队列已满")
-	}
-	run.steering = append(run.steering, msg)
-	return nil
+	return err
 }
 
-// drainSteer pops the oldest queued steering message for intentID (FIFO), if any.
-func (e *Engine) drainSteer(intentID int64) (string, bool) {
+func (e *Engine) admitWorkSteer(intentID int64, msg string) (*chatInput, error) {
+	if strings.TrimSpace(msg) == "" {
+		return nil, fmt.Errorf("纠偏消息不能为空")
+	}
 	e.workMu.Lock()
 	defer e.workMu.Unlock()
 	run := e.work[intentID]
-	if run == nil || run.settling || len(run.steering) == 0 {
+	if run == nil || run.settling || run.closing || run.action != "" {
+		return nil, fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或未被领取）", intentID)
+	}
+	if len(run.steering) >= maxChatSteers {
+		return nil, fmt.Errorf("纠偏队列已满")
+	}
+	input := &chatInput{message: msg, ready: make(chan struct{})}
+	run.steering = append(run.steering, input)
+	return input, nil
+}
+
+func (e *Engine) drainSteer(intentID int64) (string, bool) {
+	return e.drainWorkSteer(intentID, false)
+}
+
+// Detach under workMu; wait for durable activity writes outside the lock.
+func (e *Engine) drainWorkSteer(intentID int64, closing bool) (string, bool) {
+	e.workMu.Lock()
+	run := e.work[intentID]
+	if run == nil || run.settling {
+		e.workMu.Unlock()
 		return "", false
 	}
-	msg := run.steering[0]
-	run.steering[0] = ""
-	run.steering = run.steering[1:]
-	return msg, true
+	inputs := run.steering
+	run.steering = nil
+	if closing && len(inputs) == 0 {
+		run.closing = true
+	}
+	e.workMu.Unlock()
+	var messages []string
+	for _, input := range inputs {
+		<-input.ready
+		if input.err == nil {
+			messages = append(messages, input.message)
+		}
+	}
+	message := strings.Join(messages, "\n\n")
+	return message, message != ""
 }
 
 // steerHooks wraps the guard's hook runner so the planner can steer a running work:
@@ -679,6 +711,8 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 // of running the tool. No queued message → the guard behaves exactly as before.
 // 它同时负责「空转回合」的续跑，见 Stop。
 type steerHooks struct {
+	after    func()
+	close    func() (string, bool)
 	inner    harness.HookRunner
 	drain    func() (string, bool)
 	failures *workerFailureGuard
@@ -764,6 +798,9 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 }
 
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	if h.after != nil {
+		defer h.after()
+	}
 	if h.failures != nil {
 		h.failures.after(name, input, isErr, result)
 	}
@@ -777,6 +814,12 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 // ReasonCompleted + asst.Text())，一条本来还没做完的意图就这样断在半路。此时注入
 // 一条续跑指令，让模型带着已有思考接着走。
 func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
+	if h.drain != nil {
+		if message, ok := h.drain(); ok {
+			return false, []string{"【实时纠偏】" + message}, ""
+		}
+	}
+
 	var (
 		prevent  bool
 		blocking []string
@@ -787,13 +830,24 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	}
 	// inner 已经决定硬停、或已经要注入自己的续跑消息 → 尊重它，不再叠加。
 	// limit<=0 = 用户把「空响应重试次数」配成了 -1，即显式关掉这层。
-	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
+	if prevent || len(blocking) > 0 {
 		return prevent, blocking, msg
+	}
+	closeTurn := func() (bool, []string, string) {
+		if h.close != nil {
+			if message, ok := h.close(); ok {
+				return false, []string{"【实时纠偏】" + message}, ""
+			}
+		}
+		return prevent, blocking, msg
+	}
+	if h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
+		return closeTurn()
 	}
 	n := h.nudges.Add(1)
 	if n > int64(h.limit) {
 		log.Printf("[work %s] 空转回合(仅思考、无正文无工具)已达续跑上限 %d，放行收场", h.label, h.limit)
-		return prevent, blocking, msg
+		return closeTurn()
 	}
 	log.Printf("[work %s] 空转回合(仅思考、无正文无工具)，注入续跑指令 (%d/%d)", h.label, n, h.limit)
 	return false, []string{emptyTurnNudge}, ""
@@ -818,8 +872,8 @@ func (e *Engine) Broadcaster() *Broadcaster { return e.bc }
 // emitActivity persists one captured step AND fans it out to live subscribers,
 // from a single point so storage and the SSE stream never diverge.
 func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
-	t.activityMu.Lock()
-	defer t.activityMu.Unlock()
+	finish, _ := t.activityIO.enter(context.Background())
+	defer finish()
 	id, err := e.appendActivity(t, r)
 	if err != nil {
 		// NO LONGER SILENT: dropping a record breaks command↔result pairing in the
@@ -957,10 +1011,13 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 }
 
 // plannerHeartbeatInterval 解析任务的 planner 心跳间隔。db.CreateTask 已归一
-// (低于 600 一律抬到 600);这里再兜一次底,防内存态异常值。
+// 默认 180 秒，下限 60 秒；异常检查由独立巡检器负责。
 func plannerHeartbeatInterval(t *Task) time.Duration {
 	sec := t.PlanHeartbeatSeconds
-	if sec < db.MinPlanHeartbeatSeconds { // 下限=默认=600(10min)
+	if sec <= 0 {
+		sec = db.DefaultPlanHeartbeatSeconds
+	}
+	if sec < db.MinPlanHeartbeatSeconds {
 		sec = db.MinPlanHeartbeatSeconds
 	}
 	return time.Duration(sec) * time.Second
@@ -995,6 +1052,10 @@ func onlyDoneTriggers(evs []agent.TriggerEvent) bool {
 const plannerSaturatedCooldown = 45 * time.Second
 
 func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
+	patrolCtx, stopPatrol := context.WithCancel(ctx)
+	patrolDone := make(chan struct{})
+	go func() { defer close(patrolDone); e.plannerPatrolLoop(patrolCtx, t) }()
+	defer func() { stopPatrol(); <-patrolDone }()
 	defer e.resources.forgetWaitingTask(t.ID)
 	var previousPlanner *agent.Planner
 	defer func() {
@@ -1170,6 +1231,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// 2PC trigger snapshot: peek triggers with sequence cursor before Plan();
 		// only ack up to trigCursor once Plan() completes cleanly so LLM failures
 		// never lose worker done/finding triggers and mid-round arrivals stay queued.
+		ectx = agent.WithOperatorRequester(ectx, e.operatorRequester(t, 0))
+		ectx = agent.WithWorkerHealth(ectx, func() string { return e.renderWorkerHealth(t.ID) })
 		triggers, trigCursor, triggerErr := t.readTriggerSnapshot()
 		if triggerErr != nil {
 			log.Printf("[planner] task %s trigger snapshot unavailable: %v", t.ID, triggerErr)
@@ -1525,6 +1588,25 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 	intentToolCap := intentMaxToolCalls(intent)
 	initProbeCap, _ := e.effectiveProbeToolCap(t, intentToolCap)
 	failureGuard := newWorkerFailureGuardWithBudget(workCancel, initProbeCap)
+	e.workMu.Lock()
+	if run := e.work[intent.ID]; run != nil {
+		run.taskID = t.ID
+		run.startedAt = time.Now()
+		run.guard = failureGuard
+	}
+	e.workMu.Unlock()
+	requestOperator := e.operatorRequester(t, intent.ID)
+	workCtx = agent.WithOperatorRequester(workCtx, requestOperator)
+	failureGuard.operatorRequest = func(category, host string) {
+		_, err := requestOperator(workCtx, automaticOperatorRequest(category, host))
+		if err != nil {
+			log.Printf("[operator] intent=%d request persistence failed: %v", intent.ID, err)
+		}
+	}
+	failureGuard.hasCredential = func(host string) bool {
+		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+		return agent.HasTaskCredential(e.m.dir, taskID, host)
+	}
 	failureGuard.setMaxProbeToolsResolver(func() (int, string) {
 		return e.effectiveProbeToolCap(t, intentToolCap)
 	})
@@ -1577,9 +1659,18 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 	})
 	inputVersions, _ := t.Store.IntentInputEvidenceVersions(workCtx, intent.ID)
 	hooks := steerHooks{
+		after: func() {
+			e.workMu.Lock()
+			if run := e.work[iid]; run != nil && run.waitingOperator && run.action == "" {
+				run.action = "waiting_operator"
+				run.cancel(agent.AbortWorkPausedByUser)
+			}
+			e.workMu.Unlock()
+		},
 		inner:    t.Guard.Hooks(),
 		failures: failureGuard,
 		drain:    func() (string, bool) { return e.drainSteer(iid) },
+		close:    func() (string, bool) { return e.drainWorkSteer(iid, true) },
 		nudges:   &atomic.Int64{},
 		limit:    e.emptyTurnNudgeLimit(),
 		label:    label,
@@ -1591,10 +1682,15 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 	totalWrites := agent.WriteCounts{}
 	totalWrites.ConsumedEvidenceVersions = map[int64]int{}
 	execute := func() {
+		runCtx, configErr := e.operatorContext(workCtx, t)
+		if configErr != nil {
+			err = configErr
+			return
+		}
 		if hasChatMessage {
-			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+			reason, wrote, err = worker.ExecuteWithMessage(runCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
 		} else {
-			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+			reason, wrote, err = worker.Execute(runCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
 		}
 		totalWrites.Facts += wrote.Facts
 		totalWrites.Assets += wrote.Assets
@@ -1668,6 +1764,9 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 	state, blockedReason := "done", ""
 	termCode := kernel.TermCompleted
 	switch {
+	case action == "waiting_operator":
+		state, blockedReason = "paused", db.IntentBlockedOperator
+		termCode = kernel.TermPausedByUser
 	case action == "pause" || action == "cancel":
 		state = "paused"
 		if action == "cancel" {

@@ -63,8 +63,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		*field.value = &text
 	}
-	s.concMu.Lock()
-	defer s.concMu.Unlock()
+	finishAdmission := s.admissionIO.begin()
+	defer finishAdmission()
 	if !s.engine.beginTaskOperation(taskID) {
 		writeErr(w, http.StatusConflict, "任务正在删除，请刷新")
 		return

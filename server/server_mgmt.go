@@ -98,10 +98,10 @@ func canonicalTaskID(raw string) (string, bool) {
 
 // beginTaskDelete serializes the delete barrier with pause, resume, admission,
 // and FIFO reconciliation. Every lifecycle path rechecks deleting after taking
-// concMu, so none can commit a contradictory state once this returns.
+// admissionIO, so none can commit a contradictory state once this returns.
 func (s *Server) beginTaskDelete(taskID string) bool {
-	s.concMu.Lock()
-	defer s.concMu.Unlock()
+	finishAdmission := s.admissionIO.begin()
+	defer finishAdmission()
 	if s.engine.IsDeleting(taskID) {
 		return false
 	}
@@ -113,8 +113,8 @@ func (s *Server) beginTaskDelete(taskID string) bool {
 // paused on an unreadable row is conservative: a later explicit resume can
 // safely recover it without allowing work to escape an uncertain delete.
 func (s *Server) abortTaskDelete(taskID string) {
-	s.concMu.Lock()
-	defer s.concMu.Unlock()
+	finishAdmission := s.admissionIO.begin()
+	defer finishAdmission()
 	keepPaused := true
 	if id, err := strconv.ParseInt(taskID, 10, 64); err == nil && s.m != nil && s.m.pg != nil {
 		if persisted, getErr := s.m.pg.GetTask(id); getErr == nil && persisted != nil {

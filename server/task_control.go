@@ -99,8 +99,8 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	out := taskControlResult{ID: t.ID}
 	switch action {
 	case "pause":
-		s.concMu.Lock()
-		defer s.concMu.Unlock()
+		finishAdmission := s.admissionIO.begin()
+		defer finishAdmission()
 		current, exists := s.m.Task(t.ID)
 		if !exists || current != t || s.engine.IsDeleting(t.ID) {
 			return out, fmt.Errorf("任务正在删除，无法控制")

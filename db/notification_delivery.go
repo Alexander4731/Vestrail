@@ -142,6 +142,33 @@ LIMIT $5`,
 	}, nil)
 }
 
+// Operator requests bypass the digest window, while retaining delivery leases
+// and the dispatcher's per-channel rate limit.
+func (d *DB) OperatorDeliveryDue(ctx context.Context, channelID int64) (bool, error) {
+	var due bool
+	err := d.QueryRowContext(ctx, `SELECT EXISTS (
+SELECT 1 FROM notification_deliveries d
+JOIN notification_events e ON e.id=d.event_id
+WHERE d.channel_id=$1 AND d.state IN ('pending','sending')
+AND d.next_attempt_at<=now() AND e.kind='operator_input_required')`, channelID).Scan(&due)
+	return due, err
+}
+
+func (d *DB) ClaimOperatorDeliveries(ctx context.Context, channelID int64, limit int, lease time.Duration) ([]*NotificationDelivery, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	return d.claimDeliveries(ctx, lease, claimQuery{
+		sql: `SELECT dd.id FROM notification_deliveries dd
+JOIN notification_channels c ON c.id=dd.channel_id
+JOIN notification_events e ON e.id=dd.event_id
+WHERE dd.channel_id=$1 AND dd.state IN ('pending','sending') AND dd.next_attempt_at<=now()
+AND c.enabled AND e.kind='operator_input_required'
+ORDER BY dd.next_attempt_at, dd.id FOR UPDATE OF dd SKIP LOCKED LIMIT $2`,
+		args: []any{channelID, limit},
+	}, nil)
+}
+
 // DigestBatchDue 报告该渠道是否已攒够一个到期批次：存在待发投递，且**最老的那条**
 // 年龄已达到汇总周期。
 //
@@ -156,7 +183,9 @@ func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Du
 	err := d.QueryRowContext(ctx, `SELECT EXISTS (
   SELECT 1 FROM notification_deliveries d
   JOIN notification_channels c ON c.id = d.channel_id
+  JOIN notification_events e ON e.id = d.event_id
   WHERE d.channel_id = $1 AND d.state IN ($2,$3) AND c.enabled
+    AND e.kind <> 'operator_input_required'
   GROUP BY d.channel_id
   HAVING min(d.created_at) <= now() - make_interval(secs => $4)
 )`, channelID, NotifyStatePending, NotifyStateSending, int64(minAge.Seconds())).Scan(&due)
@@ -191,7 +220,9 @@ func (d *DB) ClaimDigestBatch(ctx context.Context, channelID int64, limit int, l
 	out, err := d.claimDeliveries(ctx, lease, claimQuery{
 		sql: `SELECT dd.id FROM notification_deliveries dd
 JOIN notification_channels c ON c.id = dd.channel_id
+JOIN notification_events e ON e.id = dd.event_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now() AND c.enabled
+  AND e.kind <> 'operator_input_required'
 ORDER BY dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $4`,

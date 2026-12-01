@@ -85,6 +85,8 @@ cd Vestrail
 
 装好后打开 **http://localhost:8787**（首次进入 `/setup` 设置管理员密码）。
 
+程序首次启动会在数据目录生成 `.private/config-master.key`，用于加密 LLM、MCP、通知与操作员求助配置。备份或迁移时须同时保留数据库和该密钥文件；不要删除或重新生成已有密钥。显式设置 `VESTRAIL_CONFIG_MASTER_KEY`（Base64 编码的 32 字节密钥）时优先使用部署密钥，不会另行保存本地副本；已有加密部署必须继续提供原密钥。
+
 远程 MCP 可在系统设置中选择 `http`（Streamable HTTP）或 `sse`（旧版 SSE）。
 旧版 SSE 服务通常使用 `GET /sse` 建立事件流，再通过服务返回的
 `/message?sessionId=...` 接收 JSON-RPC 请求；配置时将 URL 填为 `/sse`，请求头按

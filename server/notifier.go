@@ -144,11 +144,25 @@ func (n *Notifier) step(ctx context.Context) {
 		// 投递已经消耗过重试次数。
 		now := time.Now()
 		if ch.Mode == db.NotifyModeDigest {
+			urgent, err := n.pg.OperatorDeliveryDue(ctx, ch.ID)
+			if err != nil {
+				log.Printf("[notify] 判断求助投递失败 channel=%d: %v", ch.ID, err)
+				continue
+			}
 			tokens, claimLimit := digestTickPlan()
 			if n.takeTokens(ch.ID, ch.RatePerMin, tokens, now) <= 0 {
 				continue
 			}
-			n.stepDigest(ctx, ch, claimLimit, baseURL)
+			if urgent {
+				deliveries, err := n.pg.ClaimOperatorDeliveries(ctx, ch.ID, tokens, notifyLease)
+				if err != nil {
+					log.Printf("[notify] 领取求助投递失败 channel=%d: %v", ch.ID, err)
+				} else {
+					n.sendSingles(ctx, ch, deliveries, baseURL)
+				}
+			} else {
+				n.stepDigest(ctx, ch, claimLimit, baseURL)
+			}
 			continue
 		}
 		allow := n.takeTokens(ch.ID, ch.RatePerMin, notifyMaxSendsPerChannelPerTick, now)
@@ -187,6 +201,10 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 		log.Printf("[notify] 领取实时投递失败 channel=%d: %v", ch.ID, err)
 		return
 	}
+	n.sendSingles(ctx, ch, deliveries, baseURL)
+}
+
+func (n *Notifier) sendSingles(ctx context.Context, ch *db.NotificationChannel, deliveries []*db.NotificationDelivery, baseURL string) {
 	if len(deliveries) == 0 {
 		return
 	}
@@ -441,6 +459,7 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		log.Printf("[notify] 解析资产名失败 finding=%d: %v", snap.FindingID, err)
 	}
 	item := notify.Item{
+		Kind: snap.Kind, TaskID: snap.TaskID, RequestID: snap.RequestID,
 		FindingID:  snap.FindingID,
 		Name:       snap.Name,
 		VulnClass:  snap.VulnClass,
@@ -454,6 +473,9 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		// 详情页路由见 web/src/app/(main)/function/findings/detail/page.tsx，
 		// 它从 query 参数 id 读取漏洞 id。
 		item.DetailURL = fmt.Sprintf("%s/function/findings/detail?id=%d", baseURL, snap.FindingID)
+		if snap.Kind == notify.EventOperatorInputRequired {
+			item.DetailURL = fmt.Sprintf("%s/function/tasks/detail?id=%d&request=%d", baseURL, snap.TaskID, snap.RequestID)
+		}
 	}
 	return item, nil
 }

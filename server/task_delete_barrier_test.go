@@ -66,7 +66,7 @@ func TestAbortDeletePreservesExistingPause(t *testing.T) {
 
 func TestBeginTaskDeleteSerializesWithLifecycleLock(t *testing.T) {
 	s := &Server{engine: NewEngine(nil)}
-	s.concMu.Lock()
+	finishAdmission := s.admissionIO.begin()
 	done := make(chan bool, 1)
 	go func() { done <- s.beginTaskDelete("42") }()
 
@@ -78,7 +78,7 @@ func TestBeginTaskDeleteSerializesWithLifecycleLock(t *testing.T) {
 	if s.engine.IsDeleting("42") {
 		t.Fatal("delete barrier was installed before concMu was released")
 	}
-	s.concMu.Unlock()
+	finishAdmission()
 	select {
 	case ok := <-done:
 		if !ok {
@@ -107,7 +107,7 @@ func TestTaskLifecycleRechecksDeleteBarrierAfterConcLock(t *testing.T) {
 	m := &Manager{tasks: map[string]*Task{task.ID: task}}
 	s := &Server{m: m, engine: NewEngine(m)}
 
-	s.concMu.Lock()
+	finishAdmission := s.admissionIO.begin()
 	started := make(chan struct{})
 	pauseDone := make(chan error, 1)
 	go func() {
@@ -119,13 +119,13 @@ func TestTaskLifecycleRechecksDeleteBarrierAfterConcLock(t *testing.T) {
 	if !s.engine.BeginDelete(task.ID) {
 		t.Fatal("install delete barrier")
 	}
-	s.concMu.Unlock()
+	finishAdmission()
 	if err := <-pauseDone; err == nil || !strings.Contains(err.Error(), "正在删除") {
 		t.Fatalf("pause passed a delete barrier installed while waiting for concMu: %v", err)
 	}
 	s.engine.AbortDelete(task.ID, false)
 
-	s.concMu.Lock()
+	finishAdmission = s.admissionIO.begin()
 	started = make(chan struct{})
 	admitDone := make(chan error, 1)
 	go func() {
@@ -137,7 +137,7 @@ func TestTaskLifecycleRechecksDeleteBarrierAfterConcLock(t *testing.T) {
 	if !s.engine.BeginDelete(task.ID) {
 		t.Fatal("install second delete barrier")
 	}
-	s.concMu.Unlock()
+	finishAdmission()
 	if err := <-admitDone; err == nil || !strings.Contains(err.Error(), "being deleted") {
 		t.Fatalf("admission passed a delete barrier installed while waiting for concMu: %v", err)
 	}

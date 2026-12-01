@@ -3191,7 +3191,7 @@ function CreateTaskSheet({
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
-  const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
+  const [heartbeatMin, setHeartbeatMin] = React.useState("3"); // 默认 3 分钟，下限 1 分钟
   const [customWorkers, setCustomWorkers] = React.useState("");
   const [customTaskTokens, setCustomTaskTokens] = React.useState("");
   const [customWorkerTools, setCustomWorkerTools] = React.useState("");
@@ -3256,7 +3256,7 @@ function CreateTaskSheet({
     setCreating(true);
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
-      const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
+      const heartbeatSec = Math.max(1, Math.floor(Number(heartbeatMin) || 3)) * 60; // 下限 1 分钟
       const budgetOverrides: TaskBudgetOverrides = {};
       if (customWorkers.trim() !== "") budgetOverrides.max_workers = Math.max(1, Math.floor(Number(customWorkers) || 1));
       if (customTaskTokens.trim() !== "") budgetOverrides.task_token_budget = Math.max(0, Math.floor(Number(customTaskTokens) || 0));
@@ -3514,15 +3514,15 @@ function CreateTaskSheet({
                   <Input
                     id="heartbeat-min"
                     type="number"
-                    min={10}
+                    min={1}
                     className="w-40"
-                    placeholder="默认 10"
+                    placeholder="默认 3"
                     value={heartbeatMin}
                     onChange={(e) => setHeartbeatMin(e.target.value)}
                   />
                   <p className="text-muted-foreground text-xs">
                     距上轮规划结束/任务开始满该时长且期间无触发，自动触发一轮规划（兜底卡死 + 唤醒去监督在跑的
-                    worker）。下限 10 分钟。
+                    worker）。默认 3 分钟，下限 1 分钟。异常巡检每 20 秒检查一次。
                   </p>
                 </div>
                 <div className="grid gap-3 rounded-lg border p-3">

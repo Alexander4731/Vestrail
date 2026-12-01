@@ -32,6 +32,9 @@ jobs:
       - name: Test application with PostgreSQL
         env:
           VESTRAIL_TEST_PG_DSN: postgres://vestrail_test:local-ci-only@127.0.0.1:5432/vestrail_test?sslmode=disable
+          VESTRAIL_USAGE_AUDIT_TEST_DSN: postgres://vestrail_test:local-ci-only@127.0.0.1:5432/vestrail_test?sslmode=disable
+          # Public fixture key for the disposable test database only.
+          VESTRAIL_CONFIG_MASTER_KEY: c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M=
         run: |
           go test -p 1 ./...
           go test -race -p 1 ./server/... ./agent/... ./db/... ./intercept/... ./selfupdate/... ./notify/... ./traffic/...

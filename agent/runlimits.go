@@ -79,7 +79,7 @@ func WithExtraBashEnv(ctx context.Context, env []string) context.Context {
 	if len(env) == 0 {
 		return ctx
 	}
-	return context.WithValue(ctx, extraBashEnvKey{}, append([]string(nil), env...))
+	return context.WithValue(ctx, extraBashEnvKey{}, append(append([]string(nil), extraBashEnvFrom(ctx)...), env...))
 }
 
 func extraBashEnvFrom(ctx context.Context) []string {

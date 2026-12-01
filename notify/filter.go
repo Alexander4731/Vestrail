@@ -73,6 +73,9 @@ func (f Filter) Validate() error {
 func Match(f Filter, s Snapshot) bool {
 	// 状态变更事件只有显式开启的渠道才接收。默认关，因为绝大多数使用者
 	// 期望「推送」指的是「发现新漏洞」，而不是流水账式地跟进每个状态流转。
+	if s.Kind == EventOperatorInputRequired {
+		return len(f.TaskIDs) == 0 || slices.Contains(f.TaskIDs, s.TaskID)
+	}
 	if s.Kind == EventFindingStatusChanged && !f.OnStatusChange {
 		return false
 	}

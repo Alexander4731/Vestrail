@@ -112,7 +112,14 @@ func (browserChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 	} else {
 		it := m.Items[0]
 		ev.Severity = it.Severity
-		if it.FindingID == 0 {
+		if it.Kind == EventOperatorInputRequired {
+			ev.Kind = EventOperatorInputRequired
+			ev.Title = it.Title()
+			ev.Body = it.Summary
+			ev.TaskID = fmt.Sprint(it.TaskID)
+			ev.URL = fmt.Sprintf("/function/tasks/detail?id=%d&request=%d", it.TaskID, it.RequestID)
+			ev.Tag = fmt.Sprintf("vestrail-operator-%d", it.RequestID)
+		} else if it.FindingID == 0 {
 			ev.Kind = "test"
 			ev.Title = "Vestrail · " + it.Title()
 			ev.Body = it.Summary

@@ -41,7 +41,7 @@ func (e *Engine) pauseForInput(t *Task, reason string) {
 		e.SetPlannerHealth(t.ID, PlannerHealthWaitingInput, reason, time.Time{}, 0)
 	}
 	e.Pause(t.ID, agent.AbortPausedByOrchestrator)
-	if err := e.m.SetTaskPaused(t.ID, true); err != nil {
+	if err := e.m.SetTaskPaused(t.ID, true, reason); err != nil {
 		log.Printf("[planner] task %s 暂停保存失败: %v", t.ID, err)
 	}
 	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: reason})

@@ -189,6 +189,11 @@ func userActivityWithAttachments(worker, text string, atts []chatAttachment) db.
 	return a
 }
 
+func markInterjection(a *db.Activity, text string, attachments []chatAttachment) {
+	blob, _ := json.Marshal(map[string]any{"text": text, "attachments": attachments, "interjection": true})
+	a.Detail = string(blob)
+}
+
 func humanBytes(n int64) string {
 	switch {
 	case n >= 1<<20:

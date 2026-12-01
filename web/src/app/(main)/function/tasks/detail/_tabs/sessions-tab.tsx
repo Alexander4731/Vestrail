@@ -1523,7 +1523,7 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
     const text = input.trim();
     const atts = attachments;
     if (side.handleCommand(text, () => setInput(""))) return;
-    if ((!text && atts.length === 0) || sending || mainBusy) return;
+    if ((!text && atts.length === 0) || sending) return;
     // No optimistic echo: the backend persists+broadcasts the human turn before it
     // returns, so it streams back over SSE (worker="mainagent") with its real DB
     // seq — the transcript renders it from server data like every other step. Clear
@@ -1536,7 +1536,7 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
       .chat(text, taskId, atts.length > 0 ? atts : undefined, active.seg ?? 0)
       .then(({ mode }) => {
         chatStatusRequestRef.current++;
-        setMainChatRunning(mode === "llm");
+        setMainChatRunning(mode === "llm" || mode === "steered");
       })
       .catch((e) => {
         setInput(text); // restore so the user doesn't lose their text / attachments
@@ -1550,7 +1550,7 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
     const intentId = active.intent_id;
     const message = workerMessage.trim();
     if (side.handleCommand(message, () => setWorkerMessage(""))) return;
-    if (!intentId || active.inherited || active.status !== "paused" || workerMessageSending || !message) return;
+    if (!intentId || active.inherited || !["paused", "running"].includes(active.status ?? "") || workerMessageSending || !message) return;
     if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
       toast.error(`消息不能超过 ${MAX_WORKER_MESSAGE_CHARS} 个字符`);
       return;
@@ -1558,15 +1558,14 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
     const requestId = workerMessageRequestId || newWorkerMessageRequestID();
     if (!workerMessageRequestId) setWorkerMessageRequestId(requestId);
     setWorkerMessageSending(true);
-    api
-      .sendWorkerMessage(taskId, intentId, message, requestId)
+    (active.status === "running" ? api.steerWorker(taskId, intentId, message).then(() => ({ state: "running" })) : api.sendWorkerMessage(taskId, intentId, message, requestId))
       .then((result) => {
         // The server records the user turn and streams the run over SSE, so there is
         // no optimistic insert: the message and the continuation arrive live.
         patchIntentState(intentId, result.state);
         setWorkerMessage("");
         setWorkerMessageRequestId("");
-        toast.success(`消息已发送给 Worker #${intentId}，已立即继续执行`);
+        toast.success(`消息已发送给 Worker #${intentId}`);
       })
       .catch((error) => {
         toast.error(`发送失败：${(error as Error).message || "请稍后重试"}`);
@@ -2032,7 +2031,7 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
                     rows={1}
                     aria-label="给主 Agent 发消息"
                     placeholder={
-                      mainBusy ? "主 Agent 正在运行，可输入 /btw 提问…" : "给主 Agent 发消息，@ 引用漏洞、资产等…"
+                      mainBusy ? "主 Agent 正在运行，可发送消息实时引导…" : "给主 Agent 发消息，@ 引用漏洞、资产等…"
                     }
                     value={input}
                     disabled={sending}
@@ -2049,14 +2048,14 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
                       size="icon-xs"
                       variant="ghost"
                       onClick={() => fileInputRef.current?.click()}
-                      disabled={mainBusy || uploading}
+                      disabled={sending || uploading}
                       title="上传文件"
                       aria-label="上传文件"
                     >
                       {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
                     </InputGroupButton>
-                    {mainBusy && isBtwCommand(input) && (
-                      <InputGroupButton size="icon-xs" onClick={send} aria-label="发送旁路问题">
+                    {mainBusy && (input.trim() || attachments.length > 0) && (
+                      <InputGroupButton size="icon-xs" onClick={send} aria-label="发送实时引导">
                         <ArrowUpIcon />
                       </InputGroupButton>
                     )}
@@ -2121,8 +2120,8 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
                     >
                       {workerMessageCharCount(workerMessage)}/{MAX_WORKER_MESSAGE_CHARS}
                     </span>
-                    {active.status === "running" && isBtwCommand(workerMessage) && (
-                      <InputGroupButton size="icon-xs" onClick={sendWorkerChat} aria-label="发送旁路问题">
+                    {active.status === "running" && workerMessage.trim() && (
+                      <InputGroupButton size="icon-xs" onClick={sendWorkerChat} aria-label="发送实时引导">
                         <ArrowUpIcon />
                       </InputGroupButton>
                     )}

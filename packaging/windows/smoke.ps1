@@ -83,6 +83,9 @@ try {
     $result.python_detected = $settings.python_interpreter -eq (Join-Path $root 'runtime\python\python3.exe')
     if (-not $result.python_detected) { throw 'Vestrail did not detect the bundled Python path correctly.' }
     $result.admin_initialized = $authStatus.initialized
+    $keyPath = Join-Path $root 'data\.private\config-master.key'
+    $initialKeyHash = (Get-FileHash -LiteralPath $keyPath -Algorithm SHA256).Hash
+    $result.configuration_key_created = [Convert]::FromBase64String((Get-Content -LiteralPath $keyPath -Raw).Trim()).Length -eq 32
     $initialPort = $cfg.database.port
     Stop-Portable
     $launcher = Start-Portable 'restart'
@@ -90,7 +93,8 @@ try {
     $cfg2 = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
     $status2 = Invoke-RestMethod -Uri "$url/api/auth/status"
     $result.restart = $status2.initialized -and $initialPort -eq $cfg2.database.port -and $cfg.database.password -eq $cfg2.database.password
-    $result.passed = $result.isolated_path -and $result.fresh_admin_setup -and $result.generated_password -and $result.database_query -and $result.browser.passed -and $result.python_detected -and $result.admin_initialized -and $result.restart -and $result.local_database_host -eq '127.0.0.1'
+    $result.configuration_key_preserved = $initialKeyHash -eq (Get-FileHash -LiteralPath $keyPath -Algorithm SHA256).Hash
+    $result.passed = $result.configuration_key_created -and $result.configuration_key_preserved -and $result.isolated_path -and $result.fresh_admin_setup -and $result.generated_password -and $result.database_query -and $result.browser.passed -and $result.python_detected -and $result.admin_initialized -and $result.restart -and $result.local_database_host -eq '127.0.0.1'
     if (-not $result.passed) { throw 'A portable package acceptance check failed.' }
 } catch {
     $result.error = $_.Exception.Message

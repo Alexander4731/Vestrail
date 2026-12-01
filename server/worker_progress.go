@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Alexander4731/Vestrail/agent"
 	"github.com/Alexander4731/Vestrail/kernel"
@@ -28,6 +29,13 @@ type stuckStep struct {
 }
 
 type workerFailureGuard struct {
+	operatorCategory, operatorHost         string
+	operatorCount                          int
+	operatorRequest                        func(string, string)
+	hasCredential                          func(string) bool
+	consecutiveErrs                        int
+	lastErrorClass                         string
+	lastProgressAt                         time.Time
 	mu                                     sync.Mutex
 	entries                                map[[32]byte]failedToolAttempt
 	order                                  [][32]byte
@@ -309,14 +317,53 @@ func (g *workerFailureGuard) before(name string, input []byte) (bool, string) {
 func (g *workerFailureGuard) after(name string, input []byte, isError bool, result ...[]byte) {
 	key := toolAttemptKey(name, input)
 	request := false
+	var ask func()
 	g.mu.Lock()
 	defer func() {
 		g.mu.Unlock()
+		if ask != nil {
+			ask()
+		}
 		if request {
 			g.requestSettlement(kernel.TermNoProgress)
 		}
 	}()
+	if progressProbe(name) && len(result) > 0 && g.operatorRequest != nil {
+		category, host := operatorFailure(input, unwrapToolResult(result[0]))
+		if category != "" && category == g.operatorCategory && host == g.operatorHost {
+			g.operatorCount++
+		} else {
+			g.operatorCategory, g.operatorHost, g.operatorCount = category, host, 1
+		}
+		if category != "" {
+			g.lastErrorClass = category
+		}
+		if category != "" && g.operatorCount == 3 {
+			callback, credentials := g.operatorRequest, g.hasCredential
+			ask = func() {
+				if category != "auth_required" || credentials == nil || !credentials(host) {
+					callback(category, host)
+				}
+			}
+		}
+	}
 	g.totalToolCalls++
+	if isError {
+		g.consecutiveErrs++
+		g.lastErrorClass = "tool_error"
+	} else {
+		g.consecutiveErrs = 0
+		g.lastErrorClass = ""
+	}
+	if g.operatorCategory != "" && g.operatorCount > 0 {
+		g.lastErrorClass = g.operatorCategory
+	}
+	previousWrites, previousBatches := g.meaningfulWrites, len(g.validBatches)
+	defer func() {
+		if g.meaningfulWrites > previousWrites || len(g.validBatches) > previousBatches {
+			g.lastProgressAt = time.Now()
+		}
+	}()
 	if len(result) > 0 {
 		unwrapped := unwrapToolResult(result[0])
 		if g.progress && progressWrite(name) && !isError && meaningfulWrite(unwrapped) {
@@ -441,7 +488,7 @@ func (g *workerFailureGuard) hasAlternatingCycleOrErrorLoopLocked() bool {
 
 func readOnlyProgressTool(name string) bool {
 	switch name {
-	case "Read", "Grep", "Glob", "LS", "TodoWrite", "Write", "Edit", "MultiEdit",
+	case "ask_operator", "Read", "Grep", "Glob", "LS", "TodoWrite", "Write", "Edit", "MultiEdit",
 		"Skill", "SearchExtraTools",
 		"list_facts", "node_detail", "list_assets", "get_worker_trace", "get_worker_output",
 		"traffic_search", "traffic_get", "traffic_blob",

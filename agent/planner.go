@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -209,6 +210,8 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 人删除了该目标：%s —— 该目标已移除，请据此重判剩余目标/方向（不必再为它派意图）。", ev.Detail))
 		case "goal_edited":
 			b.WriteString(fmt.Sprintf("\n- 人修改了目标，由「%s」变为「%s」—— 请据新目标调整探索方向（原方向若已不适用请停派）。", ev.OldGoal, ev.NewGoal))
+		case "patrol_alert":
+			fmt.Fprintf(&b, "\n- Worker 巡检异常：%s。请优先判断纠偏、停止或继续观察。", ev.Detail)
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "cancelled":
@@ -405,6 +408,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), plannerReadTool())
+	allowDirectProbe := os.Getenv("VESTRAIL_PLANNER_ALLOW_DIRECT_PROBE") == "1"
+	if allowDirectProbe {
+		base = append(base, actool.NewBash())
+	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := assembleTools(ctx, "planner", base, false)
 	keepCleanup := false
@@ -437,7 +444,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 		def = deferBuiltinTools(tools, def, deferNames...)
 	}
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(overview)
+	situational := renderTriggers(ts, triggers) + renderWorkerHealth(ctx) + renderGraphOverview(overview)
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。
@@ -448,7 +455,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir) + "\n规划器只能协调和核验证据，不得自行探测目标或调用命令。"
+	sysBody := plannerSystem(goal, p.workDir, taskDir) + "\n规划器只能协调和核验证据，不得自行探测目标或调用命令。开局无事实时直接派出 1–3 个并行侦察意图；每次巡检优先处理停滞和重复报错的意图。"
+	if allowDirectProbe {
+		sysBody += "\n当前显式启用了 Planner 直接探测调试开关，允许按任务需要使用 Bash/WebFetch；正常运行应关闭该开关。"
+	}
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
@@ -495,6 +505,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		settle = wrapupSettlementForTask("planner", nil, plan.ClampedByTask)
 	}
 	opts := agentcore.Options{
+		EnableWebFetch:         allowDirectProbe,
 		Provider:               p.prov,
 		SystemPrompt:           system,
 		DynamicBoundary:        boundary,

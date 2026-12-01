@@ -32,8 +32,11 @@ func loadConfigCipher() (cipher.AEAD, error) {
 }
 
 func (d *DB) sealConfigText(field, value string) (string, error) {
-	if d.configCipher == nil || value == "" {
+	if value == "" {
 		return value, nil
+	}
+	if d.configCipher == nil {
+		return "", fmt.Errorf("saving protected configuration requires %s", ConfigMasterKeyEnv)
 	}
 	nonce := make([]byte, d.configCipher.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
@@ -64,11 +67,13 @@ func (d *DB) openConfigText(field, value string) (string, error) {
 }
 
 func (d *DB) sealConfigJSON(field, value string) (string, error) {
-	if d.configCipher == nil {
-		return value, nil
-	}
 	if !json.Valid([]byte(value)) {
 		return "", errors.New("invalid JSON configuration")
+	}
+	// Empty containers contain no secrets and are needed for initial setup.
+	var object map[string]json.RawMessage
+	if json.Unmarshal([]byte(value), &object) == nil && len(object) == 0 {
+		return value, nil
 	}
 	sealed, err := d.sealConfigText(field, value)
 	if err != nil {
@@ -130,12 +135,12 @@ func (d *DB) migrateConfigSecrets(ctx context.Context, conn *sql.Conn, appVersio
 				var raw []byte
 				raw, err = d.openConfigJSON(field, []byte(value))
 				plain = string(raw)
-				if err == nil && plain == value && d.configCipher != nil {
+				if err == nil && plain == value {
 					sealed, err = d.sealConfigJSON(field, plain)
 				}
 			} else {
 				plain, err = d.openConfigText(field, value)
-				if err == nil && plain == value && d.configCipher != nil {
+				if err == nil && plain == value {
 					sealed, err = d.sealConfigText(field, plain)
 				}
 			}

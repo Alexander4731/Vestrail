@@ -166,9 +166,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requiredState string) (queu
 	if mode != "bootstrap" {
 		mode = "resume"
 	}
-	s.concMu.Lock()
-	defer s.concMu.Unlock()
-	// Delete installs its barrier under concMu as well. Re-resolve after acquiring
+	finishAdmission := s.admissionIO.begin()
+	defer finishAdmission()
+	// Delete installs its barrier under admissionIO as well. Re-resolve after acquiring
 	// the lock so a request that captured a task pointer before successful deletion
 	// cannot revive that stale handle after StopTask clears its Engine maps.
 	current, exists := s.m.Task(t.ID)
@@ -339,8 +339,8 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 }
 
 func (s *Server) reconcileConcurrency() {
-	s.concMu.Lock()
-	defer s.concMu.Unlock()
+	finishAdmission := s.admissionIO.begin()
+	defer finishAdmission()
 	enabled, limit := s.m.ConcurrencyLimit()
 
 	// A task whose provider chain becomes unavailable cannot do useful work and

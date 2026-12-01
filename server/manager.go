@@ -31,7 +31,8 @@ import (
 // sharing the process-wide asset store. ID is the PG task id as a string; ExpID
 // is the exploration the task owns.
 type Task struct {
-	activityMu   sync.Mutex
+	activityIO   ioSequence
+	operatorIO   ioSequence
 	ID           string `json:"id"`
 	ExpID        int64  `json:"exploration_id"`
 	Name         string `json:"name"` // 可选任务名称;空=未命名
@@ -78,7 +79,7 @@ type Task struct {
 	// fired planning rounds since the last one consumed them. Each entry carries a
 	// monotonic seq so peekTriggersWithCursor + ackTriggers implements 2PC without
 	// dropping triggers on failed planning rounds or mid-round arrivals.
-	trigMu          sync.Mutex
+	triggerIO       ioSequence
 	trigSeq         uint64
 	pendingTriggers []sequencedTrigger
 }
@@ -255,11 +256,11 @@ type Manager struct {
 	enrich                *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor           *intercept.Interceptor // user-configured tool-call interception rules
 
-	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
-	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
-	// their in-memory mirrors. lifecycleMu makes snapshots race-free, but without
-	// this outer write lock an older request could commit first and publish last.
-	taskStateMu sync.Mutex
+	companyIO ioSequence // serializes task/company-scope commits with live handle registration
+	// taskStateIO preserves commit order between PostgreSQL lifecycle writes and
+	// their in-memory mirrors without holding a state mutex across database I/O.
+	// lifecycleMu independently protects the short in-memory snapshot updates.
+	taskStateIO ioSequence
 	mu          sync.RWMutex
 	tasks       map[string]*Task
 	active      string
@@ -955,7 +956,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		Name:       pt.Name,
 		CategoryID: cloneInt64Ptr(pt.CategoryID), CategoryName: pt.CategoryName,
 		PinnedAt:    unixOrZero(pt.PinnedAt),
-		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, Queued: pt.Queued,
+		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, PauseReason: pt.PauseReason, Queued: pt.Queued,
 		QueuedAt: unixNanoOrZero(pt.QueuedAt), QueueMode: pt.QueueMode,
 		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
 		LLMProfileID:  pt.LLMProfileID,
@@ -975,8 +976,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 // UpdateTaskMetadata changes list-only task metadata without interrupting any
 // planner, main-agent, or worker call.
 func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task, error) {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil || id <= 0 {
 		return nil, nil
@@ -1014,8 +1015,8 @@ func (m *Manager) CreateTask(description, goal string, llmProfileID *int64, time
 
 func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.TaskCreateOptions) (*Task, error) {
 	if len(opts.CompanyIDs) > 0 {
-		m.companyMu.Lock()
-		defer m.companyMu.Unlock()
+		finishCompany := m.companyIO.begin()
+		defer finishCompany()
 	}
 	pt, err := m.pg.CreateTaskWithOptions(description, goal, opts)
 	if err != nil {
@@ -1030,10 +1031,10 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 }
 
 // RenameTaskCategory persists a category name and refreshes every live task DTO
-// that references it. taskStateMu keeps this ordered with task reassignment.
+// that references it. taskStateIO keeps this ordered with task reassignment.
 func (m *Manager) RenameTaskCategory(id int64, name string) (*pgdb.TaskCategory, error) {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	category, err := m.pg.RenameTaskCategory(id, name)
 	if err != nil {
 		return nil, err
@@ -1052,8 +1053,8 @@ func (m *Manager) RenameTaskCategory(id int64, name string) (*pgdb.TaskCategory,
 
 // DeleteTaskCategory moves all affected live tasks to the uncategorized bucket.
 func (m *Manager) DeleteTaskCategory(id int64) (bool, error) {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	deleted, err := m.pg.DeleteTaskCategory(id)
 	if err != nil || !deleted {
 		return deleted, err
@@ -1073,8 +1074,8 @@ func (m *Manager) DeleteTaskCategory(id int64) (bool, error) {
 
 // SetTaskCategory updates one live task without interrupting its runtime.
 func (m *Manager) SetTaskCategory(taskID string, categoryID *int64) (*pgdb.TaskCategory, error) {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil || id <= 0 {
 		return nil, pgdb.ErrTaskCategoryTaskNotFound
@@ -1099,12 +1100,12 @@ func (m *Manager) SetTaskCategory(taskID string, categoryID *int64) (*pgdb.TaskC
 }
 
 // SetTasksCategory applies one category change to several tasks at once. The
-// database write and the in-memory refresh share taskStateMu, so a concurrent
+// database write and the in-memory refresh share taskStateIO, so a concurrent
 // single-task update cannot interleave and leave a live DTO stale. The returned
 // set holds the ids that were actually moved; callers report the rest as gone.
 func (m *Manager) SetTasksCategory(taskIDs []string, categoryID *int64) (map[string]bool, *pgdb.TaskCategory, error) {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	numeric := make([]int64, 0, len(taskIDs))
 	for _, taskID := range taskIDs {
 		id, err := strconv.ParseInt(taskID, 10, 64)
@@ -1146,8 +1147,8 @@ func (m *Manager) SetTasksCategory(taskIDs []string, categoryID *int64) (map[str
 // commit its company scope immediately before registration and miss the
 // post-delete in-memory sweep.
 func (m *Manager) DeleteCompanyWithAssets(id int64, deleteAssets bool) (int64, error) {
-	m.companyMu.Lock()
-	defer m.companyMu.Unlock()
+	finishCompany := m.companyIO.begin()
+	defer finishCompany()
 	assetsDeleted, err := m.pg.Companies().DeleteCompanyWithAssets(id, deleteAssets)
 	if err != nil {
 		return 0, err
@@ -1242,22 +1243,23 @@ func (m *Manager) LoadExisting() []*Task {
 }
 
 // SetTaskPaused persists a task's paused state.
-func (m *Manager) SetTaskPaused(id string, paused bool) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+func (m *Manager) SetTaskPaused(id string, paused bool, reasons ...string) error {
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
 	}
-	if err := m.pg.SetPaused(n, paused); err != nil {
+	if err := m.pg.SetPaused(n, paused, reasons...); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Paused = paused
-			if !paused {
-				state.PauseReason = ""
+			state.PauseReason = ""
+			if paused && len(reasons) > 0 {
+				state.PauseReason = reasons[0]
 			}
 		})
 	}
@@ -1280,8 +1282,8 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 // A user restart reopens goal evaluation in the same transaction as admission.
 // Otherwise the planner can observe running + all goals met and finish immediately.
 func (m *Manager) applyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition, restart bool) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
@@ -1314,7 +1316,7 @@ func (m *Manager) applyTaskAdmission(id, expectedStatus, status string, queued b
 	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
 	        ELSE NULL
 	    END,
-	    paused=false,
+	    paused=false, pause_reason='',
 	    queued=$3,
 	    queued_at=CASE
 	        WHEN NOT $3 THEN NULL
@@ -1377,6 +1379,7 @@ func (m *Manager) applyTaskAdmission(id, expectedStatus, status string, queued b
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
 			state.Paused = false
+			state.PauseReason = ""
 			state.Queued = queued
 			state.QueueMode = committedMode
 			state.QueuedAt = 0
@@ -1406,15 +1409,15 @@ func (m *Manager) applyTaskAdmission(id, expectedStatus, status string, queued b
 // bootstrap task still performs goal decomposition, but the next enqueue receives
 // a new queued_at timestamp and therefore moves to the FIFO tail.
 func (m *Manager) ApplyTaskPause(id string) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
 	}
 	var mode string
 	err = m.pg.QueryRow(`UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL
+		SET paused=true, pause_reason='', queued=false, queued_at=NULL
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
 		  AND status NOT IN ('done','failed','timeout')
 		RETURNING COALESCE(queue_mode,'')`, n).Scan(&mode)
@@ -1439,8 +1442,8 @@ func (m *Manager) ApplyTaskPause(id string) error {
 
 // EnqueueTask persists the concurrency hold and syncs the in-memory handle.
 func (m *Manager) EnqueueTask(id, mode string) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
@@ -1480,8 +1483,8 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 // DequeueTask removes the concurrency hold. clearMode=false is used when a user
 // pauses a queued task so a later resume still knows whether bootstrap is needed.
 func (m *Manager) DequeueTask(id string, clearMode bool) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
@@ -1516,8 +1519,8 @@ func (m *Manager) TaskStatus(id string) string {
 // StampTaskFirstRun stamps first_run_at + deadline_at on the first real run (idempotent
 // in DB) and mirrors deadline_at on the live handle. Returns the deadline unix (0 = 不限).
 func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return 0, err
@@ -1553,8 +1556,8 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
 // won status on the live handle. won=false means another terminal already stuck.
 func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return false, err
@@ -1579,8 +1582,8 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 // SetTaskStatus persists a task's lifecycle status (e.g. "done") and reflects it
 // on the in-memory handle so the derived DTO status shows it without a reload.
 func (m *Manager) SetTaskStatus(id, status string) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
@@ -1984,8 +1987,8 @@ func (t *Task) Notify() {
 }
 
 func (t *Task) appendTrigger(ev agent.TriggerEvent) {
-	t.trigMu.Lock()
-	defer t.trigMu.Unlock()
+	finishTriggers := t.triggerIO.begin()
+	defer finishTriggers()
 	if t.Store != nil {
 		raw, err := json.Marshal(ev)
 		if err == nil {
@@ -2088,8 +2091,8 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 		t.ackTriggers(cursor)
 		return events
 	}
-	t.trigMu.Lock()
-	defer t.trigMu.Unlock()
+	finishTriggers := t.triggerIO.begin()
+	defer finishTriggers()
 	if len(t.pendingTriggers) == 0 {
 		return nil
 	}
@@ -2119,8 +2122,8 @@ func (t *Task) peekTriggersWithCursor() ([]agent.TriggerEvent, uint64) {
 }
 
 func (t *Task) readTriggerSnapshot() ([]agent.TriggerEvent, uint64, error) {
-	t.trigMu.Lock()
-	defer t.trigMu.Unlock()
+	finishTriggers := t.triggerIO.begin()
+	defer finishTriggers()
 	if t.Store != nil {
 		// Retry transient persistence failures before taking the durable snapshot.
 		for len(t.pendingTriggers) > 0 {
@@ -2176,8 +2179,8 @@ func (t *Task) ackTriggers(upToSeq uint64) {
 		}
 		return
 	}
-	t.trigMu.Lock()
-	defer t.trigMu.Unlock()
+	finishTriggers := t.triggerIO.begin()
+	defer finishTriggers()
 	if len(t.pendingTriggers) == 0 {
 		return
 	}

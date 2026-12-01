@@ -379,8 +379,8 @@ func (m *Manager) UpdateTaskBudgetOverrides(taskID string, rawPatch map[string]j
 	if err := patch.Validate(); err != nil {
 		return nil, err
 	}
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	finishTaskState := m.taskStateIO.begin()
+	defer finishTaskState()
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil || id <= 0 {
 		return nil, nil
@@ -642,6 +642,7 @@ func (e *Engine) OnGlobalBudgetUpdated() {
 	}
 	e.budgetConfigMu.Lock()
 	e.budgetConfigAt = time.Time{}
+	e.budgetConfigGeneration++
 	e.budgetConfigMu.Unlock()
 	for _, t := range e.m.List() {
 		e.OnTaskBudgetUpdated(t)

@@ -62,12 +62,12 @@ type Server struct {
 	revokedSessions map[[32]byte]time.Time
 	loginAttempts   map[string]loginAttempts
 
-	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
+	// admissionIO serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
-	concMu sync.Mutex
+	admissionIO ioSequence
 
-	settingsMu sync.Mutex // serializes settings commits and their runtime effects
+	settingsIO ioSequence // serializes settings commits and their runtime effects
 	skillMu    sync.Mutex
 	cfgMu      sync.Mutex
 	chatAgent  *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -84,8 +84,9 @@ type Server struct {
 	// immediately, so a page reload / proxy timeout can't abort a live run. This
 	// map serializes turns per task — one main-agent run at a time per task, so
 	// concurrent messages don't corrupt the shared exp<id>-main transcript.
-	chatMu   sync.Mutex
-	chatBusy map[string]bool
+	chatMu    sync.Mutex
+	chatBusy  map[string]bool
+	chatTurns map[string]*activeTurn
 	// chatCancel holds the cancel func for each in-flight conversation run (keyed by
 	// convBusyKey), so a manual stop can abort JUST that session's agent run. Set/
 	// cleared alongside chatBusy under chatMu. Aborting a run does NOT touch the P3
@@ -977,6 +978,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
+	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/steer", s.steerIntent)
+	mux.HandleFunc("GET /api/tasks/{id}/operator-requests", s.listOperatorRequests)
+	mux.HandleFunc("POST /api/tasks/{id}/operator-requests/{reqID}/resolve", s.resolveOperatorRequest)
 	mux.HandleFunc("GET /api/tasks/{id}/intents/{iid}/receipts", s.intentReceipts)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/rerun", s.rerunIntent)    // 重跑单条 blocked/exhausted/stopped 意图
 	mux.HandleFunc("POST /api/tasks/{id}/intents/rerun-blocked", s.rerunBlocked) // 批量重跑本任务全部 blocked 意图
@@ -3964,8 +3968,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		values[settingWebSearchProxy] = strings.TrimSpace(*req.WebSearchProxy)
 	}
 
-	s.settingsMu.Lock()
-	defer s.settingsMu.Unlock()
+	finishSettings := s.settingsIO.begin()
+	defer finishSettings()
 	if req.WebSearchProxy != nil {
 		_, _, brave, tavily, proxy := s.m.WebSearch()
 		if values[settingWebSearchProxy] != strings.TrimSpace(proxy) &&
@@ -4181,35 +4185,28 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Admission is serialized with deletion's chat cancellation. Mark every chat
-	// turn busy before its first activity/file write, including rule-mode turns.
-	// If deletion wins the race, the second barrier check rejects this request.
-	s.chatMu.Lock()
-	if s.engine.IsDeleting(t.ID) {
-		s.chatMu.Unlock()
-		writeErr(w, 409, "任务正在删除，无法发送新消息")
-		return
-	}
-	if s.chatBusy[t.ID] {
-		s.chatMu.Unlock()
-		writeErr(w, 409, "主 Agent 正在处理上一条消息，请稍候")
-		return
-	}
-	ctx, cancel := context.WithCancelCause(s.ctx)
-	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: req.Message})
-	s.chatBusy[t.ID] = true
-	s.chatCancel[t.ID] = cancel
-	s.chatMu.Unlock()
-
-	// The turn belongs to whichever main-agent segment the user is chatting in (any
-	// segment is interactive, like the top-level chat conversations). Stamp every
-	// mainagent row with it so this turn's transcript + activity land in that segment.
-	// Missing seg (older clients) falls back to the newest segment.
 	mainSeg := 0
 	if req.Seg != nil && *req.Seg >= 0 {
 		mainSeg = *req.Seg
 	} else {
 		mainSeg, _ = t.Store.CurrentMainSeg()
+	}
+	taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
+	agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
+	turn, input, fresh, err := s.admitChat(t.ID, mainSeg, agentMsg)
+	if err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
+	// A delete admitted immediately before the mailbox reservation must win.
+	if s.engine.IsDeleting(t.ID) {
+		input.err = fmt.Errorf("任务正在删除")
+		close(input.ready)
+		if fresh {
+			s.finishTaskChat(t.ID, turn.cancel)
+		}
+		writeErr(w, 409, input.err.Error())
+		return
 	}
 	segPtr := &mainSeg
 
@@ -4220,55 +4217,66 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	// renders attachment cards.
 	humanTurn := userActivityWithAttachments("mainagent", req.Message, req.Attachments)
 	humanTurn.MainSeg = segPtr
-	s.engine.emitActivity(t, humanTurn)
+	if !fresh {
+		markInterjection(&humanTurn, req.Message, req.Attachments)
+	}
+	recorded := s.engine.emitActivity(t, humanTurn)
+	if recorded.ID == 0 {
+		input.err = fmt.Errorf("消息保存失败")
+		close(input.ready)
+		if fresh {
+			s.finishTaskChat(t.ID, turn.cancel)
+		}
+		writeErr(w, 500, input.err.Error())
+		return
+	}
+	close(input.ready)
+	if !fresh {
+		writeJSON(w, 202, map[string]any{"mode": "steered", "status": "accepted", "queued": input.queued})
+		return
+	}
 	var ma *agent.MainAgent
 	if s.taskRuntimeAvailable(t, "mainagent") {
 		ma = s.agentsForTask(t).main
 	}
-	if ma != nil {
-		// Run the agent on a per-turn cancellable ctx (NOT r.Context()): the turn can
-		// take minutes (multi-tool loop), and binding it to the request lifecycle meant
-		// a page reload / proxy timeout cancelled it mid-run ("context canceled"). The
-		// steps + final answer stream back live via SSE (worker="mainagent"), so the
-		// handler returns immediately and the browser never needs to hold the request.
-		if !s.background(func() {
-			defer func() {
-				s.finishTaskChat(t.ID, cancel)
-			}()
-			// emit every step (thinking/tool_use/tool_result/text/result) so the main
-			// agent session shows its work live, like worker/planner. The final answer
-			// is the captured "result" step — no separate reply emit (would duplicate).
-			emit := func(rec db.Activity) {
-				rec.MainSeg = segPtr
-				s.engine.emitActivity(t, rec)
-			}
-			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-			resume := func() { s.reviveTask(t) } // set_goals 新增目标 → 把任务拉回 running
-			// 把上传附件的【绝对路径】清单拼进发给 agent 的消息,它据此用 Read/Bash 打开文件。
-			// taskDir = agent 的工作目录(CWD),与 chatUpload 落盘、ensureRunDir 一致。
-			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
-			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
-			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.lifecycleSnapshot().Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
-			if err != nil && ctx.Err() == nil {
-				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）", MainSeg: segPtr})
-			}
-		}) {
-			s.finishTaskChat(t.ID, cancel)
-			writeErr(w, 503, "服务正在关闭")
-			return
+	var ruleReply string
+	run := func(ctx context.Context, message string) error {
+		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: message})
+		if ma == nil {
+			reply := s.fallbackChat(t, message)
+			ruleReply = reply
+			s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", Summary: reply, MainSeg: segPtr})
+			return nil
 		}
-		writeJSON(w, 202, map[string]any{"status": "accepted", "mode": "llm"})
+		emit := func(rec db.Activity) { rec.MainSeg = segPtr; s.engine.emitActivity(t, rec) }
+		maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+		_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.lifecycleSnapshot().Goal, message, emit, t.Notify, func() { s.reviveTask(t) }, t.NotifyGoal, t.NotifyHint)
+		if err != nil && ctx.Err() == nil {
+			emit(db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）"})
+		}
+		return err
+	}
+	if ma == nil {
+		_ = s.runChatTurns(t.ID, turn, run)
+		writeJSON(w, 200, map[string]any{"reply": ruleReply, "mode": "rule"})
 		return
 	}
-	reply := s.fallbackChat(t, req.Message)
-	s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", Summary: reply, MainSeg: segPtr})
-	s.finishTaskChat(t.ID, cancel)
-	writeJSON(w, 200, map[string]any{"reply": reply, "mode": "rule"})
+	if !s.background(func() { _ = s.runChatTurns(t.ID, turn, run) }) {
+		s.finishTaskChat(t.ID, turn.cancel)
+		writeErr(w, 503, "服务正在关闭")
+		return
+	}
+	writeJSON(w, 202, map[string]any{"status": "accepted", "mode": "llm"})
 }
 
 func (s *Server) cancelTaskChat(taskID string, cause error) bool {
 	s.chatMu.Lock()
 	cancel := s.chatCancel[taskID]
+	if turn := s.chatTurns[taskID]; turn != nil {
+		turn.closing = true
+		turn.steerQ = nil
+		turn.nextQ = nil
+	}
 	if cancel != nil {
 		cancel(cause)
 	}
@@ -4281,6 +4289,7 @@ func (s *Server) finishTaskChat(taskID string, cancel context.CancelCauseFunc) {
 	s.chatMu.Lock()
 	delete(s.chatBusy, taskID)
 	delete(s.chatCancel, taskID)
+	delete(s.chatTurns, taskID)
 	s.chatMu.Unlock()
 }
 

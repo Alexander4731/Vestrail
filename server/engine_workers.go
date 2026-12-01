@@ -141,6 +141,7 @@ func (e *Engine) reconcileTaskWorkersLive(t *Task) {
 	if _, started := e.started.Load(t.ID); !started {
 		return
 	}
+	desired := max(1, e.resolveTaskBudgetConfig(t).Workers)
 	e.deleteMu.RLock()
 	if e.stopping || e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
@@ -153,7 +154,6 @@ func (e *Engine) reconcileTaskWorkersLive(t *Task) {
 		e.deleteMu.RUnlock()
 		return
 	}
-	desired := max(1, e.resolveTaskBudgetConfig(t).Workers)
 	pool := e.poolForTask(t.ID)
 	pool.mu.Lock()
 	active := pool.activeCountLocked()

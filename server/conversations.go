@@ -226,12 +226,7 @@ type conversationDeleteItem struct {
 
 func (s *Server) cancelConversation(id int64) {
 	busyKey := s.convBusyKey(id)
-	s.chatMu.Lock()
-	cancel := s.chatCancel[busyKey]
-	s.chatMu.Unlock()
-	if cancel != nil {
-		cancel(agent.AbortChatStoppedByUser)
-	}
+	s.cancelTaskChat(busyKey, agent.AbortChatStoppedByUser)
 }
 
 // pgDeleteConversationsBatch deletes up to 100 selected conversations in one
@@ -363,14 +358,10 @@ func (s *Server) pgStopConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	busyKey := s.convBusyKey(c.ID)
-	s.chatMu.Lock()
-	cancel := s.chatCancel[busyKey]
-	s.chatMu.Unlock()
-	if cancel == nil {
-		writeJSON(w, 200, map[string]any{"status": "idle"}) // nothing running
+	if !s.cancelTaskChat(busyKey, agent.AbortChatStoppedByUser) {
+		writeJSON(w, 200, map[string]any{"status": "idle"})
 		return
 	}
-	cancel(agent.AbortChatStoppedByUser)
 	writeJSON(w, 200, map[string]any{"status": "stopping"})
 }
 
@@ -409,14 +400,12 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	}
 
 	busyKey := s.convBusyKey(c.ID)
-	s.chatMu.Lock()
-	if s.chatBusy[busyKey] {
-		s.chatMu.Unlock()
-		writeErr(w, 409, "该会话正在处理上一条消息，请稍候")
+	baseDir := filepath.Join(s.m.dir, "sessions", busyKey)
+	turn, input, fresh, err := s.admitChat(busyKey, 0, composeAgentMessage(agentMessage, req.Attachments, baseDir))
+	if err != nil {
+		writeErr(w, 409, err.Error())
 		return
 	}
-	s.chatBusy[busyKey] = true
-	s.chatMu.Unlock()
 
 	// persist + float the human turn; auto-title the thread from the first message.
 	// Worker is the agent key (not "user") so the transcript stays a single lane
@@ -426,11 +415,20 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// so the transcript lazy-loads Detail to show the message untruncated).
 	ua := userActivityWithAttachments(c.AgentKey, msg, req.Attachments)
 	ua.Summary = firstLine(msg, 200)
+	if !fresh {
+		markInterjection(&ua, msg, req.Attachments)
+	}
 	if ua.Detail == "" {
 		ua.Detail = msg
 	}
 	if _, err := pg.AppendConvActivity(c.ID, ua); err != nil {
-		log.Printf("[conv %d] append user msg failed: %v", c.ID, err)
+		input.err = err
+		close(input.ready)
+		if fresh {
+			s.finishTaskChat(busyKey, turn.cancel)
+		}
+		writeErr(w, 500, "消息保存失败")
+		return
 	}
 	if c.Title == "" || c.Title == "新对话" {
 		title := firstLine(msg, 40)
@@ -445,9 +443,19 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// Read/Bash tools. baseDir = the agent's per-session CWD (<workDir>/sessions/
 	// conv-<id>/), matching chatUpload's landing dir and agent/chat.go's sessionWorkDir
 	// — busyKey == convBusyKey(c.ID) == "conv-<id>" == that session id.
-	baseDir := filepath.Join(s.m.dir, "sessions", busyKey)
-	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, msg)
-	writeJSON(w, 202, map[string]any{"status": "accepted"})
+	if fresh {
+		turn.userMessage = true
+	}
+	close(input.ready)
+	if fresh && !s.startConversationMailbox(c, busyKey, turn) {
+		writeErr(w, 503, "服务正在关闭")
+		return
+	}
+	mode := "steered"
+	if fresh {
+		mode = "llm"
+	}
+	writeJSON(w, 202, map[string]any{"status": "accepted", "mode": mode})
 }
 
 // runConversation runs ONE agent turn on a conversation in a background goroutine
@@ -455,50 +463,54 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 // conversation_activities. Shared by the chat HTTP handler and the P3 scheduler.
 // busyKey clears when the run ends (best-effort in-flight marker).
 func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMessage ...string) {
-	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
-	// Only the human-message handler supplies this field, before adding the
-	// attachment manifest. Scheduler/retest prompts must not be labelled as users.
-	if len(userMessage) == 1 {
-		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
+	turn, input, fresh, err := s.admitChat(busyKey, 0, msg)
+	if err != nil {
+		return
 	}
-	if !s.background(func() { s.runConversationTurn(ctx, cancel, c, msg, busyKey) }) {
-		cancel(agent.AbortShutdown)
-		s.chatMu.Lock()
-		delete(s.chatBusy, busyKey)
-		delete(s.chatCancel, busyKey)
-		s.chatMu.Unlock()
+	if fresh {
+		turn.userMessage = len(userMessage) == 1
+	}
+	close(input.ready)
+	if fresh {
+		s.startConversationMailbox(c, busyKey, turn)
 	}
 }
 
-// runConversationSync runs ONE agent turn on a conversation and BLOCKS until the
-// run ends (clearing busyKey). runConversation wraps it in a goroutine for the
-// fire-and-forget chat path; the P3 trigger queue calls it directly so it can wait
-// for completion before starting the next queued fire for the same agent.
+func (s *Server) startConversationMailbox(c *db.Conversation, key string, turn *activeTurn) bool {
+	if !s.background(func() { _ = s.runConversationMailbox(c, key, turn) }) {
+		s.finishTaskChat(key, turn.cancel)
+		return false
+	}
+	return true
+}
+
+func (s *Server) runConversationMailbox(c *db.Conversation, key string, turn *activeTurn) error {
+	return s.runChatTurns(key, turn, func(ctx context.Context, message string) error {
+		ctx = intercept.WithConvID(ctx, c.ID)
+		ctx, cancel := context.WithCancelCause(ctx)
+		defer cancel(agent.AbortChatTurnFinished)
+		return s.runConversationTurn(ctx, cancel, c, message, key)
+	})
+}
+
 func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) error {
-	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
-	return s.runConversationTurn(ctx, cancel, c, msg, busyKey)
-}
-
-// Register cancellation before returning 202, so an immediate stop/delete cannot
-// miss a background goroutine which has not started yet.
-func (s *Server) conversationRunContext(id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
-	// Per-run cancellable context so a manual stop (pgStopConversation) can abort
-	// just this session. Registered under chatMu so the stop handler can find it.
-	ctx, cancel := context.WithCancelCause(intercept.WithConvID(s.ctx, id))
-	s.chatMu.Lock()
-	s.chatCancel[busyKey] = cancel
-	s.chatMu.Unlock()
-	return ctx, cancel
+	turn, input, fresh, err := s.admitChat(busyKey, 0, msg)
+	if err != nil {
+		return err
+	}
+	close(input.ready)
+	if !fresh {
+		select {
+		case <-turn.done:
+			return turn.result
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		}
+	}
+	return s.runConversationMailbox(c, busyKey, turn)
 }
 
 func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) (runErr error) {
-	defer func() {
-		cancel(agent.AbortChatTurnFinished)
-		s.chatMu.Lock()
-		delete(s.chatBusy, busyKey)
-		delete(s.chatCancel, busyKey)
-		s.chatMu.Unlock()
-	}()
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
 	finishStatus, finishReason := "failed", "复测未能启动"

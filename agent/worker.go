@@ -413,10 +413,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.workerIntentID = intent.ID
-	tsx.SetOwnerNode(intent.ID)         // assets this worker discovers anchor to its intent → visible to the task
-	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
-	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
-	tsx.SetProxyAddr(w.proxyAddr)       // route diagnostic tools (auth_matrix_replay / http_diff_verify) via recording proxy
+	tsx.SetOwnerNode(intent.ID)                       // assets this worker discovers anchor to its intent → visible to the task
+	tsx.SetEnrich(enr)                                // async DNS/HTTP auto-completion for assets this worker writes
+	tsx.SetNotifyFinding(notifyFinding)               // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
+	tsx.SetProxyAddr(operatorProxy(ctx, w.proxyAddr)) // route diagnostic tools (auth_matrix_replay / http_diff_verify) via recording proxy
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -594,7 +594,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
 		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
 		EnableWebFetch: true,
-		WebFetchProxy:  w.proxyAddr,
+		WebFetchProxy:  operatorProxy(ctx, w.proxyAddr),
 		WebFetchCACert: w.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。

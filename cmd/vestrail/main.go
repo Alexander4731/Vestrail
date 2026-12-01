@@ -133,6 +133,10 @@ func run() int {
 	defer stop()
 	ctx, shutdown := shutdownContext(sigCtx)
 	defer shutdown(agent.AbortShutdown)
+	if err := prepareConfigMasterKey(*dataDir); err != nil {
+		log.Printf("初始化配置加密密钥失败: %v", err)
+		return 1
+	}
 
 	var retryUntil time.Time
 	if upState.Pending {

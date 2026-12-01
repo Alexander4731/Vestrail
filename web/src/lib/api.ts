@@ -3,6 +3,7 @@
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
+import type { OperatorRequest } from "@/components/operator-requests";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
@@ -308,7 +309,7 @@ export const api = {
       collection_ids: input.collectionIds ?? [],
       timeout_seconds: input.timeoutSeconds ?? 0,
       seed_first_intent: input.seedFirstIntent ?? false,
-      plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
+      plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 180 秒
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
       ...(input.budgetOverrides ? { budget_overrides: input.budgetOverrides } : {}),
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
@@ -393,6 +394,9 @@ export const api = {
       state: "paused" | "open" | "deleted" | "";
       deleted?: { intents: number; facts: number; findings: number; activities: number };
     }>(`/tasks/${taskId}/intents/${intentId}/control`, { action, reason: reason ?? "", mode: mode ?? "soft" }),
+  operatorRequests: (taskId: string, signal?: AbortSignal) => http<{ items: OperatorRequest[] }>(`/tasks/${taskId}/operator-requests`, { signal }),
+    resolveOperatorRequest: (taskId: string, requestId: number, values: Record<string, string>, dismiss = false) => post<{ request: OperatorRequest; resume_warning?: string; queued?: boolean }>(`/tasks/${taskId}/operator-requests/${requestId}/resolve`, { values, dismiss }),
+  steerWorker: (taskId: string, intentId: string, message: string) => post(`/tasks/${taskId}/intents/${intentId}/steer`, { message }),
   sendWorkerMessage: (taskId: string, intentId: string, message: string, requestId: string) =>
     post<{
       id: number;

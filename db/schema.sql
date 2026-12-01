@@ -529,7 +529,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     company_id     BIGINT REFERENCES companies(id) ON DELETE SET NULL,
     parent_ref     TEXT,
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
-    plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
+    plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 180,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
@@ -546,7 +546,9 @@ DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;
 CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 -- planner 心跳触发间隔(秒);补旧库。默认 300s(5min)。见 docs/planner-trigger-impl-plan.md
-ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 180;
+ALTER TABLE tasks ALTER COLUMN plan_heartbeat_seconds SET DEFAULT 180;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pause_reason TEXT NOT NULL DEFAULT '';
 -- 并发上限挂起态;补旧库。true=因并发上限排队、等待空位自动启动。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;
 -- 资产覆盖度功能开关;补旧库。true(默认)=计算/展示测试覆盖度、自动累积测试范围、
@@ -1490,3 +1492,5 @@ ALTER TABLE explorations ADD COLUMN IF NOT EXISTS planner_trigger_seq BIGINT NOT
 ALTER TABLE explorations ADD COLUMN IF NOT EXISTS planner_ack_seq BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE explorations ADD COLUMN IF NOT EXISTS planner_pending JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE explorations ADD COLUMN IF NOT EXISTS planner_input_versions JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+-- Structured operator request tables are applied by operator_requests.sql.

@@ -19,15 +19,48 @@ type globalBudgetSnapshot struct {
 }
 
 func (e *Engine) globalBudgetConfig() globalBudgetSnapshot {
-	defaults := globalBudgetSnapshot{workerSecs: 1200, plannerSecs: 1200, goalsTurns: defaultGoalsMaxTurns, goalsSecs: 1200, workers: defaultWorkers, ignoreIntent: true}
+	defaults := globalBudgetSnapshot{plannerTurns: 8, workerSecs: 1200, plannerSecs: 1200, goalsTurns: defaultGoalsMaxTurns, goalsSecs: 1200, workers: defaultWorkers, ignoreIntent: true}
 	if e == nil || e.m == nil {
 		return defaults
 	}
 	e.budgetConfigMu.Lock()
-	defer e.budgetConfigMu.Unlock()
 	if !e.budgetConfigAt.IsZero() && time.Since(e.budgetConfigAt) < time.Second {
-		return e.budgetConfig
+		cached := e.budgetConfig
+		e.budgetConfigMu.Unlock()
+		return cached
 	}
+	e.budgetConfigMu.Unlock()
+	finish := e.budgetConfigIO.begin()
+	defer finish()
+	for {
+		e.budgetConfigMu.Lock()
+		if !e.budgetConfigAt.IsZero() && time.Since(e.budgetConfigAt) < time.Second {
+			cached := e.budgetConfig
+			e.budgetConfigMu.Unlock()
+			return cached
+		}
+		generation := e.budgetConfigGeneration
+		e.budgetConfigMu.Unlock()
+		out := e.readGlobalBudgetConfig(defaults)
+		e.budgetConfigMu.Lock()
+		// A concurrent settings write invalidates the in-flight read. Reload before
+		// publishing it so old limits cannot overwrite a newer configuration.
+		if generation != e.budgetConfigGeneration {
+			e.budgetConfigMu.Unlock()
+			continue
+		}
+		if out.err != nil && !e.budgetConfigAt.IsZero() {
+			previous := e.budgetConfig
+			previous.err = out.err
+			out = previous
+		}
+		e.budgetConfig, e.budgetConfigAt = out, time.Now()
+		e.budgetConfigMu.Unlock()
+		return out
+	}
+}
+
+func (e *Engine) readGlobalBudgetConfig(defaults globalBudgetSnapshot) globalBudgetSnapshot {
 	out := defaults
 	if e.m.pg != nil {
 		for _, key := range []string{"worker", "planner", "goals"} {
@@ -76,11 +109,5 @@ func (e *Engine) globalBudgetConfig() globalBudgetSnapshot {
 			}
 		}
 	}
-	if out.err != nil && !e.budgetConfigAt.IsZero() {
-		previous := e.budgetConfig
-		previous.err = out.err
-		out = previous // retain known limits during a read failure; admission stops
-	}
-	e.budgetConfig, e.budgetConfigAt = out, time.Now()
 	return out
 }

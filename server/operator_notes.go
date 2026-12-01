@@ -34,16 +34,19 @@ func (s *Server) saveOperatorNote(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请输入 1–4000 字的留言并指定有效会话")
 		return
 	}
-	s.concMu.Lock()
-	defer s.concMu.Unlock()
-	t.activityMu.Lock()
-	defer t.activityMu.Unlock()
-	if s.engine.IsDeleting(t.ID) {
+	if !s.engine.beginTaskOperation(t.ID) {
 		writeErr(w, 409, "任务正在归档或删除")
 		return
 	}
+	defer s.engine.decInflight(t.ID)
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
+	finish, err := t.activityIO.enter(ctx)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	defer finish()
 	note, created, err := t.Store.SaveOperatorNote(ctx, req.Segment, req.RequestID, req.Text)
 	if err != nil {
 		if errors.Is(err, db.ErrOperatorNoteSession) || errors.Is(err, db.ErrOperatorNoteConflict) {

@@ -8,6 +8,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { OperatorRequests } from "@/components/operator-requests";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskBudgetControl } from "@/components/task-budget-control";
 import { TaskEditButton } from "@/components/task-edit-button";
@@ -520,6 +521,7 @@ function TaskDetailInner() {
 
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
+ <OperatorRequests key={id} taskId={id} />
         <TabsContent value="sessions" className="mt-0">
           {readError && (
             <div role="status" className="text-muted-foreground flex items-center gap-2 text-sm">

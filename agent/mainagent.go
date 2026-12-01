@@ -208,7 +208,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	}
 	enableNoa(&opts, m.noaEnabledFn, m.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
-	opts.Hooks = guard.WithToolReview(opts.Hooks, opts.Tools)
+	opts.Hooks = chatHooks(ctx, guard.WithToolReview(opts.Hooks, opts.Tools))
 	s := newAgentSession(opts)
 	defer s.Close()
 	// reload the prior conversation from the transcript so the agent has context

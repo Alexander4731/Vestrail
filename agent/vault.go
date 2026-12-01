@@ -20,6 +20,7 @@ import (
 // CredentialSession represents one recorded task-scoped authenticated identity/session
 // for cross-role authorization verification (e.g., anonymous vs userA vs userB vs admin).
 type CredentialSession struct {
+	Host      string            `json:"host,omitempty"`
 	Role      string            `json:"role"`
 	Label     string            `json:"label,omitempty"`
 	Headers   map[string]string `json:"headers,omitempty"`
@@ -102,6 +103,23 @@ func saveVaultEntry(path string, entry CredentialSession) ([]CredentialSession, 
 		return nil, err
 	}
 	entry.Role = strings.TrimSpace(entry.Role)
+	if strings.HasPrefix(entry.Role, "operator_host_") && strings.HasPrefix(entry.Source, "operator:") {
+		// Upgrade old request-per-role entries in place, including already-full
+		// vaults. Never remove explicit roles or sessions for another host/task.
+		prefix, _, ok := strings.Cut(entry.Source[len("operator:"):], ":")
+		if ok {
+			kept := items[:0]
+			for _, item := range items {
+				request, sameTask := strings.CutPrefix(item.Source, "operator:"+prefix+":")
+				operatorRole := item.Role == entry.Role || item.Role == "operator_"+request
+				if sameTask && operatorRole && strings.EqualFold(item.Host, entry.Host) {
+					continue
+				}
+				kept = append(kept, item)
+			}
+			items = kept
+		}
+	}
 	entry.UpdatedAt = time.Now().Format(time.RFC3339)
 	replaced := false
 	for i := range items {
@@ -309,6 +327,9 @@ func (t *ToolSet) authMatrixReplayTool(proxyAddrFn func() string) actool.CoreToo
 					req.Header.Set("Content-Type", in.ContentType)
 				}
 				if cred, ok := byRole[strings.ToLower(strings.TrimSpace(role))]; ok {
+					if cred.Host != "" && !strings.EqualFold(cred.Host, req.URL.Hostname()) {
+						return 0, nil, nil, fmt.Errorf("角色 %q 的凭据不适用于此主机", role)
+					}
 					if cred.ExpiresAt != "" {
 						expires, err := time.Parse(time.RFC3339, cred.ExpiresAt)
 						if err != nil || !time.Now().Before(expires) {

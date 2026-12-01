@@ -7,7 +7,10 @@ package notify
 // 为什么冗余存漏洞字段而不在渲染时回查：漏洞事后会被改名、改级别、改状态，
 // 而推送内容应当反映**事发当时**的结论——回查会得到「事后被改成 low」的
 // 危险误导。另外 fan-out 与渲染因此不必 JOIN findings/tasks/assets 三张表。
+const EventOperatorInputRequired = "operator_input_required"
+
 type Snapshot struct {
+	RequestID int64 `json:"request_id,omitempty"`
 	// 事件类型：finding_created / finding_status_changed
 	Kind      string  `json:"kind"`
 	FindingID int64   `json:"finding_id"`
@@ -24,6 +27,9 @@ type Snapshot struct {
 
 // Item 是一条待推送的漏洞，供渠道渲染。
 type Item struct {
+	Kind      string
+	TaskID    int64
+	RequestID int64
 	FindingID int64
 	Name      string
 	VulnClass string

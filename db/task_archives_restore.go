@@ -111,6 +111,9 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 			return err
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM operator_requests WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
@@ -155,7 +158,7 @@ AND NOT EXISTS (
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE tasks SET
- name='',category_id=NULL,description='',goal='',paused=true,queued=false,queued_at=NULL,queue_mode='',
+ name='',category_id=NULL,description='',goal='',paused=true,pause_reason='',queued=false,queued_at=NULL,queue_mode='',
  llm_profile_id=NULL,active_llm_profile_id=NULL,llm_chain_revision=llm_chain_revision+1,
  company_id=NULL,parent_ref=NULL,timeout_seconds=0,coverage_enabled=true,budget_overrides='{}'::jsonb,pinned_at=NULL,
  first_run_at=NULL,deadline_at=NULL,archived_at=now(),deleted_at=now()
@@ -310,7 +313,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	}
 	// Insert graph rows in foreign-key order. The archived stub has no graph rows,
 	// so an ID conflict signals external corruption and must stop the restore.
-	for _, table := range []string{"exploration_nodes", "intent_run_receipts", "goal_assessments", "coverage_plans", "coverage_checks", "coverage_attempts", "exploration_edges", "exploration_anchors", "task_constraints", "activity"} {
+	for _, table := range []string{"exploration_nodes", "intent_run_receipts", "goal_assessments", "coverage_plans", "coverage_checks", "coverage_attempts", "exploration_edges", "exploration_anchors", "task_constraints", "activity", "operator_requests", "operator_request_intents", "operator_request_vault"} {
 		if err := insertTable(table); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -390,7 +393,7 @@ BEGIN
             'execution_recovery_decisions','exploration_nodes','explorations',
             'finding_retests','finding_traffic_bindings','finding_verification_attempts',
             'findings','goal_assessments','intent_run_receipts','intercept_pending',
-            'llm_records','llm_usage','skill_usage','task_constraints','task_scope','tasks',
+            'operator_requests','llm_records','llm_usage','skill_usage','task_constraints','task_scope','tasks',
             'tool_execution_events','tool_usage','traffic_evidence_snapshots'
         ]) AS ids(name)
         UNION ALL SELECT 'side_question_requests', 'ordinal'
@@ -435,7 +438,7 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
 	}
 	_, err = tx.Exec(`UPDATE tasks current SET
  name=archived.name,category_id=archived.category_id,description=archived.description,goal=archived.goal,
- status=archived.status,paused=archived.paused,queued=false,queued_at=NULL,queue_mode='',
+ status=archived.status,paused=archived.paused,pause_reason=COALESCE(archived.pause_reason,''),queued=false,queued_at=NULL,queue_mode='',
  llm_profile_id=archived.llm_profile_id,active_llm_profile_id=archived.active_llm_profile_id,
  llm_chain_revision=archived.llm_chain_revision,company_id=archived.company_id,parent_ref=archived.parent_ref,
  timeout_seconds=archived.timeout_seconds,plan_heartbeat_seconds=archived.plan_heartbeat_seconds,
@@ -592,7 +595,7 @@ func insertArchiveRowBatch(tx *sql.Tx, table string, raw json.RawMessage) error 
 			return err
 		}
 	}
-	allowed := map[string]bool{
+	allowed := map[string]bool{"operator_requests": true, "operator_request_intents": true, "operator_request_vault": true,
 		"coverage_plans": true, "coverage_checks": true, "coverage_attempts": true,
 		"finding_retests":               true,
 		"finding_verification_attempts": true,

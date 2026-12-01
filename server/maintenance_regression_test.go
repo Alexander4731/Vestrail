@@ -25,7 +25,7 @@ import (
 func TestWorkspaceHidesRuntimeState(t *testing.T) {
 	data := t.TempDir()
 	s := &Server{m: &Manager{dir: data}}
-	for _, dir := range []string{"postgres", ".delete-staging", "logs", "noa"} {
+	for _, dir := range []string{"postgres", ".delete-staging", "logs", "noa", ".private"} {
 		if err := os.MkdirAll(filepath.Join(data, dir), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -41,18 +41,26 @@ func TestWorkspaceHidesRuntimeState(t *testing.T) {
 	if root.Code != 200 || !strings.Contains(root.Body.String(), `"entries":[]`) {
 		t.Fatalf("root listing: %d %s", root.Code, root.Body.String())
 	}
-	for _, path := range []string{"postgres/state", ".delete-staging/state", "logs/state", "noa/state", "postgres-admin.dpapi"} {
+	for _, path := range []string{"postgres/state", ".delete-staging/state", "logs/state", "noa/state", ".private/state", "postgres-admin.dpapi"} {
+		wantStatus := http.StatusForbidden
+		if strings.HasPrefix(path, ".private/") {
+			// Private paths are rejected by path resolution before managed-file checks.
+			wantStatus = http.StatusBadRequest
+		}
 		for method, handler := range map[string]http.HandlerFunc{"read": s.wsRead, "download": s.wsDownload, "delete": s.wsDelete} {
 			response := httptest.NewRecorder()
 			handler(response, httptest.NewRequest("GET", "/?path="+url.QueryEscape(path), nil))
-			if response.Code != http.StatusForbidden {
+			if response.Code != wantStatus {
 				t.Fatalf("%s %s returned %d", method, path, response.Code)
 			}
 		}
 		write := httptest.NewRecorder()
 		s.wsWrite(write, httptest.NewRequest("POST", "/", strings.NewReader(fmt.Sprintf(`{"path":%q,"content":"x"}`, path))))
-		if write.Code != http.StatusForbidden {
+		if write.Code != wantStatus {
 			t.Fatalf("write of %s: %d", path, write.Code)
+		}
+		if data, err := os.ReadFile(filepath.Join(data, filepath.FromSlash(path))); err != nil || string(data) != "internal" {
+			t.Fatalf("protected file %s changed: %q, %v", path, data, err)
 		}
 	}
 	var body bytes.Buffer
