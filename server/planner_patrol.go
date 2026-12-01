@@ -28,15 +28,12 @@ type WorkerHealth struct {
 
 func (g *workerFailureGuard) HealthSnapshot() WorkerHealth {
 	g.mu.Lock()
-	budget := g.maxProbeToolsFn
-	snapshot := WorkerHealth{ToolCalls: g.probeToolCount, ToolBudget: g.maxProbeTools,
+	// Patrol is memory-only; tool admission refreshes the observed budget.
+	snapshot := WorkerHealth{ToolCalls: g.probeToolCount, ToolBudget: g.healthToolBudget,
 		MeaningfulWrites: g.meaningfulWrites, EvidenceBatches: len(g.validBatches),
 		StagnantTurns: g.stagnantTurns, ConsecutiveErrs: g.consecutiveErrs,
 		LastErrorClass: g.lastErrorClass, LastProgressAt: g.lastProgressAt}
 	g.mu.Unlock()
-	if budget != nil {
-		snapshot.ToolBudget, _ = budget()
-	}
 	return snapshot
 }
 

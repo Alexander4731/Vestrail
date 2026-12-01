@@ -684,25 +684,32 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 func (e *Engine) drainWorkSteer(intentID int64, closing bool) (string, bool) {
 	e.workMu.Lock()
 	run := e.work[intentID]
-	if run == nil || run.settling {
-		e.workMu.Unlock()
-		return "", false
-	}
-	inputs := run.steering
-	run.steering = nil
-	if closing && len(inputs) == 0 {
-		run.closing = true
-	}
-	e.workMu.Unlock()
-	var messages []string
-	for _, input := range inputs {
-		<-input.ready
-		if input.err == nil {
-			messages = append(messages, input.message)
+	for {
+		if run == nil || e.work[intentID] != run || run.settling {
+			e.workMu.Unlock()
+			return "", false
 		}
+		inputs := run.steering
+		run.steering = nil
+		if closing && len(inputs) == 0 {
+			run.closing = true
+		}
+		e.workMu.Unlock()
+		var messages []string
+		for _, input := range inputs {
+			<-input.ready
+			if input.err == nil {
+				messages = append(messages, input.message)
+			}
+		}
+		message := strings.Join(messages, "\n\n")
+		if message != "" || !closing || len(inputs) == 0 {
+			return message, message != ""
+		}
+		// Failed writes cannot continue the worker. Recheck the mailbox and close
+		// it atomically, or deliver an input admitted while persistence completed.
+		e.workMu.Lock()
 	}
-	message := strings.Join(messages, "\n\n")
-	return message, message != ""
 }
 
 // steerHooks wraps the guard's hook runner so the planner can steer a running work:

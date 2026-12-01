@@ -54,6 +54,7 @@ type workerFailureGuard struct {
 	// Per-intent tool budget (F17): 0 = unlimited. Write-back tools are never counted or blocked.
 	maxProbeTools    int
 	maxProbeToolsFn  func() (int, string)
+	healthToolBudget int
 	probeToolCount   int
 	totalToolCalls   int
 	meaningfulWrites int
@@ -70,11 +71,12 @@ func newWorkerFailureGuard(cancel context.CancelCauseFunc) *workerFailureGuard {
 
 func newWorkerFailureGuardWithBudget(cancel context.CancelCauseFunc, maxProbeTools int) *workerFailureGuard {
 	return &workerFailureGuard{
-		entries:       map[[32]byte]failedToolAttempt{},
-		coverage:      kernel.NewCoverageTracker(""),
-		cancel:        cancel,
-		progress:      agent.OptimizationEnabled("VESTRAIL_OPT_PROGRESS_GUARD"),
-		maxProbeTools: max(0, maxProbeTools),
+		entries:          map[[32]byte]failedToolAttempt{},
+		coverage:         kernel.NewCoverageTracker(""),
+		cancel:           cancel,
+		progress:         agent.OptimizationEnabled("VESTRAIL_OPT_PROGRESS_GUARD"),
+		maxProbeTools:    max(0, maxProbeTools),
+		healthToolBudget: max(0, maxProbeTools),
 	}
 }
 
@@ -125,13 +127,22 @@ func (g *workerFailureGuard) setMaxProbeToolsResolver(fn func() (int, string)) {
 	g.mu.Unlock()
 }
 
-func (g *workerFailureGuard) effectiveMaxProbeToolsLocked() (int, string) {
-	if g.maxProbeToolsFn != nil {
-		limit, src := g.maxProbeToolsFn()
+func (g *workerFailureGuard) effectiveMaxProbeTools(name string) (int, string) {
+	// Exempt tools must remain available even while configuration I/O is slow.
+	if progressWrite(name) || readOnlyProgressTool(name) {
+		return 0, ""
+	}
+	g.mu.Lock()
+	resolver, fallback := g.maxProbeToolsFn, g.maxProbeTools
+	g.mu.Unlock()
+	// The resolver may refresh configuration from PostgreSQL. State readers and
+	// tool-result callbacks must not wait for that I/O while holding g.mu.
+	if resolver != nil {
+		limit, src := resolver()
 		return max(0, limit), src
 	}
-	if g.maxProbeTools > 0 {
-		return g.maxProbeTools, "intent"
+	if fallback > 0 {
+		return fallback, "intent"
 	}
 	return 0, ""
 }
@@ -207,13 +218,15 @@ func toolAttemptKey(name string, input []byte) [32]byte {
 	return key
 }
 
-func (g *workerFailureGuard) checkBeforeLocked(name string, input []byte, reserve bool) (bool, string, func()) {
+func (g *workerFailureGuard) checkBeforeLocked(name string, input []byte, reserve bool, limit int, src string) (bool, string, func()) {
 	// Write-back tools are always permitted so conclusions and checkpoints are never lost.
 	if progressWrite(name) {
 		return false, "", nil
 	}
 	// Intent estimates may receive one extension; operator-specified caps are hard.
-	limit, src := g.effectiveMaxProbeToolsLocked()
+	if !readOnlyProgressTool(name) {
+		g.healthToolBudget = limit
+	}
 	if !readOnlyProgressTool(name) && limit > 0 {
 		effectiveCap := limit
 		if src == "intent" && g.leaseExtended {
@@ -271,8 +284,9 @@ func (g *workerFailureGuard) checkBeforeLocked(name string, input []byte, reserv
 // so concurrent tool calls in the same turn cannot race past maxProbeTools. If a
 // downstream hook blocks the call, the caller invokes rollback() to return the slot.
 func (g *workerFailureGuard) reserveBefore(name string, input []byte) (bool, string, func()) {
+	limit, source := g.effectiveMaxProbeTools(name)
 	g.mu.Lock()
-	blocked, reason, rollback := g.checkBeforeLocked(name, input, true)
+	blocked, reason, rollback := g.checkBeforeLocked(name, input, true, limit, source)
 	hitToolBudget := blocked && g.hitBudgetLimit > 0 && strings.HasPrefix(reason, "【工具预算已达上限】")
 	stopNoProgress := blocked && strings.HasPrefix(reason, "【无进展收尾】") && g.settleGrace >= 3
 	stopRepeatFail := false
@@ -293,8 +307,9 @@ func (g *workerFailureGuard) reserveBefore(name string, input []byte) (bool, str
 }
 
 func (g *workerFailureGuard) before(name string, input []byte) (bool, string) {
+	limit, source := g.effectiveMaxProbeTools(name)
 	g.mu.Lock()
-	blocked, reason, _ := g.checkBeforeLocked(name, input, false)
+	blocked, reason, _ := g.checkBeforeLocked(name, input, false, limit, source)
 	hitToolBudget := blocked && g.hitBudgetLimit > 0 && strings.HasPrefix(reason, "【工具预算已达上限】")
 	stopNoProgress := blocked && strings.HasPrefix(reason, "【无进展收尾】") && g.settleGrace >= 3
 	stopRepeatFail := false
