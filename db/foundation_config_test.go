@@ -42,6 +42,61 @@ func TestConfigurationEnumNormalization(t *testing.T) {
 	}
 }
 
+func TestNormalizeLLMBaseURL(t *testing.T) {
+	for _, tc := range []struct{ format, endpoint, base string }{
+		{"openai", " https://provider.example/v1/chat/completions/ ", "https://provider.example/v1"},
+		{"openai-responses", "https://provider.example/v1/responses", "https://provider.example/v1"},
+		{"anthropic", "https://provider.example/anthropic/v1/messages", "https://provider.example/anthropic"},
+		{"openai", "https://provider.example/v1/responses", "https://provider.example/v1/responses"},
+		{"anthropic", "", ""},
+	} {
+		if got := NormalizeLLMBaseURL(tc.format, tc.endpoint); got != tc.base {
+			t.Errorf("%s %q: got %q, want %q", tc.format, tc.endpoint, got, tc.base)
+		}
+	}
+}
+
+func TestSaveProfileKeepsAPIKeyOnlyForEquivalentRoute(t *testing.T) {
+	d, _, _ := testSetup(t)
+	defer d.Close()
+
+	profile := LLMProfile{
+		Name: "credential-route-fixture", Format: "openai", Model: "fixture",
+		BaseURL: "https://provider.example/v1/chat/completions/",
+		Proxy:   "http://proxy.example:8080", APIKey: "fixture-key",
+	}
+	id, err := d.SaveProfile(&profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec("DELETE FROM llm_profiles WHERE id=$1", id)
+
+	profile.ID, profile.APIKey = id, ""
+	profile.BaseURL = "https://provider.example/v1"
+	profile.Proxy = " http://proxy.example:8080 "
+	if _, err := d.SaveProfile(&profile); err != nil {
+		t.Fatalf("equivalent URL and proxy should preserve the key: %v", err)
+	}
+	for _, change := range []func(*LLMProfile){
+		func(p *LLMProfile) { p.BaseURL = "https://provider.example/other" },
+		func(p *LLMProfile) { p.Proxy = "http://other-proxy.example:8080" },
+		func(p *LLMProfile) { p.Format = "openai-responses" },
+	} {
+		changed := profile
+		change(&changed)
+		if _, err := d.SaveProfile(&changed); !errors.Is(err, ErrLLMCredentialTargetChanged) {
+			t.Fatalf("changed route should require a new key: %v", err)
+		}
+	}
+	saved, err := d.ProfileByID(id)
+	if err != nil || saved == nil {
+		t.Fatalf("failed to reload saved profile: %v", err)
+	}
+	if saved.APIKey != "fixture-key" || saved.Format != profile.Format || saved.BaseURL != profile.BaseURL || saved.Proxy != profile.Proxy {
+		t.Fatal("saved credentials or route changed after a rejected update")
+	}
+}
+
 func TestNotificationRouteMigration(t *testing.T) {
 	d, _, _ := testSetup(t)
 	defer d.Close()

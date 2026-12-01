@@ -328,18 +328,35 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$
 		return id, err
 	}
 	if p.APIKey == "" {
-		result, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,client_compat=$23,omit_thought_signatures=$24,models=$25 WHERE id=$26
-AND (COALESCE(api_key, '') = '' OR (format=$2 AND COALESCE(base_url, '')=$3 AND COALESCE(proxy, '')=$4))`,
+		tx, err := d.Begin()
+		if err != nil {
+			return 0, err
+		}
+		defer tx.Rollback()
+
+		var savedFormat, savedBaseURL, savedProxy string
+		var hasSavedKey bool
+		err = tx.QueryRow(`SELECT format,COALESCE(base_url,''),COALESCE(proxy,''),COALESCE(api_key,'')<>''
+FROM llm_profiles WHERE id=$1 FOR UPDATE`, p.ID).Scan(&savedFormat, &savedBaseURL, &savedProxy, &hasSavedKey)
+		if errors.Is(err, sql.ErrNoRows) {
+			return p.ID, ErrLLMCredentialTargetChanged
+		}
+		if err != nil {
+			return 0, err
+		}
+		if hasSavedKey && (savedFormat != p.Format ||
+			NormalizeLLMBaseURL(savedFormat, savedBaseURL) != NormalizeLLMBaseURL(p.Format, p.BaseURL) ||
+			strings.TrimSpace(savedProxy) != strings.TrimSpace(p.Proxy)) {
+			return p.ID, ErrLLMCredentialTargetChanged
+		}
+
+		_, err = tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,client_compat=$23,omit_thought_signatures=$24,models=$25 WHERE id=$26`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ClientCompat, p.OmitThoughtSignatures, modelsJSON, p.ID)
 		if err != nil {
 			return 0, err
 		}
-		updated, err := result.RowsAffected()
-		if err == nil && updated == 0 {
-			err = ErrLLMCredentialTargetChanged
-		}
-		return p.ID, err
+		return p.ID, tx.Commit()
 	}
 	_, err = d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,client_compat=$25,omit_thought_signatures=$26,models=$27 WHERE id=$28`,
 		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, storedAPIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,

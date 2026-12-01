@@ -26,6 +26,22 @@ func normalizeEnum(field, value string, allowed ...string) (string, error) {
 func NormalizeLLMFormat(value string) (string, error) {
 	return normalizeEnum("format", value, "openai", "anthropic", "openai-responses")
 }
+
+// NormalizeLLMBaseURL accepts both a provider base URL and its full API endpoint.
+func NormalizeLLMBaseURL(format, value string) string {
+	var endpoint string
+	switch format {
+	case "openai":
+		endpoint = "/chat/completions"
+	case "openai-responses":
+		endpoint = "/responses"
+	default:
+		endpoint = "/v1/messages"
+	}
+	base := strings.TrimRight(strings.TrimSpace(value), "/")
+	return strings.TrimRight(strings.TrimSuffix(base, endpoint), "/")
+}
+
 func NormalizeMCPTransport(value string) (string, error) {
 	return normalizeEnum("transport", value, "stdio", "http", "sse")
 }
