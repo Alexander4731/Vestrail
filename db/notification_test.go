@@ -20,6 +20,13 @@ func notifyTestDB(t *testing.T) *DB {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { d.Close() })
+	// Fan-out consumes the global pending queue. Earlier integration tests can
+	// leave task events behind, including across ordinary/race test processes.
+	// Isolate this fixture before creating its channels and events, as the
+	// server notification fixture already does.
+	if _, err := d.Exec(`UPDATE notification_events SET fanned_out=true WHERE NOT fanned_out`); err != nil {
+		t.Fatal(err)
+	}
 	return d
 }
 
