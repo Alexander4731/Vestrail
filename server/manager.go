@@ -818,6 +818,24 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 }
 
 func (m *Manager) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), enrich.ShutdownTimeout)
+	defer cancel()
+	if err := m.closeContext(ctx); err != nil {
+		log.Printf("[manager] shutdown: %v", err)
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) closeContext(ctx context.Context) error {
+	// An enrichment request's proxy callback takes m.mu.RLock. Never hold m.mu
+	// while waiting for that request to stop, or shutdown can deadlock.
+	m.mu.RLock()
+	enrichment := m.enrich
+	m.mu.RUnlock()
+	if err := enrichment.CloseContext(ctx); err != nil {
+		return err // the unfinished worker may still need traffic and PostgreSQL
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {

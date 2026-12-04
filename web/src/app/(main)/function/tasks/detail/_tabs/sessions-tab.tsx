@@ -97,7 +97,6 @@ function fmtBytes(n: number): string {
 //     so refresh / tab-switch / sleep / reconnect never drop the newest records.
 
 const PAGE = 200; // history page size
-const SYSTEM_SCAN_PAGE = 500; // generic activity pages scanned to recover sparse system audit events
 const MAX_KEEP = 4000; // per-session in-memory cap; older pages re-fetched on scroll-up
 const STREAM_WINDOW_MS = 5000; // "live" = activity seen within this window
 const MAX_WORKER_MESSAGE_CHARS = 4000;
@@ -288,9 +287,7 @@ const PLANNER_SESSION: Session = {
   last_activity: "",
 };
 
-// LLM provider switches are task-level audit events rather than agent output. The
-// history endpoint has no "system" filter, so this fixed session is populated by
-// scanning the generic incremental activity endpoint and then tailed by task SSE.
+// System audit is paged by the fixed history selector and tailed by task SSE.
 const SYSTEM_ID = "s-system";
 const SYSTEM_SESSION: Session = {
   id: SYSTEM_ID,
@@ -685,58 +682,18 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
     (key: string) => {
       if (MOCK) return; // MOCK preloads everything up front
       if (loadingKeysRef.current.has(key)) return; // already in flight (e.g. main on mount)
-      loadingKeysRef.current.add(key);
+      const loadingKeys = loadingKeysRef.current;
+      const requests = reqTokenRef.current;
+      loadingKeys.add(key);
       const token = (reqTokenRef.current[key] ?? 0) + 1;
       reqTokenRef.current[key] = token;
       patchStore(key, (s) => ({ ...s, loading: true, error: undefined }));
 
-      if (key === "system") {
-        void (async () => {
-          let since = 0;
-          let systemItems: Activity[] = [];
-          for (;;) {
-            const page = await api.activity(taskId, { since, limit: SYSTEM_SCAN_PAGE });
-            if (reqTokenRef.current[key] !== token) return;
-            systemItems = mergeBySeq(
-              systemItems,
-              page.items.filter(
-                (item) => item.worker === "system" || item.kind === "llm_switch" || item.kind === "llm_failover",
-              ),
-            );
-            if (page.items.length < SYSTEM_SCAN_PAGE || page.cursor <= since) break;
-            since = page.cursor;
-          }
-          patchStore(key, (s) => {
-            const items = mergeBySeq(systemItems, s.items);
-            return {
-              ...s,
-              items,
-              loaded: true,
-              loading: false,
-              hasMore: false,
-              earliestSeq: items.length ? items[0].seq : 0,
-              unread: 0,
-              lastTs: items.length ? items[items.length - 1].ts : s.lastTs,
-              error: undefined,
-            };
-          });
-        })()
-          .catch((error) => {
-            if (reqTokenRef.current[key] !== token) return;
-            patchStore(key, (s) => ({
-              ...s,
-              loading: false,
-              error: (error as Error).message || "加载失败",
-            }));
-          })
-          .finally(() => loadingKeysRef.current.delete(key));
-        return;
-      }
 
       api
         .activityHistory(taskId, key, 0, PAGE)
         .then((r) => {
-          if (reqTokenRef.current[key] !== token) return; // superseded
+          if (requests !== reqTokenRef.current || requests[key] !== token) return; // superseded or another task
           if (r.snapshotCursor > snapshotRef.current) snapshotRef.current = r.snapshotCursor;
           patchStore(key, (s) => {
             const items = mergeBySeq(r.items, s.items); // keep any live frames arrived meanwhile
@@ -748,15 +705,16 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
               hasMore: r.hasMore,
               earliestSeq: items.length ? items[0].seq : 0,
               unread: 0,
+              lastTs: items.length ? items[items.length - 1].ts : s.lastTs,
               error: undefined,
             };
           });
         })
         .catch((e) => {
-          if (reqTokenRef.current[key] !== token) return;
+          if (requests !== reqTokenRef.current || requests[key] !== token) return;
           patchStore(key, (s) => ({ ...s, loading: false, error: (e as Error).message || "加载失败" }));
         })
-        .finally(() => loadingKeysRef.current.delete(key));
+        .finally(() => loadingKeys.delete(key));
     },
     [taskId, patchStore],
   );
@@ -769,10 +727,12 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
       const vp = viewport();
       const prevH = vp?.scrollHeight ?? 0;
       const prevTop = vp?.scrollTop ?? 0;
+      const requests = reqTokenRef.current;
       patchStore(key, (s) => ({ ...s, loadingMore: true }));
       api
         .activityHistory(taskId, key, st.earliestSeq, PAGE)
         .then((r) => {
+          if (requests !== reqTokenRef.current) return;
           patchStore(key, (s) => {
             const items = mergeBySeq(r.items, s.items);
             return {
@@ -784,11 +744,13 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
             };
           });
           requestAnimationFrame(() => {
+            if (requests !== reqTokenRef.current || activeKeyRef.current !== key) return;
             const v = viewport();
             if (v) v.scrollTop = prevTop + (v.scrollHeight - prevH);
           });
         })
         .catch(() => {
+          if (requests !== reqTokenRef.current) return;
           patchStore(key, (s) => ({ ...s, loadingMore: false }));
         });
     },
@@ -876,7 +838,8 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
     reqTokenRef.current = {};
     // Reserve the initial main key so the active-session effect (which fires for main on
     // mount) won't double-load it and pre-empt the SSE opened here.
-    loadingKeysRef.current = new Set([mainSessionKey(0)]);
+    const loadingKeys = new Set([mainSessionKey(0)]);
+    loadingKeysRef.current = loadingKeys;
     let alive = true;
 
     // MOCK demo: no SSE backend — pull one activity snapshot and bucket by session.
@@ -903,12 +866,12 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
           buckets.system ??= { ...emptyState(), loaded: true };
           setStore(buckets);
         })
-        .catch(() =>
-          setStore({
+        .catch(() => {
+          if (alive) setStore({
             [mainSessionKey(0)]: { ...emptyState(), loaded: true },
             system: { ...emptyState(), loaded: true },
-          }),
-        );
+          });
+        });
       return () => {
         alive = false;
       };
@@ -928,8 +891,8 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
         setMainSegs(segs);
         setCurrentSeg(ms.current);
         bootKey = mainSessionKey(ms.current);
-        if (bootKey !== mainSessionKey(0)) loadingKeysRef.current.delete(mainSessionKey(0));
-        loadingKeysRef.current.add(bootKey);
+        if (bootKey !== mainSessionKey(0)) loadingKeys.delete(mainSessionKey(0));
+        loadingKeys.add(bootKey);
         setActiveId(mainSessionId(ms.current));
         patchStore(bootKey, (s) => ({ ...s, loading: true }));
         return api.activityHistory(taskId, bootKey, 0, PAGE);
@@ -955,9 +918,10 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
           { withCredentials: true },
         );
         esRef.current = es;
-        es.onopen = () => setSseLive(true);
-        es.onerror = () => setSseLive(false); // EventSource auto-reconnects; DB compensates the gap
+        es.onopen = () => { if (alive) setSseLive(true); };
+        es.onerror = () => { if (alive) setSseLive(false); };
         es.onmessage = (e) => {
+          if (!alive) return;
           let a: Activity;
           try {
             a = JSON.parse(e.data) as Activity;
@@ -1020,7 +984,7 @@ export function SessionsTab({ taskId, pendingIntercepts }: {
         if ((err as Error).message === "superseded") return;
         patchStore(bootKey, (s) => ({ ...s, loading: false, error: (err as Error).message || "加载失败" }));
       })
-      .finally(() => loadingKeysRef.current.delete(bootKey));
+      .finally(() => loadingKeys.delete(bootKey));
 
     return () => {
       alive = false;

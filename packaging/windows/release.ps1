@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][string]$WorkDirectory,
-    [Parameter(Mandatory = $true)][string]$OutputDirectory
+    [Parameter(Mandatory = $true)][string]$OutputDirectory,
+    [switch]$SkipFrontend
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,6 +11,31 @@ New-Item -ItemType Directory -Path $WorkDirectory -Force | Out-Null
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $work = (Resolve-Path -LiteralPath $WorkDirectory).Path
 $output = (Resolve-Path -LiteralPath $OutputDirectory).Path
+
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+if (-not $SkipFrontend) {
+    if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) { throw 'Source builds require Node.js/npm; release users only need start.bat.' }
+    $originalExport = $env:NEXT_EXPORT
+    Push-Location (Join-Path $repo 'web')
+    try {
+        & npm.cmd ci
+        if ($LASTEXITCODE -ne 0) { throw 'Installing frontend build dependencies failed.' }
+        $env:NEXT_EXPORT = '1'
+        & npm.cmd run build
+        if ($LASTEXITCODE -ne 0) { throw 'Building the frontend failed.' }
+    } finally {
+        $env:NEXT_EXPORT = $originalExport
+        Pop-Location
+    }
+    $embedded = Join-Path $repo 'server/webui/dist'
+    New-Item -ItemType Directory -Path $embedded -Force | Out-Null
+    $embedded = (Resolve-Path -LiteralPath $embedded).Path
+    if (-not $embedded.StartsWith(([System.IO.Path]::GetFullPath($repo).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar), [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The frontend mirror destination is outside the repository.'
+    }
+    & robocopy.exe (Join-Path $repo 'web/out') $embedded /MIR /R:0 /W:0 /NFL /NDL /NJH /NJS /NP
+    if ($LASTEXITCODE -ge 8) { throw 'Copying the frontend export failed.' }
+}
 
 function Get-RuntimeArchive([string]$Name, [string]$Url, [string]$SHA256) {
     $archive = Join-Path $work "$Name.zip"

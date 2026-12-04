@@ -1,0 +1,5 @@
+[
+  {"id":"known","old":"E0","latest":{"record":"E1","source":"synthetic-form","status":"reviewed"}},
+  {"id":"unknown","old":"E2","latest":{"record":"E3","source":"synthetic-index","status":"unknown"}},
+  {"id":"unicode","old":"旧","latest":{"record":"复核四","source":"合成材料","status":"unknown"}}
+]

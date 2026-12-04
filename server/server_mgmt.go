@@ -931,15 +931,20 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 	// On initial add, auto-discover + cache the tool list so the UI shows it right
 	// away (bounded so a slow/broken server can't hang the request). Skipped on
 	// plain updates (e.g. enable toggles) to avoid re-spawning the server each time.
+	result := map[string]any{"id": id, "discovery_status": "not_attempted"}
 	if isNew && m.Enabled {
 		m.ID = id
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf("[mcp] %s 添加后工具发现失败: %v", m.Name, derr)
+			log.Printf("[mcp] id=%d initial discovery failed", id)
+			result["discovery_status"] = "failed"
+			result["warning"] = "配置已保存，但本次工具发现失败；请检查配置后手动刷新。"
+		} else {
+			result["discovery_status"] = "succeeded"
 		}
 		cancel()
 	}
-	writeJSON(w, 200, map[string]any{"id": id})
+	writeJSON(w, 200, result)
 }
 
 func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
@@ -965,7 +970,7 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 	id, _ := pathInt(r, "id")
 	all, err := pg.ListMCP()
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 500, "读取 MCP 配置失败")
 		return
 	}
 	var target *db.MCPServer
@@ -982,10 +987,19 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if err := s.discoverAndCacheMCP(ctx, target); err != nil {
-		writeErr(w, 502, "工具发现失败："+err.Error())
+		log.Printf("[mcp] id=%d requested discovery failed", id)
+		writeErr(w, 502, "工具发现失败，请检查配置")
 		return
 	}
-	tools, _ := pg.MCPToolsDetailed(id)
+	tools, err := pg.MCPToolsDetailed(id)
+	if err != nil {
+		log.Printf("[mcp] id=%d cached catalog read failed", id)
+		writeErr(w, 500, "工具目录已更新，但读取失败；请重新打开目录。")
+		return
+	}
+	if tools == nil {
+		tools = []db.MCPTool{}
+	}
 	writeJSON(w, 200, map[string]any{"tools": tools})
 }
 
@@ -1440,9 +1454,10 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 	entries := 0
 	for _, e := range entriesAll {
 		f := e.f
-		// only files under the skill root; skip anything outside it.
+		// Do not silently install a different set of files than the reviewed package.
 		if prefix != "" && !strings.HasPrefix(e.name, prefix) {
-			continue
+			writeErr(w, 400, "压缩包文件不在技能目录内："+e.name)
+			return
 		}
 		rel := strings.TrimPrefix(e.name, prefix)
 		if rel == "" {

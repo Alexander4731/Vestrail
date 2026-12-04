@@ -6,6 +6,7 @@ package skill
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -39,6 +40,9 @@ type Skill struct {
 	// Dir is the directory that contains this skill's SKILL.md file.
 	// Empty for skills loaded from sources other than the filesystem.
 	Dir string
+	// Audit metadata is excluded from registry/context serialization.
+	SourceDigest  [sha256.Size]byte `json:"-"`
+	PackageDigest string            `json:"-"`
 }
 
 // Registry is a name-indexed set of skills.
@@ -237,6 +241,7 @@ func LoadDir(dir string) (*Registry, error) {
 		}
 		if e.IsDir() {
 			s.Dir = filepath.Join(dir, e.Name())
+			s.SourceDigest = sha256.Sum256(data)
 		} else {
 			s.Dir = dir
 		}

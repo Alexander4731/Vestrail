@@ -373,6 +373,18 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					}
 					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
 				}
+				if t.enrich != nil && (typ == "root_domain" || typ == "subdomain" || (typ == "service" && item.URL != "")) {
+					// The production engine accepts only persisted targets and carries
+					// task context into the execution-time asset gate. Keep the legacy
+					// interface usable by integrations that provide their own trigger.
+					if scoped, ok := t.enrich.(interface{ EnrichAsset(int64, int64) }); ok {
+						scoped.EnrichAsset(taskID, id)
+					} else if typ == "service" {
+						t.enrich.ProbeSite(id, item.URL)
+					} else {
+						t.enrich.ResolveDomain(id, item.Domain)
+					}
+				}
 			}
 
 			return jsonResult(map[string]any{

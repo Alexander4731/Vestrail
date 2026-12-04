@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -79,12 +80,24 @@ func (t *Traffic) exportHosts(hosts []string, dir string, exported map[string][]
 		placeholders[i] = "?"
 		args[i] = host
 	}
-	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path
+	ctx := context.Background()
+	conn, err := t.db.Conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	rows, err := conn.QueryContext(ctx, `SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path
 FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
+	bodyQuery, err := conn.PrepareContext(ctx, `SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
+FROM exchange_bodies WHERE id=?`)
+	if err != nil {
+		return 0, err
+	}
+	defer bodyQuery.Close()
 	snapshot := ArchiveSnapshot{Version: 1}
 	var file *os.File
 	var buffered *bufio.Writer
@@ -109,8 +122,7 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 			return 0, err
 		}
 		var reqBlob, respBlob sql.NullString
-		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
-FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
+		err := bodyQuery.QueryRowContext(ctx, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
 		if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
 			req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
 			if readErr != nil && !os.IsNotExist(readErr) {
@@ -156,11 +168,7 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 		if err != nil {
 			return 0, err
 		}
-		data, err := os.ReadFile(source)
-		if err != nil {
-			return 0, err
-		}
-		if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), data, 0o600); err != nil {
+		if err := copyArchiveBlob(source, filepath.Join(dir, "blobs", hash+".bin"), "", 0o600); err != nil {
 			return 0, err
 		}
 		snapshot.Blobs = append(snapshot.Blobs, hash)
@@ -258,24 +266,11 @@ func (t *Traffic) importArchive(dir, journal string, streamed bool, expected int
 		if !blobHashRe.MatchString(hash) {
 			return 0, fmt.Errorf("invalid archived traffic blob %q", hash)
 		}
-		data, err := os.ReadFile(filepath.Join(dir, "blobs", hash+".bin"))
-		if err != nil {
+		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
+		if err := copyArchiveBlob(filepath.Join(dir, "blobs", hash+".bin"), destination, hash, 0o644); err != nil {
 			return 0, err
 		}
-		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != hash {
-			return 0, fmt.Errorf("traffic blob checksum mismatch: %s", hash)
-		}
 		validBlobs[hash] = true
-		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
-		if _, err := os.Stat(destination); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
-				return 0, err
-			}
-			if err := os.WriteFile(destination, data, 0o644); err != nil {
-				return 0, err
-			}
-		}
 	}
 	var indexed *json.Decoder
 	var indexEncoder *json.Encoder
@@ -368,6 +363,60 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 		return 0, err
 	}
 	return int64(len(inserted)), nil
+}
+
+// copyArchiveBlob keeps memory bounded independently of body size. Restore still
+// verifies the source when a hot blob already exists; it never rewrites that blob.
+// New files are published only after copying and checksum verification succeed.
+// The caller holds wmu, matching the existing single-store publication contract.
+func copyArchiveBlob(source, destination, expectedHash string, mode os.FileMode) error {
+	input, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	digest := sha256.New()
+	if expectedHash != "" {
+		if _, err := os.Stat(destination); err == nil {
+			if _, err := io.Copy(digest, input); err != nil {
+				return err
+			}
+			if hex.EncodeToString(digest.Sum(nil)) != expectedHash {
+				return fmt.Errorf("traffic blob checksum mismatch: %s", expectedHash)
+			}
+			return nil
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+		return err
+	}
+	output, err := os.CreateTemp(filepath.Dir(destination), ".archive-blob-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		output.Close()
+		os.Remove(output.Name())
+	}()
+	if mode != 0o600 {
+		if err := output.Chmod(mode); err != nil {
+			return err
+		}
+	}
+	var writer io.Writer = output
+	if expectedHash != "" {
+		writer = io.MultiWriter(output, digest)
+	}
+	_, copyErr := io.Copy(writer, input)
+	if err := errors.Join(copyErr, output.Close()); err != nil {
+		return err
+	}
+	if expectedHash != "" && hex.EncodeToString(digest.Sum(nil)) != expectedHash {
+		return fmt.Errorf("traffic blob checksum mismatch: %s", expectedHash)
+	}
+	return os.Rename(output.Name(), destination)
 }
 
 func archiveExchangeRows(dir string, snapshot ArchiveSnapshot) iter.Seq2[ArchiveExchange, error] {

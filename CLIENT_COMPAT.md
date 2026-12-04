@@ -5,7 +5,7 @@
 
 - Anthropic：使用 Claude Code 的 User-Agent、`x-app`、Stainless 平台标识、客户端请求/会话 ID 和 `claude-code-20250219` beta 标识；保留现有 beta 标识。
 - OpenAI / Responses：使用 Codex 的 User-Agent、`originator`、请求 ID 和 `session_id`。Codex 渠道建议选择 Responses API。
-- 同一 ARTEX 会话使用稳定的 UUID，不同会话分开；每次 HTTP 请求生成独立请求 ID。自定义会话头仍优先使用用户配置。
+- 同一 Vestrail 会话使用稳定的 UUID，不同会话分开；每次 HTTP 请求生成独立请求 ID。自定义会话头仍优先使用用户配置。
 - 模型列表、连接测试、聊天、任务及旁路问答均使用该设置。测试时可以直接切换开关，不必先保存。
 
 兼容逻辑直接在现有 HTTP 请求层设置请求头，不启动额外进程、不缓冲 SSE、不改写提示词或工具调用，也不修改鉴权方式。

@@ -4,9 +4,8 @@ import * as React from "react";
 import { toast } from "sonner";
 
 import { api } from "@/lib/api";
+import { advanceNotifyCursor, notifyLogoutEvent, notifyStorage, readNotifyCursor, saveNotifyCursor } from "@/lib/browser-notify-cursor";
 import type { BrowserNotifyEvent } from "@/lib/types";
-
-const CURSOR_STORAGE_KEY = "vestrail.browser_notify.last_seq";
 
 function playChime() {
   try {
@@ -76,17 +75,10 @@ function showBrowserNotification(ev: BrowserNotifyEvent) {
 }
 
 export function BrowserNotifyListener() {
-  const lastSeqRef = React.useRef<number | undefined>(undefined);
-
   React.useEffect(() => {
     if (typeof window === "undefined") return;
-    const rawSaved = window.sessionStorage.getItem(CURSOR_STORAGE_KEY);
-    if (rawSaved !== null) {
-      const saved = Number(rawSaved);
-      if (Number.isFinite(saved) && saved >= 0) {
-        lastSeqRef.current = saved;
-      }
-    }
+    const storage = notifyStorage(window);
+    let cursor = readNotifyCursor(storage);
 
     let stopped = false;
     let inFlight = false;
@@ -102,18 +94,18 @@ export function BrowserNotifyListener() {
       inFlight = true;
       let nextDelay = 3000;
       try {
-        const res = await api.notifyBrowserEvents(lastSeqRef.current);
+        const res = await api.notifyBrowserEvents(cursor?.seq);
         if (stopped) return;
-        if (lastSeqRef.current !== undefined && res.enabled && res.items.length > 0) {
-          for (const item of res.items) {
-            if (item.seq > lastSeqRef.current) {
-              showBrowserNotification(item);
-              lastSeqRef.current = item.seq;
-            }
-          }
+        const result = advanceNotifyCursor(cursor, res);
+        cursor = result.cursor;
+        saveNotifyCursor(storage, cursor);
+        if (result.warning) {
+          toast.warning("部分浏览器通知可能未显示", {
+            description: "请核对待审批列表与发现记录。",
+            action: { label: "查看待审批", onClick: () => window.location.assign("/system/intercept/approvals") },
+          });
         }
-        lastSeqRef.current = Math.max(lastSeqRef.current ?? 0, res.latest_seq);
-        window.sessionStorage.setItem(CURSOR_STORAGE_KEY, String(lastSeqRef.current));
+        for (const item of result.items) showBrowserNotification(item);
         if (!res.enabled) {
           nextDelay = 15000;
         }
@@ -136,9 +128,14 @@ export function BrowserNotifyListener() {
       }
     };
     document.addEventListener("visibilitychange", onVisible);
-    return () => {
+    const stop = () => {
       stopped = true;
       if (timer !== undefined) window.clearTimeout(timer);
+    };
+    window.addEventListener(notifyLogoutEvent, stop);
+    return () => {
+      stop();
+      window.removeEventListener(notifyLogoutEvent, stop);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);

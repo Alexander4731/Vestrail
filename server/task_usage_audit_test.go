@@ -94,4 +94,16 @@ INSERT INTO llm_usage VALUES ('1',now(),'call',1,'ok','s1','worker','chat','fixt
 	if err := pg.QueryRow(`SELECT status FROM tasks WHERE id=2`).Scan(&status); err != nil || status != "paused" {
 		t.Fatalf("reading an archive changed the task: %s %v", status, err)
 	}
+	// Break only this private test schema to exercise the unknown-error branch.
+	if _, err := pg.Exec("ALTER TABLE llm_usage RENAME TO private_audit_fixture"); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/tasks/1/usage-audit", nil))
+	var public struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &public); err != nil || w.Code != 500 || public.Error != "用量分析暂时不可用" {
+		t.Fatal(w.Code, w.Body)
+	}
 }

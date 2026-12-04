@@ -280,7 +280,7 @@ func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, lock
 			return a.TaskTimeoutWrapupMaxTurns, true
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
-		domainReg := buildDomainReg(m.Assets())
+		domainReg := buildDomainReg(m.Assets(), m.enrich)
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
 		s.seedOrchestrationTools() // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
@@ -2434,7 +2434,7 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 //
 //	scope   = filtered（沿用页面筛选）| all（全部）| selected（勾选的 ids）
 //	format  = md-single（整合一份 .md）| md-zip（一漏洞一 .md,打包 zip）
-//	          | csv | json
+//	          | csv | csv-v2 | json | report-only（不含原始材料的摘要）
 //	ids     = 逗号分隔的 finding id（scope=selected 时必填）
 //	筛选参数 severity/status/vulnclass/task_id/q/sort 与列表接口一致（scope=filtered 用）。
 func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
@@ -2471,15 +2471,26 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	switch format {
+	case "md-single", "md-zip", "csv", "csv-v2", "json", "report-only":
+	default:
+		writeErr(w, http.StatusBadRequest, "bad format: "+format)
+		return
+	}
+
 	fs, err := s.m.pg.ListFindingsForExport(filter, ids)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		findingExportFailure(w, "list", err)
+		return
+	}
+	if format == "report-only" {
+		writeFindingSummary(w, fs, time.Now())
 		return
 	}
 
 	stage, err := os.MkdirTemp("", "vestrail-finding-export-")
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		findingExportFailure(w, "stage", err)
 		return
 	}
 	defer os.RemoveAll(stage)
@@ -2501,12 +2512,12 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	case "md-zip":
 		path := filepath.Join(stage, "findings.zip")
 		if err := buildFindingsEvidenceZip(path, fs, stage, now); err != nil {
-			writeErr(w, 500, err.Error())
+			findingExportFailure(w, "build zip", err)
 			return
 		}
 		file, err := os.Open(path)
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			findingExportFailure(w, "open zip", err)
 			return
 		}
 		defer file.Close()
@@ -2515,6 +2526,9 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	case "csv":
 		setDownload("text/csv; charset=utf-8", "findings-"+stamp+".csv")
 		_, _ = w.Write(report.FindingsCSV(fs, q.Get("raw") == "1"))
+	case "csv-v2":
+		setDownload("text/csv; charset=utf-8", "findings-v2-"+stamp+".csv")
+		_, _ = w.Write(report.FindingsCSVv2(fs, q.Get("raw") == "1"))
 	case "json":
 		assets := s.resolveFindingAssets(fs)
 		out := make([]FindingDTO, 0, len(fs))
@@ -2529,8 +2543,6 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
-	default:
-		writeErr(w, 400, "bad format: "+format)
 	}
 }
 
@@ -3010,7 +3022,7 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": activityDTOs(items), "cursor": cursor})
 }
 
-// parseActivitySession maps a stable session key (main | plan | intent:<ID>) to a
+// parseActivitySession maps a stable session key (main | plan | system | intent:<ID>) to a
 // DB session filter. Goal Agent + Planner both live under worker="planner" (the
 // single Plan session); a Worker session is one intent, keyed by its node id.
 func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
@@ -3024,6 +3036,8 @@ func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
 			return db.ActivitySessionFilter{}, false
 		}
 		return db.ActivitySessionFilter{Main: true, MainSeg: &seg}, true
+	case sess == "system":
+		return db.ActivitySessionFilter{System: true}, true
 	case sess == "plan":
 		return db.ActivitySessionFilter{Worker: "planner"}, true
 	case strings.HasPrefix(sess, "intent:"):
@@ -4253,7 +4267,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		}
 		emit := func(rec db.Activity) { rec.MainSeg = segPtr; s.engine.emitActivity(t, rec) }
 		maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.lifecycleSnapshot().Goal, message, emit, t.Notify, func() { s.reviveTask(t) }, t.NotifyGoal, t.NotifyHint)
+		_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.lifecycleSnapshot().Goal, message, emit, t.Notify, func() { s.reviveTask(t) }, t.NotifyGoal, t.NotifyHint, s.m.enrich)
 		if err != nil && ctx.Err() == nil {
 			emit(db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）"})
 		}

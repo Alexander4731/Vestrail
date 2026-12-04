@@ -6,14 +6,46 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net/http"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Alexander4731/Vestrail/db"
 	"github.com/Alexander4731/Vestrail/evidence"
 	"github.com/Alexander4731/Vestrail/report"
 )
+
+func findingExportFailure(w http.ResponseWriter, operation string, err error) {
+	// Driver details and file paths may contain private configuration. Keep
+	// the operation and machine error code without logging raw error text.
+	var errno syscall.Errno
+	var pg interface{ SQLState() string }
+	switch {
+	case errors.As(err, &errno):
+		log.Printf("[finding-export] %s: errno=%d", operation, errno)
+	case errors.As(err, &pg):
+		log.Printf("[finding-export] %s: SQLSTATE=%s", operation, pg.SQLState())
+	default:
+		log.Printf("[finding-export] %s: %T", operation, err)
+	}
+	writeErr(w, http.StatusInternalServerError, "发现导出暂时不可用")
+}
+
+func writeFindingSummary(w http.ResponseWriter, findings []*db.DBFinding, now time.Time) {
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="findings-summary-%s.json"`, now.Format("20060102-150405")))
+	writeJSON(w, http.StatusOK, struct {
+		Format   string              `json:"format"`
+		Findings []report.SummaryRow `json:"findings"`
+	}{"finding-summary/v1", report.SummaryRows(findings)})
+}
+
+type exportMember struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+}
 
 func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
 	zw := zip.NewWriter(out)
@@ -26,6 +58,11 @@ func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage str
 
 func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
 	store := evidence.New(nil, nil, stage) // private export copy; not subject to GC
+	var members []exportMember
+	create := func(name, kind string) (io.Writer, error) {
+		members = append(members, exportMember{name, kind})
+		return zw.Create(name)
+	}
 	used := map[string]int{}
 	for _, f := range findings {
 		base := report.FindingFilename(f)
@@ -34,7 +71,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 			name = fmt.Sprintf("%s-%d.md", strings.TrimSuffix(base, ".md"), n+1)
 		}
 		used[base]++
-		w, err := zw.Create(name)
+		w, err := create(name, "finding_markdown")
 		if err != nil {
 			return err
 		}
@@ -43,7 +80,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 		}
 		for _, b := range f.TrafficBindings {
 			prefix := fmt.Sprintf("evidence/%d/%d/", f.ID, b.ID)
-			w, err := zw.Create(prefix + "manifest.json")
+			w, err := create(prefix+"manifest.json", "binding_metadata_with_headers")
 			if err != nil {
 				return err
 			}
@@ -57,7 +94,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 						return err
 					}
 					defer body.Close()
-					w, err := zw.Create(prefix + side + ".http")
+					w, err := create(prefix+side+".http", "reconstructed_http")
 					if err != nil {
 						return err
 					}
@@ -74,7 +111,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 					if _, err = body.Seek(0, io.SeekStart); err != nil {
 						return err
 					}
-					w, err = zw.Create(prefix + side + ".bin")
+					w, err = create(prefix+side+".bin", "original_body")
 					if err != nil {
 						return err
 					}
@@ -86,7 +123,14 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 			}
 		}
 	}
-	return nil
+	w, err := create("manifest.json", "archive_inventory")
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(w).Encode(struct {
+		Format  string         `json:"format"`
+		Members []exportMember `json:"members"`
+	}{"finding-evidence/v1", members})
 }
 
 func buildFindingsEvidenceZip(path string, findings []*db.DBFinding, stage string, now time.Time) error {

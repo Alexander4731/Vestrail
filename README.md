@@ -4,21 +4,21 @@
 
 # Vestrail
 
-基于 ARTEX 的自主渗透测试与证据审阅系统（Go 后端 + Next.js 前端）。
+自主渗透测试与证据审阅系统（Go 后端 + Next.js 前端）。
 
 </div>
 
-项目原名 **ARTEX-God**，当前仓库为 [Alexander4731/Vestrail](https://github.com/Alexander4731/Vestrail)。感谢 [ARTEX](https://github.com/Autumn-27/ARTEX) 及 [norma](https://github.com/Autumn-27/norma) 上游；原有许可证与第三方归属保留。
+仓库：[Alexander4731/Vestrail](https://github.com/Alexander4731/Vestrail)。上游来源与许可证见文末。
 
-源码构建从 `./install.sh`（Windows：`install.bat`）开始。已有部署见 [Vestrail 迁移说明](MIGRATING_TO_VESTRAIL.md)，开发入口为 `./cmd/vestrail`。
+Windows 用户下载完整便携 Release，解压后双击 `start.bat`；源码与编译脚本仅供开发者使用。已有部署见 [迁移说明](MIGRATING_TO_VESTRAIL.md)，开发入口为 `./cmd/vestrail`。
 
-已实现范围、验证记录与后续工作见 [全范围集成记录](INTEGRATION_STATUS.md)。当前提供证据完整性检查、目标判定留痕、复测审阅和覆盖账本；材料完整性不等于漏洞已验证，纳入规划的能力也不等于已经交付。
+当前提供证据完整性检查、目标判定留痕、复测审阅和覆盖账本；材料完整性不等于漏洞已验证。版本变化见 [发布说明](RELEASE_NOTES.md)，备份范围见 [备份与恢复](docs/BACKUP.md)。
 
 ---
 
 ## 截图预览
 
-> 以下截图与 [ARTEX 上游 Demo](https://artex-demo.vercel.app/) 展示历史版本，尚未更新为 Vestrail 界面。
+> 以下截图展示历史版本，尚未更新为当前界面。
 
 | 仪表盘（总览 / Token 消耗 / 活动流） | 任务列表 |
 | :---: | :---: |
@@ -73,7 +73,34 @@
 
 从源码构建建议使用 Node.js 22 LTS 或更新版本。`api-recon` 的浏览器采集脚本需要 Node.js ≥22.12 和 Chromium；容器镜像已包含这些运行依赖。
 
-### 方式一：一键安装脚本（推荐）
+### 普通用户：下载预编译 Release（推荐）
+
+到 [Releases](https://github.com/Alexander4731/Vestrail/releases) 下载对应平台的 `vestrail-<版本>-<os>-<arch>.zip`，不要下载 GitHub 自动生成的 `Source code` 压缩包。
+
+**Windows x64 便携包**：完整解压到可写目录，再双击 `start.bat`。启动器自动初始化本地 PostgreSQL、启动应用并打开 **http://127.0.0.1:8787**；首次进入设置管理员密码，再在界面配置模型。使用时保持启动窗口打开，重复双击可重新打开界面。无需安装 Go、npm 或全局 Node.js、Python、PostgreSQL；包内包含所需运行库与已安装的技能依赖，首次启动不编译或下载构建依赖。
+
+包内操作说明见 [Windows 便携包 README](packaging/windows/README.txt)。
+
+启动失败时窗口会保留错误信息，查看 `data/logs/launcher-error.log` 与 `data/logs/postgresql.log`。默认端口被占用时可使用：
+
+```bat
+start.bat -addr=127.0.0.1:8797 -proxy=127.0.0.1:8798
+```
+
+**Linux/macOS 包**同样含预编译应用与前端，不需要 Go/npm，但仍需可连接的外部 PostgreSQL；部分技能还需对应运行时，不是 Windows 式全自包含便携包：
+
+```bash
+unzip vestrail-<版本>-<os>-<arch>.zip
+cd vestrail-<版本>-<os>-<arch>
+cp config.example.json config.json   # 填好 PostgreSQL 连接
+./start.sh                           # → http://localhost:8787
+```
+
+请通过 `start.sh` / `start.bat` 启动，页面自更新依赖启动入口在换装后重新拉起应用。Linux/macOS 后台常驻可使用 `nohup ./start.sh >vestrail.log 2>&1 &`。
+
+Release 仅分发运行文件，不包含 `install.*`、`build.sh`、`update.sh` 或应用源码；构建脚本保留在源码仓库。
+
+### 开发者：源码安装与编译
 
 ```bash
 git clone https://github.com/Alexander4731/Vestrail.git
@@ -92,53 +119,48 @@ cd Vestrail
 `/message?sessionId=...` 接收 JSON-RPC 请求；配置时将 URL 填为 `/sse`，请求头按
 `Authorization=Bearer <token>` 填写。
 
-### 方式二：下载预编译二进制（Releases）
-
-到 [Releases](https://github.com/Alexander4731/Vestrail/releases) 下载对应平台的 zip。新名称的包为 `vestrail-<版本>-<os>-<arch>.zip`；历史 ARTEX 包仍保留原文件名。首次从 ARTEX 切换请阅读 [迁移说明](MIGRATING_TO_VESTRAIL.md)。
-
-Windows 便携包双击 `start.bat`，由启动器管理内置运行库和本地数据库。Linux/macOS 包包含 `vestrail`、`start.sh`、`skills/` 和 `config.example.json`：
+源码安装脚本 `./install.sh`（Windows：`install.bat`）会配置数据库连接、构建前端与后端再启动；它不是 Release 启动器。已有开发依赖时也可直接构建：
 
 ```bash
-cp config.example.json config.json   # 填好 database 连接
-./start.sh                           # → http://localhost:8787
-```
-
-> 请用 `start.sh` / `start.bat` 启动，而不是直接跑 `./vestrail`。它是个守护脚本：程序退出后按退出码决定是否重新拉起，**页面上的[一键更新](#方式一页面一键更新推荐)靠它完成换装**。直接运行 `./vestrail` 时更新完就不会被拉起了。
-> 后台常驻：`nohup ./start.sh >vestrail.log 2>&1 &`。
-
-### 方式三：从源码编译单二进制
-
-```bash
-# 1) 前端静态导出
-cd web && npm ci && npm run build:static && cd ..
-# 2) 拷进内嵌目录
-cp -r web/out server/webui/dist
-# 3) 编译（-tags embedui 才内嵌前端）
-CGO_ENABLED=0 go build -tags embedui -o vestrail ./cmd/vestrail
+./build.sh                          # 构建并嵌入静态前端
 ./start.sh
 ```
 
-### 方式四：构建跨平台 Release 压缩包
+### 维护者：构建 Release 压缩包
 
-`build.sh` 会先构建并嵌入前端，再使用 Go linker 去除调试信息，并将发布文件压缩为 zip。Release 模式默认生成 Linux amd64/arm64、macOS amd64/arm64 和 Windows amd64 的 zip 包：
+`build.sh` 会构建并嵌入前端，使用 Go linker 去除调试信息，再将运行文件压缩为 zip。默认仅生成 Linux 与 macOS 的 amd64/arm64 包：
 
 ```bash
 ./build.sh --release
-# 产物：dist/vestrail-0.3.3-*.zip
+# 产物：dist/vestrail-<版本>-*.zip
 ```
 
 UPX 自解压二进制可能与部分 Linux 内核、虚拟化环境或安全策略不兼容，因此默认不启用。可用 `VESTRAIL_TARGETS` 自定义目标；确认目标运行环境兼容时，可显式传入 `--upx` 进一步缩小二进制：
 
 ```bash
-VESTRAIL_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
+VESTRAIL_TARGETS=linux/amd64,linux/arm64 ./build.sh --release
 ./build.sh --target linux/amd64 --upx
 ```
+
+Windows 便携包必须在 Windows 使用 `packaging/windows/release.ps1`，由构建阶段打包 PostgreSQL、Node.js、Python、Chrome 运行库和技能依赖。先完成静态前端导出并复制到嵌入目录，再运行：
+
+```powershell
+Push-Location web
+npm ci
+npm run build:static
+Pop-Location
+New-Item -ItemType Directory -Path server/webui/dist -Force | Out-Null
+Copy-Item -Path web/out/* -Destination server/webui/dist -Recurse -Force
+./packaging/windows/release.ps1 -Version 0.3.33 -WorkDirectory .local/release-build -OutputDirectory dist
+```
+
+工作缓存目录需为空，`-Version` 使用实际待发布版本。`./build.sh --target windows/amd64` 只能交叉编译裸程序，不会生成 Windows 便携 Release。
 
 ---
 
 ## 更新升级
 
-> 改名前后的切换请先阅读 [迁移说明](MIGRATING_TO_VESTRAIL.md)。升级只换程序、不动数据：`./data`、根目录的 `jwt.key`、`./skills` 与你的 PostgreSQL 都会保留。**数据库迁移无需手动执行**——`vestrail` 每次启动会幂等重跑 `schema.sql`（含 `ADD COLUMN` / `CREATE INDEX IF NOT EXISTS`），即“重启即迁移”。升级前仍建议先备份 `./data` 与数据库。
+> 旧版本切换请先阅读 [迁移说明](MIGRATING_TO_VESTRAIL.md)。主记录在 PostgreSQL，流量 SQLite 索引与外部正文在 `data/traffic/`；只备份 SQLite 文件不能恢复整个系统。升级前同时保存数据库、完整 `data/`、配置、JWT 密钥与自定义技能，具体范围见 [备份与恢复](docs/BACKUP.md)。**数据库迁移无需手动执行**——`vestrail` 每次启动会幂等重跑 `schema.sql`（含 `ADD COLUMN` / `CREATE INDEX IF NOT EXISTS`）。
 
 ### 本仓库的私有 Release 更新源
 
@@ -167,14 +189,14 @@ VESTRAIL_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 - **开发构建不给更新**：版本号是 `dev` 或 `git describe` 带后缀时禁用，避免正式版覆盖掉本地调试的二进制。
 - 访问 GitHub 需要代理时，在同一页面配置**全局代理**即可，更新链路会走它。更新只从 GitHub 域名下载并强制 HTTPS。
 
-### 方式二：一键更新脚本
+### 方式二：源码更新脚本（仅开发者）
 
 ```bash
 cd Vestrail
 ./update.sh
 ```
 
-脚本先可选 `git pull` 拉取最新代码，再重建前端静态产物 → 重新编译 `./vestrail`（完成后重启进程生效）。
+这是源码仓库的编译更新入口，不随 Release 分发。脚本先可选 `git pull` 拉取代码，再重建前端静态产物和 `./vestrail`；完成后重启进程生效。
 
 ### 方式三：预编译二进制（Releases）
 
@@ -189,9 +211,7 @@ cp -r <解压目录>/skills ./ && cp <解压目录>/vestrail ./
 
 ```bash
 git pull
-cd web && npm ci && npm run build:static && cd ..
-cp -r web/out server/webui/dist
-CGO_ENABLED=0 go build -tags embedui -o vestrail ./cmd/vestrail
+./build.sh
 # 重启 ./start.sh
 ```
 
@@ -314,7 +334,7 @@ flowchart TB
   subgraph SUB["支撑子系统"]
     PROXY["流量记录代理　MITM + CA 留痕"]
     GUARD["guard / intercept　工具审批门"]
-    ENR["enrich　DNS / HTTP 异步补全"]
+    ENR["补全引擎（当前未自动触发 DNS/HTTP 补全）"]
     EXT["MCP · skills · memory · report"]
   end
 
@@ -343,7 +363,7 @@ flowchart TB
 | **engine** | 每任务一个 `plannerLoop` + N 个 worker goroutine；意图领取、超时/暂停/drain |
 | **agent** | goals / planner / worker / mainagent，`ToolSet` 把双图暴露成 LLM 工具 |
 | **db** | 双图的 Postgres 落地（pgx）；schema 随 `go:embed` 每次启动幂等建表 |
-| **支撑** | 记录型 MITM 代理、审批门、异步补全、MCP/技能/记忆/报告 |
+| **支撑** | 记录型 MITM 代理、审批门、补全引擎（当前未自动触发 DNS/HTTP 补全）、MCP/技能/记忆/报告 |
 
 ### 双图架构：探索图 + 资产图
 
@@ -459,7 +479,7 @@ flowchart TB
 
 https://github.com/oritera/Cairn
 
-https://github.com/Autumn-27/ARTEX
+上游来源、版权与第三方许可见 [第三方通知](THIRD_PARTY_NOTICES.md)。
 
 
 ## 许可与免责声明

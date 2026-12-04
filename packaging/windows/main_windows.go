@@ -44,6 +44,7 @@ func main() {
 	flag.Parse()
 	if err := run(*addr, *proxy, *noBrowser, *migrateDB); err != nil {
 		fmt.Fprintln(os.Stderr, "[Vestrail]", err)
+		writeStartupError(err)
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 78 {
 			os.Exit(78)
@@ -95,6 +96,14 @@ func run(addr, proxy string, noBrowser, migrateDB bool) error {
 			openBrowser(url)
 		}
 		return nil
+	}
+	if err := validatePortableRuntime(root); err != nil {
+		return err
+	}
+	if !migrateDB {
+		if err := validatePortablePorts(addr, proxy); err != nil {
+			return err
+		}
 	}
 	pgBin := filepath.Join(root, "runtime", "pgsql", "bin")
 	node := filepath.Join(root, "runtime", "node")
@@ -233,11 +242,13 @@ func recoverEngine(root string) (string, error) {
 
 func runEngine(root string, args ...string) error {
 	delay := time.Second
+	earlyFailures := 0
 	for {
 		current, err := recoverEngine(root)
 		if err != nil {
 			return err
 		}
+		started := time.Now()
 		err = command(current, args...).Run()
 		if err == nil {
 			return nil
@@ -248,11 +259,68 @@ func runEngine(root string, args ...string) error {
 		}
 		if exit.ExitCode() == selfupdate.ExitRestart {
 			delay = time.Second
+			earlyFailures = 0
 			continue
+		}
+		if time.Since(started) < 30*time.Second {
+			earlyFailures++
+			if earlyFailures >= 3 {
+				return fmt.Errorf("engine failed to start three times (last exit code %d); see the error above and data/logs/postgresql.log: %w", exit.ExitCode(), err)
+			}
+		} else {
+			earlyFailures = 0
+			delay = time.Second
 		}
 		fmt.Fprintf(os.Stderr, "[Vestrail] engine exited with code %d; restarting in %s\n", exit.ExitCode(), delay)
 		time.Sleep(delay)
 		delay = min(delay*2, time.Minute)
+	}
+}
+
+func validatePortableRuntime(root string) error {
+	for _, relative := range []string{
+		"runtime/pgsql/bin/initdb.exe", "runtime/pgsql/bin/postgres.exe", "runtime/pgsql/bin/pg_ctl.exe",
+		"runtime/node/node.exe", "runtime/python/python3.exe", "runtime/chrome/chrome.exe",
+	} {
+		path := filepath.Join(root, filepath.FromSlash(relative))
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() {
+			return fmt.Errorf("the portable package is incomplete: missing %s; extract the complete Windows release ZIP before starting", relative)
+		}
+	}
+	return nil
+}
+
+func validatePortablePorts(addr, proxy string) error {
+	if proxy == addr {
+		return errors.New("the web and recording proxy must use different ports")
+	}
+	for _, address := range []string{addr, proxy} {
+		if address == "" {
+			continue
+		}
+		listener, err := net.Listen("tcp4", address)
+		if err != nil {
+			return fmt.Errorf("port is unavailable at %s; close the conflicting application or start with -addr=127.0.0.1:PORT -proxy=127.0.0.1:OTHER_PORT: %w", address, err)
+		}
+		listener.Close()
+	}
+	return nil
+}
+
+func writeStartupError(startupErr error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return
+	}
+	logs := filepath.Join(filepath.Dir(executable), "data", "logs")
+	if err := os.MkdirAll(logs, 0700); err != nil {
+		return
+	}
+	path := filepath.Join(logs, "launcher-error.log")
+	message := fmt.Sprintf("%s [Vestrail] %v\n", time.Now().Format(time.RFC3339), startupErr)
+	if err := os.WriteFile(path, []byte(message), 0600); err == nil {
+		fmt.Fprintln(os.Stderr, "Startup error saved to", path)
 	}
 }
 

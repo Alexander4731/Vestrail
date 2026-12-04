@@ -32,6 +32,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: web-dist
@@ -96,7 +99,7 @@ jobs:
           VESTRAIL_UPDATE_REPO: ${{ github.repository }}
           VESTRAIL_RELEASE_PUBLIC_KEY: ${{ vars.VESTRAIL_RELEASE_PUBLIC_KEY }}
         run: |
-          ./packaging/windows/release.ps1 -Version $env:VESTRAIL_BUILD_VERSION -WorkDirectory "$env:RUNNER_TEMP/portable-build" -OutputDirectory "$env:GITHUB_WORKSPACE/dist"
+          ./packaging/windows/release.ps1 -Version $env:VESTRAIL_BUILD_VERSION -WorkDirectory "$env:RUNNER_TEMP/portable-build" -OutputDirectory "$env:GITHUB_WORKSPACE/dist" -SkipFrontend
       - name: Smoke test the packaged release in a clean Unicode path
         shell: pwsh
         env:

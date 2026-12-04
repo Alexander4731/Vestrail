@@ -44,6 +44,9 @@ jobs:
       - name: Test NOA signature projection
         working-directory: third_party/norma
         run: go test ./noaadapter -run TestRebuildBlock
+      - name: Test offline maintenance comparisons
+        working-directory: scripts/maintenance_review
+        run: python3 -B -m unittest -v test_verify test_evaluate
   # ① 前端静态导出（一次），产物给交叉编译各平台复用
   frontend:
     runs-on: ubuntu-latest
@@ -58,10 +61,31 @@ jobs:
         working-directory: web
       - run: npx tsc --noEmit
         working-directory: web
+      - run: node --test src/lib/browser-notify-cursor.test.mjs src/lib/audit-lifecycle.test.mjs src/lib/finding-lineage-lifecycle.test.mjs src/lib/finding-verification-lifecycle.test.mjs
+        working-directory: web
       - run: npm run build:static
         working-directory: web
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist
           path: web/out
+
+  plugin-containment:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/norma/go.mod
+          cache-dependency-path: third_party/norma/go.sum
+      - name: Test plugin containment with synthetic local processes
+        working-directory: third_party/norma
+        run: go test -race -count=1 ./mcp
+      - name: Test metadata and record fixtures without an agent or model
+        working-directory: third_party/norma
+        run: go test -count=1 ./skill ./compaction -run 'Test(LoadDir|MaintenanceRecordRoundTrip)$'
 

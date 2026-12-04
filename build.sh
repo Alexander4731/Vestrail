@@ -2,7 +2,8 @@
 # Vestrail cross-platform release builder.
 #
 # The default mode builds one target and embeds the already-exported frontend.
-# `./build.sh --release` builds and packages all supported desktop/server targets.
+# `./build.sh --release` packages Linux/macOS. Windows portable releases use
+# packaging/windows/release.ps1 on Windows so required runtimes cannot be omitted.
 #
 # Environment variables:
 #   VESTRAIL_TARGET_OS=linux             One target OS in single-target mode.
@@ -36,18 +37,21 @@ usage() {
   ./build.sh --release               编译并打包全部支持的目标
 
 选项：
-  --release              构建 Linux、macOS、Windows 的 amd64/arm64 目标并生成 zip
+  --release              构建 Linux、macOS 的 amd64/arm64 目标并生成 zip
   --target OS/ARCH       设置单个目标，例如 windows/amd64
   --upx                  强制使用 UPX 压缩二进制（可能影响部分 Linux 环境兼容性）
   --no-compress          不使用 UPX，仅使用 Go linker 裁剪并压缩 zip
   --help                 显示帮助
 
 多目标列表可通过 VESTRAIL_TARGETS 覆盖，例如：
-  VESTRAIL_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
+  VESTRAIL_TARGETS=linux/amd64,linux/arm64 ./build.sh --release
+
+Windows 便携发行包必须在 Windows 上运行源码中的 packaging/windows/release.ps1。
+./build.sh --target windows/amd64 只交叉编译程序，不生成缺少运行库的 Windows 发行包。
 EOF
 }
 
-RELEASE_TARGETS_DEFAULT="linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64"
+RELEASE_TARGETS_DEFAULT="linux/amd64,linux/arm64,darwin/amd64,darwin/arm64"
 VESTRAIL_RELEASE="${VESTRAIL_RELEASE:-0}"
 VESTRAIL_COMPRESS="${VESTRAIL_COMPRESS:-off}"
 VESTRAIL_PACKAGE="${VESTRAIL_PACKAGE:-0}"
@@ -110,6 +114,12 @@ else
   VESTRAIL_TARGET_OS="${VESTRAIL_TARGET_OS:-$(GOSUMDB="$VESTRAIL_GOSUMDB" go env GOOS)}"
   VESTRAIL_TARGET_ARCH="${VESTRAIL_TARGET_ARCH:-$(GOSUMDB="$VESTRAIL_GOSUMDB" go env GOARCH)}"
   VESTRAIL_TARGETS="${VESTRAIL_TARGETS:-${VESTRAIL_TARGET_OS}/${VESTRAIL_TARGET_ARCH}}"
+fi
+
+if [ "$VESTRAIL_PACKAGE" = "1" ]; then
+  case ",$VESTRAIL_TARGETS," in
+    *,windows/*) die "Windows 发行包需要内置运行库和便携启动器；请在 Windows 使用 packaging/windows/release.ps1（build.sh 仅支持 Windows 裸程序交叉编译）" ;;
+  esac
 fi
 
 if [ "${VESTRAIL_SKIP_FRONTEND:-0}" = "1" ]; then
@@ -182,9 +192,15 @@ package_binary() {
     cp start.sh "$package_root/"
     chmod +x "$package_root/start.sh"
   fi
-  cp -R skills "$package_root/"
+  while IFS= read -r -d '' skill_file; do
+    mkdir -p "$package_root/$(dirname "$skill_file")"
+    cp "$skill_file" "$package_root/$skill_file"
+  done < <(find skills -type d \( -name node_modules -o -name __pycache__ -o -name .git \) -prune -o -type f ! -name '*.pyc' ! -name '*.pyo' -print0)
+  command -v npm >/dev/null 2>&1 || die "源码发行打包需要 npm 安装技能生产依赖（用户启动发行包不运行 npm）"
+  npm ci --prefix "$package_root/skills/api-recon/scripts" --omit=dev --ignore-scripts
   cp config.example.json "$package_root/"
-  for doc in README.md LICENSE logo.png MIGRATING_TO_VESTRAIL.md INTEGRATION_STATUS.md; do
+  cp packaging/README.txt "$package_root/README.txt"
+  for doc in LICENSE THIRD_PARTY_NOTICES.md logo.png; do
     if [ -f "$doc" ]; then cp "$doc" "$package_root/"; fi
   done
   (cd "$VESTRAIL_PACKAGE_DIR" && zip -q -r -9 "$(basename "$archive")" "$(basename "$package_root")")

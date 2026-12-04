@@ -190,7 +190,12 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err := d.InsertLLMUsage(&LLMUsage{TaskID: fmt.Sprint(task.ID), ExplorationID: task.ExplorationID, Worker: "worker", Model: "test", ProfileName: profileName, InputTokens: 11, OutputTokens: 7}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.InsertSkillUsage(&SkillUsage{Skill: skillName, AgentKey: "worker", TaskID: task.ID, ExplorationID: task.ExplorationID, Found: true}); err != nil {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	if err := d.InsertSkillUsage(&SkillUsage{Skill: skillName, AgentKey: "worker", TaskID: task.ID, ExplorationID: task.ExplorationID, Found: true, PackageDigest: digest}); err != nil {
+		t.Fatal(err)
+	}
+	oldSkill := skillName + "-historical"
+	if err := d.InsertSkillUsage(&SkillUsage{Skill: oldSkill, TaskID: task.ID, Found: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.InsertToolUsage(&ToolUsage{ToolKey: toolName, AgentKey: "worker", TaskID: task.ID, ExplorationID: task.ExplorationID}); err != nil {
@@ -277,6 +282,21 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}
 	defer d.DeleteTrigger(trigger.ID)
 	defer d.Exec(`DELETE FROM trigger_runs WHERE trigger_id=$1`, trigger.ID)
+	// Authentic older archives predate the column entirely. Mix that record
+	// shape with a versioned row; restore must never infer a current digest.
+	var skillRows []map[string]json.RawMessage
+	if err := json.Unmarshal(snapshot.Tables["skill_usage"], &skillRows); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range skillRows {
+		if string(row["skill"]) == fmt.Sprintf("%q", oldSkill) {
+			delete(row, "package_digest")
+		}
+	}
+	snapshot.Tables["skill_usage"], err = json.Marshal(skillRows)
+	if err != nil {
+		t.Fatal(err)
+	}
 	warnings, err := d.RestoreTaskArchiveWithLLMRecords(
 		archive.ID, snapshot, int64((10 * time.Minute).Seconds()), bytes.NewReader(llmRecords.Bytes()),
 	)
@@ -284,6 +304,16 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 		t.Fatal(err)
 	}
 	var triggerRuns int
+	for _, name := range []string{skillName, oldSkill} {
+		calls, err := d.RecentSkillCalls(name, 5)
+		if err != nil || len(calls) != 1 {
+			t.Fatalf("restored %s calls: %v %v", name, calls, err)
+		}
+		got := calls[0].PackageDigest
+		if name == oldSkill && got != nil || name == skillName && (got == nil || *got != digest) {
+			t.Fatalf("restored wrong identity for %s", name)
+		}
+	}
 	if err := d.QueryRow(`SELECT count(*) FROM trigger_runs WHERE trigger_id=$1 AND task_id=$2`, trigger.ID, task.ID).Scan(&triggerRuns); err != nil || triggerRuns != 0 {
 		t.Fatalf("restore replayed finding triggers: %d, err=%v", triggerRuns, err)
 	}

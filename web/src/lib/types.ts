@@ -1285,6 +1285,8 @@ export interface BrowserNotifyEvent {
 }
 
 export interface BrowserNotifyEventsResp {
+  boot_id?: string;
+  oldest_seq?: number;
   latest_seq: number;
   enabled: boolean;
   items: BrowserNotifyEvent[];
@@ -1531,6 +1533,7 @@ export interface SkillItem {
 
 // SkillCall 是一次 Skill() 调用（单个 skill 的最近调用列表）。
 export interface SkillCall {
+  package_digest?: string | null;
   ts: string;
   agent_key: string;
   task_id: number; // 0 = 非任务场景（对话会话）

@@ -25,7 +25,12 @@ web/next-env.d.ts
 *.swo
 
 # docs
-/docs/
+# Keep product documentation; exclude local research and review outputs.
+/docs/upgrade-research-*/
+/docs/upgrade-review-*/
+/docs/*-report.md
+/comparisons/
+/20??-??-??_*.md
 
 # os
 .DS_Store

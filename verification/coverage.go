@@ -2,7 +2,6 @@ package verification
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -74,44 +73,72 @@ func (s Service) ObserveCoverage(ctx context.Context, taskID, intentID int64, re
 			reason = why
 			return nil
 		}
-		// Verify full body lengths and known digests, while retaining only the
-		// headers and digest required to reproduce this narrow predicate.
-		h := sha256.New()
-		io.WriteString(h, exchange.URL+"\n"+exchange.ReqHead+"\n"+exchange.RespHead)
-		var bodies [][]byte
-		for _, body := range []struct {
-			reader io.Reader
-			size   int64
-			digest string
-		}{{exchange.Request, exchange.ReqLen, exchange.ReqHash}, {exchange.Response, exchange.RespLen, exchange.RespHash}} {
-			if body.size < 0 || body.size > maxBodyBytes {
-				reason = "响应证据超过校验上限"
-				return nil
-			}
-			bh := sha256.New()
-			var captured bytes.Buffer
-			n, err := io.Copy(io.MultiWriter(h, bh, &captured), io.LimitReader(body.reader, body.size+1))
-			if err != nil {
-				return err
-			}
-			if n != body.size || body.digest != "" && fmt.Sprintf("%x", bh.Sum(nil)) != body.digest {
-				reason = "流量正文不完整或摘要变化"
-				return nil
-			}
-			bodies = append(bodies, captured.Bytes())
+		digest, unavailable, err := coverageEvidenceDigest(ctx, exchange, receipt.OutputSHA256)
+		if err != nil {
+			return err
 		}
-		output := "=== REQUEST ===\n" + exchange.ReqHead + "\n" + string(bodies[0]) + "\n\n=== RESPONSE ===\n" + exchange.RespHead + "\n" + string(bodies[1])
-		if fmt.Sprintf("%x", sha256.Sum256([]byte(output))) != receipt.OutputSHA256 {
-			reason = "保存流量与执行回执输出不一致，需审阅"
+		if unavailable != "" {
+			reason = unavailable
 			return nil
 		}
-		observation = &kernel.CoverageObservation{ReceiptID: receipt.ID, ReceiptVersion: receipt.Version, Verifier: "https-hsts", Version: 1, Outcome: outcome, Reason: why, EvidenceSHA256: fmt.Sprintf("%x", h.Sum(nil)), Target: spec.TargetRef, Principal: spec.PrincipalRef, RequestHead: exchange.ReqHead, ResponseHead: exchange.RespHead}
+		observation = &kernel.CoverageObservation{ReceiptID: receipt.ID, ReceiptVersion: receipt.Version, Verifier: "https-hsts", Version: db.CurrentHSTSVerifierVersion, Outcome: outcome, Reason: why, EvidenceSHA256: digest, Target: spec.TargetRef, Principal: spec.PrincipalRef, RequestHead: exchange.ReqHead, ResponseHead: exchange.RespHead}
 		return ctx.Err()
 	})
 	if err != nil {
 		return nil, "", err
 	}
 	return observation, reason, nil
+}
+
+// Hash the exact traffic_get receipt format without retaining complete bodies.
+// The evidence digest retains its existing byte order independently of the
+// receipt digest. Length, full body digest and full receipt checks all remain.
+func coverageEvidenceDigest(ctx context.Context, exchange traffic.EvidenceExchange, receiptSHA256 string) (string, string, error) {
+	evidenceDigest := sha256.New()
+	io.WriteString(evidenceDigest, exchange.URL+"\n"+exchange.ReqHead+"\n"+exchange.RespHead)
+	receiptDigest := sha256.New()
+	for _, body := range []struct {
+		prefix string
+		reader io.Reader
+		size   int64
+		digest string
+	}{
+		{"=== REQUEST ===\n" + exchange.ReqHead + "\n", exchange.Request, exchange.ReqLen, exchange.ReqHash},
+		{"\n\n=== RESPONSE ===\n" + exchange.RespHead + "\n", exchange.Response, exchange.RespLen, exchange.RespHash},
+	} {
+		if body.size < 0 || body.size > maxBodyBytes {
+			return "", "响应证据超过校验上限", nil
+		}
+		io.WriteString(receiptDigest, body.prefix)
+		bodyDigest := sha256.New()
+		reader := coverageContextReader{ctx: ctx, reader: body.reader}
+		n, err := io.Copy(io.MultiWriter(evidenceDigest, bodyDigest, receiptDigest), io.LimitReader(reader, body.size+1))
+		if err != nil {
+			return "", "", err
+		}
+		if n != body.size || body.digest != "" && fmt.Sprintf("%x", bodyDigest.Sum(nil)) != body.digest {
+			return "", "流量正文不完整或摘要变化", nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	if fmt.Sprintf("%x", receiptDigest.Sum(nil)) != receiptSHA256 {
+		return "", "保存流量与执行回执输出不一致，需审阅", nil
+	}
+	return fmt.Sprintf("%x", evidenceDigest.Sum(nil)), "", nil
+}
+
+type coverageContextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r coverageContextReader) Read(body []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(body)
 }
 
 func observeHSTS(spec db.CoverageCheckSpec, e traffic.EvidenceExchange) (string, string) {
@@ -135,6 +162,9 @@ func observeHSTS(spec db.CoverageCheckSpec, e traffic.EvidenceExchange) (string,
 	}
 	if req.Method != "GET" && req.Method != "HEAD" || req.URL.RawQuery != "" {
 		return "", "首版只验证无查询参数的 GET/HEAD 响应"
+	}
+	if e.ReqLen != 0 || req.ContentLength > 0 || len(req.TransferEncoding) != 0 {
+		return "", "请求包含正文或传输编码，不能认定为首版无凭据的 anonymous 请求"
 	}
 	if !strings.EqualFold(req.Host, actual.Host) {
 		return "", "请求 Host 与响应来源不匹配"

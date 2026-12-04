@@ -1,12 +1,10 @@
 package tool
 
 import (
-	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"runtime"
 	"strings"
@@ -165,66 +163,63 @@ func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeou
 	return Errorf(Capture(tc, out) + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
 }
 
-// runBashSync is the original blocking implementation, used when no task manager
-// is available (background execution disabled).
+// runBashSync reuses the owned-process manager without exposing background jobs.
+// Raw output streams to disk rather than growing an unbounded bytes.Buffer.
 func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout time.Duration) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Errorf(fmt.Sprintf("\n\n[failed to run: %v]", err)), nil
+	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
-	shell, flags := shellCmd()
-	cmd := exec.CommandContext(cctx, shell, append(flags, command)...)
+	manager, err := NewManager("sync-" + rand.Text())
+	if err != nil {
+		return Errorf(fmt.Sprintf("\n\n[failed to run: %v]", err)), nil
+	}
+	defer manager.Cleanup()
+	spec := SpawnSpec{Command: command, Kind: KindBash}
 	if tc != nil {
-		cmd.Dir = tc.WorkingDir
-		if env := withEnv(tc.Env); env != nil {
-			cmd.Env = env
+		spec.WorkingDir, spec.Env, spec.ExecutionContext = tc.WorkingDir, tc.Env, tc.ExecutionContext
+	}
+	task, finished, _, runErr := manager.RunForeground(cctx, spec, timeout)
+	if task == nil {
+		return Errorf(fmt.Sprintf("\n\n[failed to run: %v]", runErr)), nil
+	}
+	if !finished {
+		manager.Kill(task.ID)
+		select {
+		case <-task.done:
+		case <-time.After(5 * time.Second):
+			return Errorf(fmt.Sprintf(unconfirmedSyncOutputNotice, task.OutputPath)), nil
 		}
 	}
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	if tc != nil {
-		event := ExecutionEvent{Kind: "process_exited", Status: "succeeded", Output: buf.String()}
-		if cmd.Process == nil {
-			event.Kind, event.Status = "not_started", "not_started"
-		} else {
-			event.ProcessID = cmd.Process.Pid
-		}
-		if cmd.ProcessState != nil {
-			code := cmd.ProcessState.ExitCode()
-			event.ExitCode = &code
-		}
-		if err != nil && event.Status != "not_started" {
-			event.Status = "failed"
-		}
-		if cause := context.Cause(cctx); cause != nil {
-			event.CancelCause = cause.Error()
-			if cmd.ProcessState != nil {
-				event.Status = "canceled"
-			}
-		}
-		_ = ObserveExecution(tc.ExecutionContext, event)
+	out, captureErr := captureFile(tc, task.OutputPath)
+	if captureErr != nil {
+		info, _ := manager.Get(task.ID)
+		return Errorf(out + fmt.Sprintf("\n\n[command exit code %d; output archiving failed]\n[output-archive-failed] Full raw output was not saved: %v", info.ExitCode, captureErr)), nil
 	}
-
-	out := Capture(tc, buf.String())
 	if cctx.Err() == context.DeadlineExceeded {
 		return Errorf(out + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
 	}
-	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			if out == "" {
-				out = "(no output)"
-			}
-			return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", out, ee.ExitCode())), nil
+	if runErr != nil {
+		return Errorf(fmt.Sprintf("%s\n\n[failed to run: %v]", out, runErr)), nil
+	}
+	info, _ := manager.Get(task.ID)
+	if info.Status != TaskCompleted {
+		if out == "" {
+			out = "(no output)"
 		}
-		return Errorf(fmt.Sprintf("%s\n\n[failed to run: %v]", out, err)), nil
+		if task.oversize {
+			return Errorf(out + "\n\n[command output exceeded the managed limit; process terminated, archived output may be incomplete]"), nil
+		}
+		return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", out, info.ExitCode)), nil
 	}
 	if strings.TrimSpace(out) == "" {
 		out = "(command produced no output)"
 	}
 	return Text(out), nil
 }
+
+const unconfirmedSyncOutputNotice = "[process exit not confirmed; temporary raw output path: %s (may be incomplete or removed by later cleanup)]"
 
 // autoBackgroundAllowed reports whether a timed-out command may be moved to the
 // background instead of being killed.

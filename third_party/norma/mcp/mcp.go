@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/Autumn-27/norma/llm"
@@ -80,16 +81,20 @@ func (e *rpcError) Error() string { return fmt.Sprintf("mcp rpc error %d: %s", e
 // conn is a JSON-RPC 2.0 connection over a newline-delimited byte stream. It is
 // transport-agnostic (stdio, pipe, socket) for testability.
 type conn struct {
+	r       io.Reader
 	w       io.Writer
+	writeMu chan struct{}
 	mu      sync.Mutex
 	nextID  int
 	pending map[int]chan rpcResponse
 	closeCh chan struct{}
 	once    sync.Once
+	readErr error
 }
 
 func newConn(r io.Reader, w io.Writer) *conn {
-	c := &conn{w: w, pending: map[int]chan rpcResponse{}, closeCh: make(chan struct{})}
+	c := &conn{r: r, w: w, writeMu: make(chan struct{}, 1), pending: map[int]chan rpcResponse{}, closeCh: make(chan struct{})}
+	c.writeMu <- struct{}{}
 	go c.readLoop(r)
 	return c
 }
@@ -117,31 +122,70 @@ func (c *conn) readLoop(r io.Reader) {
 			ch <- resp
 		}
 	}
+	c.mu.Lock()
+	if c.readErr == nil {
+		c.readErr = sc.Err()
+		if c.readErr == nil {
+			c.readErr = io.EOF
+		}
+	}
+	clear(c.pending)
 	c.once.Do(func() { close(c.closeCh) })
+	c.mu.Unlock()
 }
 
-func (c *conn) notify(method string, params any) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.writeLocked(rpcRequest{JSONRPC: "2.0", Method: method, Params: params})
+func (c *conn) notify(ctx context.Context, method string, params any) error {
+	return c.write(ctx, rpcRequest{JSONRPC: "2.0", Method: method, Params: params})
 }
 
 func (c *conn) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
+	select {
+	case <-c.closeCh:
+		err := c.readErr
+		c.mu.Unlock()
+		return nil, fmt.Errorf("mcp: connection closed: %w", err)
+	default:
+	}
 	c.nextID++
 	id := c.nextID
 	ch := make(chan rpcResponse, 1)
 	c.pending[id] = ch
-	err := c.writeLocked(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}()
+	err := c.write(ctx, rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
 	if err != nil {
 		return nil, err
 	}
 	select {
 	case <-ctx.Done():
+		select {
+		case resp := <-ch:
+			if resp.Error != nil {
+				return nil, resp.Error
+			}
+			return resp.Result, nil
+		default:
+		}
 		return nil, ctx.Err()
 	case <-c.closeCh:
-		return nil, fmt.Errorf("mcp: connection closed")
+		// A matching final response may already be buffered when EOF arrives.
+		select {
+		case resp := <-ch:
+			if resp.Error != nil {
+				return nil, resp.Error
+			}
+			return resp.Result, nil
+		default:
+			return nil, fmt.Errorf("mcp: connection closed: %w", c.readErr)
+		}
 	case resp := <-ch:
 		if resp.Error != nil {
 			return nil, resp.Error
@@ -150,14 +194,67 @@ func (c *conn) call(ctx context.Context, method string, params any) (json.RawMes
 	}
 }
 
-func (c *conn) writeLocked(v any) error {
+func (c *conn) write(ctx context.Context, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	_, err = c.w.Write(data)
+	// Serializing complete frames must not block response delivery or an
+	// unrelated caller that has already canceled while waiting for its turn.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.closeCh:
+		return fmt.Errorf("mcp: connection closed: %w", c.readErr)
+	case <-c.writeMu:
+	}
+	defer func() { c.writeMu <- struct{}{} }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-c.closeCh:
+		return fmt.Errorf("mcp: connection closed: %w", c.readErr)
+	default:
+	}
+	// A cancellation in the middle of a frame makes this transport unusable.
+	// Closing our own pipe interrupts the Write; this is not confirmation that
+	// a previously dispatched remote tool stopped. Real stdio pipes are closable.
+	stopCancel := func() bool { return true }
+	cancelDone := make(chan struct{})
+	if closer, ok := c.w.(io.Closer); ok {
+		stopCancel = context.AfterFunc(ctx, func() {
+			c.closePipes(io.ErrClosedPipe, closer)
+			close(cancelDone)
+		})
+	}
+	n, err := c.w.Write(data)
+	if !stopCancel() {
+		<-cancelDone
+		return ctx.Err()
+	}
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		if closer, ok := c.w.(io.Closer); ok {
+			c.closePipes(err, closer)
+		}
+	}
 	return err
+}
+
+func (c *conn) closePipes(cause error, writer io.Closer) {
+	c.mu.Lock()
+	if c.readErr == nil {
+		c.readErr = cause
+	}
+	c.mu.Unlock()
+	if reader, ok := c.r.(io.Closer); ok {
+		_ = reader.Close()
+	}
+	_ = writer.Close()
 }
 
 // --- client ---
@@ -185,7 +282,7 @@ func (c *Client) initialize(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return c.conn.notify("notifications/initialized", map[string]any{})
+	return c.conn.notify(ctx, "notifications/initialized", map[string]any{})
 }
 
 // Tools lists the server's tools and adapts them to CoreTools.
@@ -239,11 +336,11 @@ func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return tool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			var text string
+			var text strings.Builder
 			for _, blk := range res.Content {
-				text += blk.Text
+				text.WriteString(blk.Text)
 			}
-			return tool.Result{Content: []llm.ContentBlock{llm.TextBlock(tool.Capture(tc, text))}, IsError: res.IsError}, nil
+			return tool.Result{Content: []llm.ContentBlock{llm.TextBlock(tool.Capture(tc, text.String()))}, IsError: res.IsError}, nil
 		},
 	})
 }

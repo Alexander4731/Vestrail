@@ -73,16 +73,26 @@ func CapturePreview(tc *ToolContext, raw, preview string) string {
 }
 
 func capturePreview(tc *ToolContext, s, cleaned string) string {
+	preview, err := capturePreviewChecked(tc, s, cleaned)
+	if err != nil {
+		return preview + fmt.Sprintf("\n\n[output-archive-failed] Full raw output was not saved: %v", err)
+	}
+	return preview
+}
+
+// The string-only Capture API remains unchanged. File-backed execution also
+// needs the typed archive failure so it cannot mark lost evidence successful.
+func capturePreviewChecked(tc *ToolContext, s, cleaned string) (string, error) {
 	max := maxOut(tc)
 	if tc == nil || tc.OutputDir == "" {
-		return truncate(s, max)
+		return truncate(s, max), nil
 	}
 	if len(s) <= max && cleaned == s {
-		return s
+		return s, nil
 	}
 	path, err := spillOutput(tc.OutputDir, s)
 	if err != nil {
-		return truncate(s, max) + fmt.Sprintf("\n\n[output-archive-failed] Full raw output was not saved: %v", err)
+		return truncate(s, max), err
 	}
 	preview := cleaned
 	if len(cleaned) > max {
@@ -98,7 +108,7 @@ func capturePreview(tc *ToolContext, s, cleaned string) string {
 	}
 	return preview + fmt.Sprintf(
 		"\n\n... <persisted-output>[Full raw output: %d bytes / %d lines. Full output saved to %s </persisted-output>",
-		len(s), strings.Count(s, "\n")+1, path)
+		len(s), strings.Count(s, "\n")+1, path), nil
 }
 
 // alreadyCaptured reports whether s already carries a marker Capture leaves

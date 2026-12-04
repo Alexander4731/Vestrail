@@ -4,7 +4,9 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -98,16 +100,28 @@ func Path() string {
 	return candidates[0]
 }
 
-// Load reads and parses the config file. A missing/unreadable file yields a zero
-// Config (so callers fall back to defaults) rather than an error.
+// Load retains the optional/default-only API used by non-startup callers.
+// Database startup uses loadConfig directly so malformed files cannot silently
+// supply partially decoded connection fields.
 func Load() Config {
-	var c Config
-	b, err := os.ReadFile(Path())
-	if err != nil {
-		return c
-	}
-	_ = json.Unmarshal(b, &c)
+	c, _ := loadConfig()
 	return c
+}
+
+func loadConfig() (Config, error) {
+	var c Config
+	path := Path()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return c, nil
+		}
+		return c, fmt.Errorf("read configuration %s: %w", path, err)
+	}
+	if err := json.Unmarshal(b, &c); err != nil {
+		return Config{}, fmt.Errorf("parse configuration %s: %w", path, err)
+	}
+	return c, nil
 }
 
 // SkillDir returns the skill root directory with precedence:
@@ -140,11 +154,18 @@ func PostgresDSN() (dsn, source string, err error) {
 	if value, name := env.Lookup("VESTRAIL_PG_DSN"); strings.TrimSpace(value) != "" {
 		return strings.TrimSpace(value), "环境变量 " + name, nil
 	}
-	db := Load().Database
+	cfg, err := loadConfig()
+	if err != nil {
+		return "", "", err
+	}
+	db := cfg.Database
 	if d := strings.TrimSpace(db.DSN); d != "" {
 		return d, "配置文件 " + Path() + " (database.dsn)", nil
 	}
 	if db.Host != "" || db.DBName != "" || db.User != "" {
+		if db.Port < 0 || db.Port > 65535 {
+			return "", "", fmt.Errorf("configuration %s database.port must be 0 (default) or between 1 and 65535", Path())
+		}
 		return db.buildDSN(), "配置文件 " + Path() + " (database 字段)", nil
 	}
 	return "", "", fmt.Errorf("未找到数据库配置：环境变量 VESTRAIL_PG_DSN 未设置，且配置文件 %s 未提供 database（dsn 或 host/user/dbname）。请创建该配置文件或设置环境变量后重试", Path())
@@ -154,6 +175,10 @@ func (d Database) buildDSN() string {
 	host := d.Host
 	if host == "" {
 		host = "127.0.0.1"
+	}
+	// Older component configurations may already bracket an IPv6 literal.
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	}
 	port := d.Port
 	if port == 0 {
@@ -165,7 +190,7 @@ func (d Database) buildDSN() string {
 	}
 	u := url.URL{
 		Scheme: "postgres",
-		Host:   host + ":" + strconv.Itoa(port),
+		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
 		Path:   "/" + d.DBName,
 	}
 	if d.User != "" {

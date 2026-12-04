@@ -1,0 +1,5 @@
+{
+  "kind": "package",
+  "before": {"name": "demo-review", "complete": true, "files": {"SKILL.md": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "notes.txt": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "capabilities": []},
+  "after": {"name": "demo-review", "complete": true, "files": {"SKILL.md": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "notes.txt": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}, "capabilities": ["local-index"]}
+}

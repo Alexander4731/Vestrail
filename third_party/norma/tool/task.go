@@ -75,6 +75,7 @@ type Task struct {
 	notified     bool // completion already enqueued into pending
 	oversize     bool // terminated by the size watchdog
 	cmd          *exec.Cmd
+	processTree  *taskProcessTree
 	done         chan struct{} // closed by watch when the process exits
 }
 
@@ -148,12 +149,15 @@ func withEnv(extra []string) []string {
 
 // Manager owns the background tasks of one Session.
 type Manager struct {
-	mu      sync.Mutex
-	tasks   map[string]*Task
-	order   []string
-	pending []Notification
-	dir     string
-	seq     int
+	// Serialize admission with Cleanup, including a launch not yet in tasks.
+	lifecycle sync.Mutex
+	closed    bool
+	mu        sync.Mutex
+	tasks     map[string]*Task
+	order     []string
+	pending   []Notification
+	dir       string
+	seq       int
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -214,6 +218,25 @@ func cleanStaleSessions(base, current string) {
 // to a file; a watch goroutine records the exit status and (if backgrounded) a
 // completion notification.
 func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
+	m.lifecycle.Lock()
+	if m.closed {
+		m.lifecycle.Unlock()
+		return nil, fmt.Errorf("task manager is closed")
+	}
+	t, f, err := m.spawnLocked(spec)
+	m.lifecycle.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	_ = ObserveExecution(spec.ExecutionContext, ExecutionEvent{Kind: "process_started", Status: "running",
+		ProcessID: t.cmd.Process.Pid, ProcessStartedAt: t.StartTime, OutputPath: t.OutputPath})
+	go m.watch(t, f)
+	return t, nil
+}
+
+// lifecycle is held only through launch and registration. Observers run outside
+// admission locks; they may call Manager methods synchronously.
+func (m *Manager) spawnLocked(spec SpawnSpec) (*Task, *os.File, error) {
 	m.mu.Lock()
 	m.seq++
 	id := fmt.Sprintf("task_%d", m.seq)
@@ -222,7 +245,7 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	outPath := filepath.Join(m.dir, id+".output")
 	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	kind := spec.Kind
@@ -237,14 +260,12 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	}
 	cmd.Stdout = f
 	cmd.Stderr = f
-	setDetached(cmd)
-
-	if err := cmd.Start(); err != nil {
+	processTree, err := startTaskProcess(cmd)
+	if err != nil {
 		_ = f.Close()
 		_ = os.Remove(outPath)
-		return nil, err
+		return nil, nil, err
 	}
-	attachProcessTree(cmd.Process)
 
 	t := &Task{
 		executionContext: spec.ExecutionContext,
@@ -256,6 +277,7 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 		StartTime:        time.Now(),
 		OutputPath:       outPath,
 		cmd:              cmd,
+		processTree:      processTree,
 		done:             make(chan struct{}),
 	}
 	m.mu.Lock()
@@ -263,10 +285,7 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	m.order = append(m.order, id)
 	m.mu.Unlock()
 
-	_ = ObserveExecution(spec.ExecutionContext, ExecutionEvent{Kind: "process_started", Status: "running",
-		ProcessID: cmd.Process.Pid, ProcessStartedAt: t.StartTime, OutputPath: outPath})
-	go m.watch(t, f)
-	return t, nil
+	return t, f, nil
 }
 
 func (m *Manager) watch(t *Task, f *os.File) {
@@ -274,7 +293,7 @@ func (m *Manager) watch(t *Task, f *os.File) {
 	go m.watchSize(t, stop)
 
 	err := t.cmd.Wait()
-	releaseProcessTree(t.cmd.Process)
+	t.processTree.release()
 	close(stop)
 	_ = f.Close()
 
@@ -299,15 +318,16 @@ func (m *Manager) watch(t *Task, f *os.File) {
 		t.notified = true
 		m.pending = append(m.pending, m.notifFor(t))
 	}
-	m.mu.Unlock()
 	status := "succeeded"
 	if t.Status == TaskKilled {
 		status = "canceled"
 	} else if t.Status == TaskFailed {
 		status = "failed"
 	}
+	exitCode := t.ExitCode
 	event := ExecutionEvent{Kind: "process_exited", Status: status, ProcessID: t.cmd.Process.Pid,
-		ProcessStartedAt: t.StartTime, OutputPath: t.OutputPath, ExitCode: &t.ExitCode}
+		ProcessStartedAt: t.StartTime, OutputPath: t.OutputPath, ExitCode: &exitCode}
+	m.mu.Unlock()
 	if t.executionContext != nil {
 		if cause := context.Cause(t.executionContext); cause != nil {
 			event.CancelCause = cause.Error()
@@ -345,10 +365,10 @@ func (m *Manager) terminate(t *Task, status TaskStatus, oversize bool) {
 	}
 	t.Status = status
 	t.oversize = oversize
-	proc := t.cmd.Process
+	processTree := t.processTree
 	m.mu.Unlock()
-	if proc != nil {
-		treeKill(proc)
+	if processTree != nil {
+		processTree.kill()
 	}
 }
 
@@ -556,6 +576,9 @@ func (m *Manager) Cleanup() {
 	if m == nil {
 		return
 	}
+	m.lifecycle.Lock()
+	m.closed = true
+	m.lifecycle.Unlock()
 	m.KillAll()
 	m.closeAllSessions()
 	if m.rootCancel != nil {

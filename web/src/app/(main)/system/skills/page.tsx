@@ -918,11 +918,14 @@ export default function SkillsPage() {
                       <div className="border-b px-2 py-1 text-xs text-muted-foreground">最近 {usageCalls.length} 次调用</div>
                       <div className="max-h-56 overflow-y-auto">
                         {usageCalls.map((c, i) => (
-                          <div key={`${c.ts}-${i}`} className="flex items-center gap-2 border-b px-2 py-1 text-xs last:border-b-0">
+                          <div key={`${c.ts}-${i}`} className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b px-2 py-1 text-xs last:border-b-0">
                             <span className="tabular-nums text-muted-foreground">{fmtTime(c.ts)}</span>
                             <Badge variant="outline" className="font-normal">{c.agent_key || "—"}</Badge>
                             <span className="ml-auto text-muted-foreground">
                               {c.task_id > 0 ? `任务 #${c.task_id}` : c.session_id ? "对话会话" : "—"}
+                            </span>
+                            <span className="basis-full break-all font-mono text-muted-foreground">
+                              包摘要：{c.package_digest ?? "未知"}
                             </span>
                           </div>
                         ))}

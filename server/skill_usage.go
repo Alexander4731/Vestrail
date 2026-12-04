@@ -61,9 +61,11 @@ func (m *meteredSkill) record(input json.RawMessage) {
 	// Resolve to the directory name so the ledger keys match agent_skill_visibility
 	// and the skills page (a skill's display Name can differ from its directory).
 	found := false
+	var digest string
 	if m.reg != nil {
-		if s, ok := m.reg.Get(name); ok {
+		if s, ok := m.reg.Get(in.Name); ok {
 			found = true
+			digest = s.PackageDigest
 			if s.Dir != "" {
 				name = filepath.Base(s.Dir)
 			}
@@ -81,6 +83,7 @@ func (m *meteredSkill) record(input json.RawMessage) {
 		SessionID:     m.ri.SessionID,
 		ArgsLen:       len(in.Args),
 		Found:         found,
+		PackageDigest: digest,
 	})
 	if err != nil {
 		log.Printf("[skillusage] insert: %v", err)

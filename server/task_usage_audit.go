@@ -44,7 +44,7 @@ func (s *Server) taskUsageAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "用量分析暂时不可用")
 		return
 	}
 	writeJSON(w, http.StatusOK, audit)

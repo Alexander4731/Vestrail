@@ -1,4 +1,5 @@
-// Command vestrail runs the Vestrail backend: the dual SQLite graph stores,
+// Command vestrail runs the Vestrail backend: the PostgreSQL graph stores,
+// the local SQLite traffic index and external traffic bodies,
 // the event-driven exploration engine, and the JSON HTTP API consumed by the
 // shadcn/ui frontend.
 package main
@@ -58,7 +59,7 @@ func main() {
 func run() int {
 	var (
 		addr     = flag.String("addr", ":8787", "HTTP listen address")
-		dataDir  = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
+		dataDir  = flag.String("data", filepath.Join(config.BaseDir(), "data"), "local data directory for traffic index, bodies and private keys; main records are in PostgreSQL (default: data/ next to the executable)")
 		proxy    = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
 		stageZip = flag.String("stage-update", "", "stage a signed local release zip while the engine is stopped")
 		stageTag = flag.String("release-tag", "", "exact release tag for -stage-update")

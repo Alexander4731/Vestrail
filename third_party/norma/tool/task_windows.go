@@ -3,129 +3,118 @@
 package tool
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
-// createNewProcessGroup isolates the child from our console so it survives the
-// per-turn context.
-const (
-	createNewProcessGroup          = 0x00000200 // CREATE_NEW_PROCESS_GROUP
-	processTerminate               = 0x0001
-	processSetQuota                = 0x0100
-	jobObjectExtendedLimitInfo     = 9
-	jobObjectLimitKillOnJobClose   = 0x00002000
-	jobObjectLimitBreakawayOK      = 0x00000800
-)
-
-var (
-	modkernel32                  = syscall.NewLazyDLL("kernel32.dll")
-	procCreateJobObjectW         = modkernel32.NewProc("CreateJobObjectW")
-	procSetInformationJobObject  = modkernel32.NewProc("SetInformationJobObject")
-	procAssignProcessToJobObject = modkernel32.NewProc("AssignProcessToJobObject")
-	procTerminateJobObject       = modkernel32.NewProc("TerminateJobObject")
-	winJobs                      sync.Map // pid(int) -> syscall.Handle
-)
-
-type ioCounters struct {
-	ReadOperationCount  uint64
-	WriteOperationCount uint64
-	OtherOperationCount uint64
-	ReadTransferCount   uint64
-	WriteTransferCount  uint64
-	OtherTransferCount  uint64
+// A job belongs to this launch, never a PID-indexed registry. Serialize close
+// with terminate so an OS-reused handle cannot be operated on.
+type taskProcessTree struct {
+	mu  sync.Mutex
+	job windows.Handle
 }
 
-type jobObjectBasicLimitInformation struct {
-	PerProcessUserTimeLimit int64
-	PerJobUserTimeLimit     int64
-	LimitFlags              uint32
-	MinimumWorkingSetSize   uintptr
-	MaximumWorkingSetSize   uintptr
-	ActiveProcessLimit      uint32
-	Affinity                uintptr
-	PriorityClass           uint32
-	SchedulingClass         uint32
+func startTaskProcess(cmd *exec.Cmd) (*taskProcessTree, error) {
+	return startWindowsTaskProcess(cmd, assignTaskJob, resumeTaskThread)
 }
 
-type jobObjectExtendedLimitInformation struct {
-	BasicLimitInformation jobObjectBasicLimitInformation
-	IoInfo                ioCounters
-	ProcessMemoryLimit    uintptr
-	JobMemoryLimit        uintptr
-	PeakProcessMemoryUsed uintptr
-	PeakJobMemoryUsed     uintptr
-}
-
-func setDetached(cmd *exec.Cmd) {
+func startWindowsTaskProcess(cmd *exec.Cmd, assign func(windows.Handle, uint32) error, resume func(uint32) error) (*taskProcessTree, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create task job: %w", err)
+	}
+	tree := &taskProcessTree{job: job}
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	// Children must inherit this job, including requests to break away.
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	_, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
+	if err != nil {
+		tree.release()
+		return nil, fmt.Errorf("configure task job: %w", err)
+	}
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
-	cmd.SysProcAttr.CreationFlags |= createNewProcessGroup
-}
-
-func attachProcessTree(p *os.Process) {
-	if p == nil || p.Pid <= 0 {
-		return
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED | windows.CREATE_NEW_PROCESS_GROUP
+	if err = cmd.Start(); err != nil {
+		tree.release()
+		return nil, err
 	}
-	jobRaw, _, _ := procCreateJobObjectW.Call(0, 0)
-	if jobRaw == 0 {
-		return
+	pid := uint32(cmd.Process.Pid)
+	if err = assign(job, pid); err == nil {
+		err = resume(pid)
 	}
-	job := syscall.Handle(jobRaw)
-	var info jobObjectExtendedLimitInformation
-	info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobClose | jobObjectLimitBreakawayOK
-	ok, _, _ := procSetInformationJobObject.Call(
-		uintptr(job),
-		jobObjectExtendedLimitInfo,
-		uintptr(unsafe.Pointer(&info)),
-		unsafe.Sizeof(info),
-	)
-	if ok == 0 {
-		_ = syscall.CloseHandle(job)
-		return
-	}
-	procHandle, err := syscall.OpenProcess(processSetQuota|processTerminate, false, uint32(p.Pid))
 	if err != nil {
-		_ = syscall.CloseHandle(job)
-		return
+		// Kill through os.Process's retained handle, never through a later PID lookup.
+		killErr := cmd.Process.Kill()
+		tree.release()
+		waitErr := cmd.Wait()
+		var exit *exec.ExitError
+		if errors.As(waitErr, &exit) {
+			waitErr = nil
+		}
+		return nil, errors.Join(fmt.Errorf("contain task before execution: %w", err), killErr, waitErr)
 	}
-	defer syscall.CloseHandle(procHandle)
-	assigned, _, _ := procAssignProcessToJobObject.Call(uintptr(job), uintptr(procHandle))
-	if assigned == 0 {
-		_ = syscall.CloseHandle(job)
-		return
-	}
-	winJobs.Store(p.Pid, job)
+	return tree, nil
 }
 
-func releaseProcessTree(p *os.Process) {
-	if p == nil {
-		return
+func assignTaskJob(job windows.Handle, pid uint32) error {
+	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
+	if err != nil {
+		return err
 	}
-	if v, ok := winJobs.LoadAndDelete(p.Pid); ok {
-		job := v.(syscall.Handle)
-		_ = syscall.CloseHandle(job)
+	defer windows.CloseHandle(process)
+	return windows.AssignProcessToJobObject(job, process)
+}
+
+func resumeTaskThread(pid uint32) error {
+	// os/exec closes the primary thread handle. Before resume this launch has
+	// only its initial thread; reopen it through the documented snapshot API.
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(snapshot)
+	entry := windows.ThreadEntry32{Size: uint32(unsafe.Sizeof(windows.ThreadEntry32{}))}
+	for err = windows.Thread32First(snapshot, &entry); err == nil; err = windows.Thread32Next(snapshot, &entry) {
+		if entry.OwnerProcessID != pid {
+			continue
+		}
+		thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(thread)
+		_, err = windows.ResumeThread(thread)
+		return err
+	}
+	return fmt.Errorf("task primary thread %d not found: %w", pid, err)
+}
+
+func (p *taskProcessTree) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.job != 0 {
+		_ = windows.CloseHandle(p.job)
+		p.job = 0
 	}
 }
 
-// treeKill terminates the entire Windows Job Object (or process tree via taskkill)
-// and waits briefly for kernel handle release on child working directories.
-func treeKill(p *os.Process) {
-	if p == nil {
-		return
+func (p *taskProcessTree) kill() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.job != 0 {
+		_ = windows.TerminateJobObject(p.job, 1)
 	}
-	if v, ok := winJobs.LoadAndDelete(p.Pid); ok {
-		job := v.(syscall.Handle)
-		_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
-		_ = syscall.CloseHandle(job)
-	}
-	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid)).Run()
-	_ = p.Kill()
-	time.Sleep(50 * time.Millisecond)
 }
+
+// Windows PTYs are unsupported. Managed tasks always use their private job.
+func treeKill(p *os.Process) { _ = p.Kill() }

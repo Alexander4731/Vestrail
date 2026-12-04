@@ -69,7 +69,7 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		if f.VulnClass != "" {
 			fmt.Fprintf(&b, "- **类别**：%s\n", f.VulnClass)
 		}
-		fmt.Fprintf(&b, "- **状态**：%s\n", nz(f.Status, "pending"))
+		b.WriteString(findingReview(f).markdown())
 		if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
 			fmt.Fprintf(&b, "- **所属任务**：%s\n", desc)
 		}
@@ -77,8 +77,9 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		if s := strings.TrimSpace(f.Summary); s != "" {
 			fmt.Fprintf(&b, "%s\n\n", s)
 		}
-		if e := strings.TrimSpace(f.Evidence); e != "" {
-			fmt.Fprintf(&b, "**证据：**\n\n```\n%s\n```\n\n", e)
+		if f.Evidence != "" {
+			b.WriteString("**证据：**\n\n")
+			writeLiteralBlock(&b, f.Evidence)
 		}
 		if rep := strings.TrimSpace(f.Report); rep != "" {
 			b.WriteString("**详细报告：**\n\n")
@@ -99,7 +100,7 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 		fmt.Fprintf(&b, "- **类别**：%s\n", f.VulnClass)
 	}
 	fmt.Fprintf(&b, "- **严重等级**：%s\n", nz(f.Severity, "info"))
-	fmt.Fprintf(&b, "- **状态**：%s\n", nz(f.Status, "pending"))
+	b.WriteString(findingReview(f).markdown())
 	if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
 		fmt.Fprintf(&b, "- **所属任务**：%s\n", desc)
 	}
@@ -108,8 +109,9 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	if s := strings.TrimSpace(f.Summary); s != "" {
 		fmt.Fprintf(&b, "## 概述\n\n%s\n\n", s)
 	}
-	if e := strings.TrimSpace(f.Evidence); e != "" {
-		fmt.Fprintf(&b, "## 证据\n\n```\n%s\n```\n\n", e)
+	if f.Evidence != "" {
+		b.WriteString("## 证据\n\n")
+		writeLiteralBlock(&b, f.Evidence)
 	}
 	if rep := strings.TrimSpace(f.Report); rep != "" {
 		b.WriteString("## 详细报告\n\n")
@@ -145,13 +147,25 @@ func FindingFilename(f *db.DBFinding) string {
 // FindingsCSV 把一批 findings 渲染成 CSV(带 UTF-8 BOM,便于 Excel 正确识别中文)。
 // 不含大段 report/evidence 全文,只放摘要类字段;需要全文用 Markdown/JSON 导出。
 func FindingsCSV(fs []*db.DBFinding, raw ...bool) []byte {
+	return findingsCSV(fs, len(raw) != 0 && raw[0], false)
+}
+
+func FindingsCSVv2(fs []*db.DBFinding, raw bool) []byte {
+	return findingsCSV(fs, raw, true)
+}
+
+func findingsCSV(fs []*db.DBFinding, raw, includeReview bool) []byte {
 	items := append([]*db.DBFinding(nil), fs...)
 	sortFindingsForExport(items)
 
 	var buf bytes.Buffer
 	buf.WriteString("\xEF\xBB\xBF") // UTF-8 BOM
 	w := csv.NewWriter(&buf)
-	_ = w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID"})
+	header := []string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID"}
+	if includeReview {
+		header = append(header, "验证状态", "保障", "当前证据版本", "验证记录版本", "验证过期")
+	}
+	_ = w.Write(header)
 	for _, f := range items {
 		row := []string{
 			fmt.Sprintf("%d", f.ID),
@@ -164,7 +178,11 @@ func FindingsCSV(fs []*db.DBFinding, raw ...bool) []byte {
 			strings.TrimSpace(f.Summary),
 			fmt.Sprint(len(f.TrafficBindings)), findingTrafficIDs(f),
 		}
-		if len(raw) == 0 || !raw[0] {
+		if includeReview {
+			p := findingReview(f)
+			row = append(row, p.State, p.Assurance, fmt.Sprint(*p.EvidenceVersion), fmt.Sprint(p.CheckedVersion), fmt.Sprint(p.Stale))
+		}
+		if !raw {
 			for i, cell := range row {
 				row[i] = safeCSVCell(cell)
 			}

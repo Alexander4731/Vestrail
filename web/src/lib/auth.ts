@@ -1,3 +1,5 @@
+import { clearNotifyCursor, notifyLogoutEvent, notifyStorage } from "./browser-notify-cursor";
+
 export interface CurrentUser {
   id: string;
   name: string;
@@ -20,6 +22,8 @@ export const auth = {
     localStorage.removeItem("artex_token");
     const response = await fetch("/api/auth/logout", { method: "POST" });
     if (!response.ok) throw new Error("退出登录失败");
+    window.dispatchEvent(new Event(notifyLogoutEvent));
+    clearNotifyCursor(notifyStorage(window));
   },
 
   getCurrentUser(): CurrentUser {

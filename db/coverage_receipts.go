@@ -18,6 +18,10 @@ type BoundCoverageCheck struct {
 	Revision int   `json:"revision"`
 }
 
+// Version 2 requires an anonymous HSTS request to have no body or transfer
+// encoding. Older observations remain auditable but cannot count as current.
+const CurrentHSTSVerifierVersion = 2
+
 func (s *ExplorationStore) CoverageChecksForIntent(ctx context.Context, ids []int64, current bool) ([]BoundCoverageCheck, error) {
 	if len(ids) > MaxCoverageChecks {
 		return nil, ErrCoverageInput
@@ -119,7 +123,7 @@ func settleCoverageResultsTx(ctx context.Context, tx *sql.Tx, r kernel.RunReceip
 		}
 		var observation any
 		if o := v.Observation; o != nil {
-			if o.Verifier != "https-hsts" || o.Version != 1 || spec.TestID != "https-hsts-v1" || spec.PreconditionVersion != 1 || o.Target != spec.TargetRef || o.Principal != spec.PrincipalRef || v.EvidenceNodeID <= 0 {
+			if o.Verifier != "https-hsts" || o.Version != CurrentHSTSVerifierVersion || spec.TestID != "https-hsts-v1" || spec.PreconditionVersion != 1 || o.Target != spec.TargetRef || o.Principal != spec.PrincipalRef || v.EvidenceNodeID <= 0 {
 				return ErrCoverageInput
 			}
 			receipt, _, err := CoverageExecutionReceiptTx(ctx, tx, r.TaskID, r.IntentID, v.RunID, o.ReceiptID)

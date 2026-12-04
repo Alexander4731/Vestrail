@@ -3,6 +3,13 @@ chcp 65001 >nul 2>&1
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
+if exist "%~dp0vestrail-launcher.exe" (
+	"%~dp0vestrail-launcher.exe" %*
+	set "code=!ERRORLEVEL!"
+	if not "!code!"=="0" if not defined VESTRAIL_NO_PAUSE pause
+	exit /b !code!
+)
+
 set "RESTART_CODE=75"
 set "MAX_DELAY=60"
 set /a delay=1
@@ -18,6 +25,7 @@ if not exist "!BIN!" if exist "artex.upgrade.json" if exist "artex.old.exe" (
 )
 if not exist "!BIN!" (
 	echo [vestrail] 找不到启动程序，请检查 .old 备份和 .exe.failed 文件 1>&2
+	if not defined VESTRAIL_NO_PAUSE pause
 	exit /b 1
 )
 "!BIN!" %*

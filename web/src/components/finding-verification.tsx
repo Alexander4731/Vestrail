@@ -29,6 +29,11 @@ export function FindingVerificationPanel({ finding, onChanged }: { finding: Find
   const [more, setMore] = React.useState(false);
   const seq = React.useRef(0);
   const pending = React.useRef<{ key: string; version: number } | null>(null);
+  const lifecycle = React.useRef({});
+  React.useEffect(() => {
+    lifecycle.current = {};
+    return () => { lifecycle.current = {}; };
+  }, [finding.id]);
   const load = React.useCallback(
     async (before?: string) => {
       const request = ++seq.current;
@@ -53,12 +58,16 @@ export function FindingVerificationPanel({ finding, onChanged }: { finding: Find
   }, [load]);
   React.useEffect(() => {
     if (!items.some((item) => item.state === "running")) return;
+    const current = lifecycle.current;
     const timer = setTimeout(() => {
-      void load().then(onChanged);
+      void load().then(() => {
+        if (current === lifecycle.current) onChanged();
+      });
     }, 2000);
     return () => clearTimeout(timer);
   }, [items, load, onChanged]);
   const run = async () => {
+    const current = lifecycle.current;
     setBusy(true);
     setError("");
     const version = finding.evidence_version ?? 0;
@@ -66,13 +75,14 @@ export function FindingVerificationPanel({ finding, onChanged }: { finding: Find
       pending.current = { key: crypto.randomUUID(), version };
     try {
       await api.verifyFinding(finding.id, version, pending.current.key);
+      if (current !== lifecycle.current) return;
       pending.current = null;
       await load();
-      onChanged();
+      if (current === lifecycle.current) onChanged();
     } catch (e) {
-      setError((e as Error).message);
+      if (current === lifecycle.current) setError((e as Error).message);
     } finally {
-      setBusy(false);
+      if (current === lifecycle.current) setBusy(false);
     }
   };
   return (

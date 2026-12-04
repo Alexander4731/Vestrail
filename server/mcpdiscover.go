@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -51,10 +52,10 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
 	cl, err := connectMCP(ctx, m)
 	if err != nil {
-		return err
+		// Remote diagnostics can echo URLs, headers or plugin settings.
+		return &discoveryFailure{"MCP 连接或握手失败", err}
 	}
-	defer cl.Close()
-	ts, err := cl.Tools(ctx)
+	ts, err := listAndCloseMCP(ctx, m.Transport, cl)
 	if err != nil {
 		return err
 	}
@@ -67,6 +68,38 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 	}
 	log.Printf("[mcp] %s 发现 %d 个工具并已缓存", m.Name, len(tools))
 	return nil
+}
+
+// Preserve original causes for typed checks, without printing untrusted
+// diagnostics in the management response or the startup log.
+type discoveryFailure struct {
+	stage string
+	cause error
+}
+
+func (e *discoveryFailure) Error() string { return e.stage }
+func (e *discoveryFailure) Unwrap() error { return e.cause }
+
+func listAndCloseMCP(ctx context.Context, transport string, cl mcpClient) ([]actool.CoreTool, error) {
+	ts, listErr := cl.Tools(ctx)
+	closeErr := cl.Close()
+	var err error
+	if listErr != nil {
+		err = &discoveryFailure{"MCP 工具列表读取失败", listErr}
+	}
+	if closeErr != nil {
+		// For stdio only, the closer is local OS cleanup; it contains no
+		// plugin output. HTTP/SSE close only refers to the client connection.
+		if transport == "stdio" {
+			err = errors.Join(err, fmt.Errorf("本地 MCP 关闭异常: %w", closeErr))
+		} else {
+			err = errors.Join(err, &discoveryFailure{"MCP 客户端连接关闭失败", closeErr})
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return ts, nil
 }
 
 // discoverEmptyMCPsOnStartup fills the tool cache for any enabled MCP that has none

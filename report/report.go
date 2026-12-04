@@ -29,13 +29,12 @@ type Input struct {
 }
 
 type findingView struct {
-	Verification *db.VerificationSummary
-	Status       string
-	VulnClass    string
-	Name         string
-	Severity     string
-	Summary      string
-	PoC          string
+	Review    FindingReview
+	VulnClass string
+	Name      string
+	Severity  string
+	Summary   string
+	PoC       string
 }
 
 func parseFinding(n *db.Node) findingView {
@@ -49,7 +48,7 @@ func parseFinding(n *db.Node) findingView {
 		} `json:"evidence"`
 	}
 	_ = json.Unmarshal(n.Payload, &p)
-	return findingView{Verification: n.FindingVerification, Status: n.FindingStatus, VulnClass: p.VulnClass, Name: p.Name, Severity: p.Severity, Summary: p.Summary, PoC: p.Evidence.PoC}
+	return findingView{Review: projectReview(n.FindingStatus, n.FindingVerification, n.FindingEvidenceVersion), VulnClass: p.VulnClass, Name: p.Name, Severity: p.Severity, Summary: p.Summary, PoC: p.Evidence.PoC}
 }
 
 func sevRank(severity string) int {
@@ -147,20 +146,11 @@ func Markdown(in Input) string {
 		sort.SliceStable(fs, func(i, j int) bool { return sevRank(fs[i].Severity) < sevRank(fs[j].Severity) })
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
-			label := "历史未验证"
-			if v := f.Verification; v != nil {
-				label = map[string]string{"candidate": "候选发现", "running": "验证中", "verified": "机器已验证（限定判据）", "not_reproduced": "未复现", "inconclusive": "无法判定", "legacy_unverified": "历史未验证"}[v.State]
-				if v.Stale {
-					label = "验证已过期，需要重新验证"
-				}
-				if v.Assurance == "evidence_bound" && !v.Stale {
-					label += "；仅证据来源/完整性已核对"
-				}
-			}
-			fmt.Fprintf(&b, "- 验证：%s；人工处置：%s\n\n", label, nz(f.Status, "未记录"))
+			b.WriteString(f.Review.markdown() + "\n")
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
 			if f.PoC != "" {
-				fmt.Fprintf(&b, "**PoC / 证据：**\n\n```\n%s\n```\n\n", f.PoC)
+				b.WriteString("**PoC / 证据：**\n\n")
+				writeLiteralBlock(&b, f.PoC)
 			}
 		}
 	}

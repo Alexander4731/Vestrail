@@ -46,7 +46,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				for _, s := range allReg.List() {
 					// match by directory name (Base of Dir), not by skill display Name
 					if s.Dir != "" && nameSet[filepath.Base(s.Dir)] {
-						reg.Add(s)
+						reg.Add(snapshotSkillPackage(s))
 					}
 				}
 				if len(reg.List()) == 0 {
@@ -69,7 +69,12 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// OR skill-gated (named in a visible skill's mcps field). Directly-visible
 		// and NOT gated → global (unlocked from session start). Skill-gated →
 		// deferred until that skill is invoked (regardless of direct visibility).
-		var closers []io.Closer
+		type sessionCloser struct {
+			client io.Closer
+			id     int64
+			local  bool
+		}
+		var closers []sessionCloser
 		serverTools := map[string][]string{} // server name → its tool names
 		var allNames, globalNames []string
 		globalSet := map[string]bool{}
@@ -88,15 +93,15 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				}
 				cl, err := connectMCP(ctx, m)
 				if err != nil {
-					log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
+					log.Printf("[mcp] id=%d 连接失败", m.ID)
 					continue
 				}
-				closers = append(closers, cl)
+				closers = append(closers, sessionCloser{client: cl, id: m.ID, local: m.Transport == "stdio"})
 				discoverCtx, cancelDiscovery := context.WithTimeout(ctx, 30*time.Second)
 				ts, err := cl.Tools(discoverCtx)
 				cancelDiscovery()
 				if err != nil {
-					log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
+					log.Printf("[mcp] id=%d tools/list 失败", m.ID)
 					continue
 				}
 				for _, t := range ts {
@@ -171,7 +176,13 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 
 		cleanup := func() {
 			for _, c := range closers {
-				_ = c.Close()
+				if err := c.client.Close(); err != nil {
+					if c.local {
+						log.Printf("[mcp] id=%d 本地进程退出未确认", c.id)
+					} else {
+						log.Printf("[mcp] id=%d 客户端连接关闭失败", c.id)
+					}
+				}
 			}
 		}
 		def := agent.DeferredInfo{
@@ -198,10 +209,11 @@ func idSet(ids []int64) map[int64]bool {
 }
 
 // seedPrompts idempotently synchronizes built-in agent prompt templates on startup (F12):
-// - Empty prompt -> seeds code default (updated_by='system').
-// - Unmodified system prompt (updated_by='system') whose text differs from the latest
-//   code default -> appends and activates a new system version (preserving history).
-// - User-customized prompt (updated_by != 'system') -> preserved untouched.
+//   - Empty prompt -> seeds code default (updated_by='system').
+//   - Unmodified system prompt (updated_by='system') whose text differs from the latest
+//     code default -> appends and activates a new system version (preserving history).
+//   - User-customized prompt (updated_by != 'system') -> preserved untouched.
+//
 // Failed writes leave no completion flag so the next startup automatically retries.
 func seedPrompts(pg *db.DB) {
 	for key, tmpl := range agent.BuiltinPromptSeeds() {
@@ -360,17 +372,50 @@ func contains(ss []string, v string) bool {
 // (they only need the AssetStore); the exploration-graph tools refuse with a
 // clear message via ToolSet.needExploration. Binding one of them to a task-less
 // agent in the tools table is therefore a useless tool, not a crash.
-func buildDomainReg(as *db.AssetStore) map[string]actool.CoreTool {
+func buildDomainReg(as *db.AssetStore, enrichment ...agent.EnrichTrigger) map[string]actool.CoreTool {
 	if as == nil {
 		return nil
 	}
 	serverTS := agent.NewToolSet(nil, "")
 	serverTS.SetAssetStore(as, as.Companies())
+	if len(enrichment) > 0 {
+		serverTS.SetEnrich(enrichment[0])
+	}
 	reg := make(map[string]actool.CoreTool)
 	for _, t := range serverTS.AllDomainTools() {
-		reg[t.Name()] = t
+		if t.Name() == "insert_assets" {
+			var trigger agent.EnrichTrigger
+			if len(enrichment) > 0 {
+				trigger = enrichment[0]
+			}
+			reg[t.Name()] = &contextualAssetInsert{CoreTool: t, assets: as, enrichment: trigger}
+		} else {
+			reg[t.Name()] = t
+		}
 	}
 	return reg
+}
+
+// Injected tools are shared by Auto/custom and task-context agents. Bind asset
+// writes to the authoritative run rather than mutating the shared ToolSet (or
+// accidentally turning a planner's task-gated insertion into a task-less write).
+type contextualAssetInsert struct {
+	actool.CoreTool
+	assets     *db.AssetStore
+	enrichment agent.EnrichTrigger
+}
+
+func (t *contextualAssetInsert) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	tools := agent.NewToolSet(nil, "")
+	tools.SetAssetStore(t.assets, t.assets.Companies())
+	tools.SetTaskID(agent.RunInfoFrom(ctx).TaskID)
+	tools.SetEnrich(t.enrichment)
+	for _, tool := range tools.AllDomainTools() {
+		if tool.Name() == "insert_assets" {
+			return tool.Call(ctx, input, tc)
+		}
+	}
+	return actool.Errorf("insert_assets unavailable"), nil
 }
 
 func jsonStrSlice(raw json.RawMessage) []string {

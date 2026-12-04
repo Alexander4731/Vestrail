@@ -11,12 +11,12 @@ import (
 func TestPortableConfigPreservesLegacyDatabase(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "config.json")
-	raw := []byte(`{"database":{"host":"127.0.0.1","port":5433,"user":"artex","password":"existing","dbname":"artex"},"skill_dir":"skills"}`)
+	raw := []byte(`{"database":{"host":"127.0.0.1","port":5433,"user":"testexisting","password":"existing","dbname":"testexisting"},"skill_dir":"skills"}`)
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := loadConfiguration(root)
-	if err != nil || cfg.Database.User != "artex" || cfg.Database.DBName != "artex" || cfg.Database.Password != "existing" {
+	if err != nil || cfg.Database.User != "testexisting" || cfg.Database.DBName != "testexisting" || cfg.Database.Password != "existing" {
 		t.Fatalf("legacy database configuration was not preserved: %v", err)
 	}
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(raw) {
@@ -27,7 +27,7 @@ func TestPortableConfigPreservesLegacyDatabase(t *testing.T) {
 func TestPortableDatabaseConfigSwitchKeepsCustomFields(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "config.json")
-	const original = `{"database":{"host":"127.0.0.1","port":5433,"user":"artex","password":"test","dbname":"artex","other":"kept"},"skill_dir":"custom","custom_value":true}`
+	const original = `{"database":{"host":"127.0.0.1","port":5433,"user":"testexisting","password":"test","dbname":"testexisting","other":"kept"},"skill_dir":"custom","custom_value":true}`
 	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestPortableDatabaseConfigSwitchKeepsCustomFields(t *testing.T) {
 	if err != nil || resumed.AppPassword != pending.AppPassword || string(resumed.Original) != original {
 		t.Fatalf("portable migration checkpoint was not retained: %v", err)
 	}
-	if err := switchPortableDatabaseConfig(root, "artex", pending.AppPassword); err != nil {
+	if err := switchPortableDatabaseConfig(root, "testexisting", pending.AppPassword); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(path)
@@ -64,7 +64,7 @@ func TestPortableDatabaseConfigSwitchKeepsCustomFields(t *testing.T) {
 	if err := json.Unmarshal(raw, &after); err != nil {
 		t.Fatal(err)
 	}
-	if after.Database["user"] != portableAppRole || after.Database["dbname"] != "artex" ||
+	if after.Database["user"] != portableAppRole || after.Database["dbname"] != "testexisting" ||
 		after.Database["other"] != "kept" || after.SkillDir != "custom" || !after.Custom {
 		t.Fatal("switch did not preserve user-supplied portable configuration")
 	}

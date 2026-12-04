@@ -526,6 +526,9 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			_ = as.SetTaskAssetSource(req.TaskID, id, "api", "通过资产 API 登记", nil)
 		}
 		results = append(results, result{Index: i, ID: id, Type: a.Type})
+		if a.Type == "root_domain" || a.Type == "subdomain" || (a.Type == "service" && a.URL != "") {
+			s.m.enrich.EnrichAsset(req.TaskID, id)
+		}
 	}
 	writeJSON(w, 200, map[string]any{"results": results, "errors": errs})
 }

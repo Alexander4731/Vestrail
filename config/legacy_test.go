@@ -14,7 +14,7 @@ func TestLegacyConfigAndDatabasePreserved(t *testing.T) {
 		}
 	}
 	path := filepath.Join(t.TempDir(), "config.json")
-	raw := []byte(`{"database":{"host":"127.0.0.1","user":"artex","dbname":"artex","port":5433},"skill_dir":"existing-skills"}`)
+	raw := []byte(`{"database":{"host":"127.0.0.1","user":"testexisting","dbname":"testexisting","port":5433},"skill_dir":"existing-skills"}`)
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +23,7 @@ func TestLegacyConfigAndDatabasePreserved(t *testing.T) {
 	if Path() != path || Load().SkillDir != "existing-skills" {
 		t.Fatal("legacy configuration was not read")
 	}
-	if dsn, _, err := PostgresDSN(); err != nil || dsn != "postgres://artex@127.0.0.1:5433/artex?sslmode=disable" {
+	if dsn, _, err := PostgresDSN(); err != nil || dsn != "postgres://testexisting@127.0.0.1:5433/testexisting?sslmode=disable" {
 		t.Fatalf("legacy database changed: %q %v", dsn, err)
 	}
 	t.Setenv("ARTEX_PG_DSN", "postgres://legacy/old")

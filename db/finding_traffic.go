@@ -514,6 +514,7 @@ FROM findings f WHERE f.node_id IN (`+strings.Join(placeholders, ",")+`)`, args.
 		n := byID[nodeID]
 		n.FindingID, n.FindingNodeID, n.TrafficCount = findingID, nodeID, count
 		n.FindingStatus = f.Status
+		n.FindingEvidenceVersion = &f.EvidenceVersion
 		verification := f.Verification()
 		n.FindingVerification = &verification
 	}

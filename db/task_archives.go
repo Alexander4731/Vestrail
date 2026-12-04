@@ -633,7 +633,7 @@ func (d *DB) snapshotTaskArchive(ctx context.Context, taskID int64, version int,
 		return nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if err := coordinateWithSchemaMigration(tx); err != nil {
+	if err := coordinateWithSchemaMigrationContext(ctx, tx); err != nil {
 		return nil, err
 	}
 	var expID int64

@@ -30,11 +30,9 @@ New-Item -ItemType Directory -Path $runtime | Out-Null
 if ($LASTEXITCODE -ge 8) { throw 'Copying PostgreSQL failed.' }
 $node = Join-Path $runtime 'node'
 New-Item -ItemType Directory -Path $node | Out-Null
-foreach ($file in @('node.exe', 'nodevars.bat', 'npm', 'npm.cmd', 'npx', 'npx.cmd', 'LICENSE', 'README.md')) {
+foreach ($file in @('node.exe', 'LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $NodeRoot $file) -Destination (Join-Path $node $file)
 }
-& robocopy.exe (Join-Path $NodeRoot 'node_modules\npm') (Join-Path $node 'node_modules\npm') /E /R:0 /W:0 /MT:8 /NFL /NDL /NJH /NJS /NP
-if ($LASTEXITCODE -ge 8) { throw 'Copying npm failed.' }
 $python = Join-Path $runtime 'python'
 Expand-Archive -LiteralPath $PythonArchive -DestinationPath $python
 Copy-Item -LiteralPath (Join-Path $python 'python.exe') -Destination (Join-Path $python 'python3.exe')
@@ -72,20 +70,22 @@ if ($LASTEXITCODE -ne 0) { throw 'Unable to read the packaged Python version.' }
     python = $pythonVersion
     chrome = (Get-Item -LiteralPath (Join-Path $runtime 'chrome\chrome.exe')).VersionInfo.ProductVersion
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runtime 'manifest.json') -Encoding utf8
-$skillFiles = & git.exe -C $repo ls-files -- skills
-if ($LASTEXITCODE -ne 0) { throw 'Listing the skill sources failed.' }
+$skillRoot = Join-Path $repo 'skills'
+$skillFiles = Get-ChildItem -LiteralPath $skillRoot -Recurse -File |
+    Where-Object { $_.FullName -notmatch '[\\/](node_modules|__pycache__|\.git)[\\/]|\.py[co]$' } |
+    ForEach-Object { [System.IO.Path]::GetRelativePath($repo, $_.FullName) }
 foreach ($file in $skillFiles) {
     $target = Join-Path $package $file
     New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $target
 }
 $scripts = Join-Path $package 'skills\api-recon\scripts'
-$env:PATH = (Join-Path $runtime 'node') + ';' + $env:PATH
-& (Join-Path $runtime 'node\npm.cmd') ci --prefix $scripts --omit=dev --ignore-scripts
+$env:PATH = $NodeRoot + ';' + $env:PATH
+& (Join-Path $NodeRoot 'npm.cmd') ci --prefix $scripts --omit=dev --ignore-scripts
 if ($LASTEXITCODE -ne 0) { throw 'Installing the bundled browser dependencies failed.' }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'start.bat') -Destination (Join-Path $package 'start.bat')
-Copy-Item -LiteralPath (Join-Path $repo 'start.bat') -Destination (Join-Path $package 'start-engine.bat')
-foreach ($file in @('LICENSE', 'README.md', 'logo.png', 'MIGRATING_TO_VESTRAIL.md', 'INTEGRATION_STATUS.md')) {
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.txt') -Destination (Join-Path $package 'README.txt')
+foreach ($file in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'logo.png')) {
     Copy-Item -LiteralPath (Join-Path $repo $file) -Destination (Join-Path $package $file)
 }
 $env:CGO_ENABLED = '0'

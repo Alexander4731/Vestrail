@@ -167,13 +167,14 @@ export default function MCPPage() {
               env: parseEnv(form.env),
               insecure: false,
             };
-      await api.saveMcpServer({
+      const result = await api.saveMcpServer({
         ...(editing ? { id: editing.id } : {}),
         name: form.name.trim(),
         enabled: editing ? editing.enabled : true,
         ...base,
       });
-      toast.success(editing ? "已保存" : "已添加 MCP 服务器");
+      if (result.discovery_status === "failed") toast.warning("配置已保存，但未能确认工具清单");
+      else toast.success(editing ? "已保存" : "已添加 MCP 服务器");
       if (!editing) setOpen(false);
       load();
     } catch (e) {
@@ -211,7 +212,8 @@ export default function MCPPage() {
 
   async function toggleEnabled(s: MCPServer) {
     try {
-      await api.saveMcpServer({ ...s, enabled: !s.enabled });
+      const result = await api.saveMcpServer({ ...s, enabled: !s.enabled });
+      if (result.discovery_status === "failed") toast.warning("配置已保存，但未能确认工具清单");
       load();
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
@@ -324,6 +326,9 @@ export default function MCPPage() {
             value={form.env}
             onChange={(e) => setF({ env: e.target.value })}
           />
+          {form.transport === "stdio" && (
+            <p className="text-xs text-muted-foreground">子进程仅接收必要的系统变量与此处显式配置的变量。</p>
+          )}
         </div>
       </div>
     );

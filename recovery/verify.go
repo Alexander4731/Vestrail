@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Alexander4731/Vestrail/db"
+	"github.com/Alexander4731/Vestrail/internal/rootio"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -23,6 +24,8 @@ type Evidence struct {
 	Kind       string `json:"kind"`
 	Path       string `json:"path,omitempty"`
 	SHA256     string `json:"sha256,omitempty"`
+	HashScope  string `json:"hash_scope,omitempty"`
+	HashBytes  int64  `json:"hash_bytes,omitempty"`
 	Content    string `json:"content"`
 	Truncated  bool   `json:"truncated"`
 	Size       int64  `json:"size,omitempty"`
@@ -47,6 +50,7 @@ effect_state: achieved, partial, not_achieved, indeterminate, not_applicable.
 decision: continue, continue_with_partial, replan, request_human, inspect.
 For inspect, checks is at most 6 relative file paths under this task directory. You can inspect scripts and output artifacts, never execute them.
 For claims about achieved/partial effects cite actual provided evidence IDs; input/command text is not outcome evidence. Artifacts may predate the execution: inspect their content and provenance. Never claim an unknown process exited.
+Artifact sha256 covers hash_bytes of retained content. hash_scope=full identifies the inspected whole file; hash_scope=prefix identifies only its inspected prefix, never the unseen remainder.
 Choose replan to preserve uncertainty and abandon this uncertain branch; do not recommend repeating possibly committed non-idempotent writes. Choose request_human only when an unresolved side effect prevents progress and requires the user's decision. Explain the missing fact and checks already made.
 Keep reason concise and in Chinese. No confidence-based approvals.`
 
@@ -94,32 +98,34 @@ func Review(ctx context.Context, complete Complete, taskDir, goal string, e db.E
 				return d, evidence, fmt.Errorf("verification query budget exceeded")
 			}
 			for i, path := range d.Checks {
+				if err := ctx.Err(); err != nil {
+					return d, evidence, err
+				}
 				item := Evidence{ID: fmt.Sprintf("file-%d", i+1), Kind: "artifact", Path: path}
 				if !filepath.IsLocal(path) {
 					item.Content = "unavailable: path outside task directory"
 					item.Kind = "unavailable"
 				} else {
-					file, err := root.Open(path)
+					file, info, err := rootio.OpenFile(root, path)
 					if err != nil {
 						item.Content = "unavailable: " + err.Error()
 						item.Kind = "unavailable"
 					} else {
-						info, statErr := file.Stat()
-						if statErr != nil || !info.Mode().IsRegular() {
-							item.Content = "unavailable: not a regular file"
+						item.Size = info.Size()
+						item.ModifiedAt = info.ModTime().UTC().Format("2006-01-02T15:04:05.999999999Z")
+						data, readErr := io.ReadAll(io.LimitReader(file, 8193))
+						if readErr != nil {
+							item.Content = "unavailable: read failed"
 							item.Kind = "unavailable"
 						} else {
-							item.Size = info.Size()
-							item.ModifiedAt = info.ModTime().UTC().Format("2006-01-02T15:04:05.999999999Z")
-							data, readErr := io.ReadAll(io.LimitReader(file, 8193))
-							if readErr != nil {
-								item.Content = "unavailable: read failed"
-								item.Kind = "unavailable"
-							} else {
-								item.Truncated = len(data) > 8192 || info.Size() > 8192
-								item.Content = limit(string(data), 8192)
-								item.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+							item.Truncated = len(data) > 8192 || info.Size() > 8192
+							item.Content = limit(string(data), 8192)
+							item.HashBytes = int64(len(item.Content))
+							item.HashScope = "full"
+							if item.Truncated {
+								item.HashScope = "prefix"
 							}
+							item.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(item.Content)))
 						}
 						file.Close()
 					}

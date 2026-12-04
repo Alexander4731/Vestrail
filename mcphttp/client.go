@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -102,6 +103,9 @@ type Client struct {
 	mu        sync.Mutex
 	nextID    int
 	sessionID string
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 
 	// legacySSE is the pre-2025 MCP SSE transport used by servers such as GSL5.
 	legacySSE     bool
@@ -138,15 +142,20 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 		return nil, err
 	}
 	hc := newHTTPClient(insecure, false)
+	lifetime, cancel := context.WithCancel(context.Background())
 	c := &Client{
-		server:   server,
-		url:      url,
-		headers:  cleanHeaders,
-		http:     hc,
-		limit:    messageLimit(),
-		protocol: protocolVersion,
+		server:        server,
+		url:           url,
+		headers:       cleanHeaders,
+		http:          hc,
+		limit:         messageLimit(),
+		protocol:      protocolVersion,
+		streamContext: lifetime,
+		streamCancel:  cancel,
 	}
 	if err := c.initialize(ctx); err != nil {
+		cancel()
+		hc.CloseIdleConnections()
 		return nil, err
 	}
 	return c, nil
@@ -362,14 +371,14 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			var text string
+			var text strings.Builder
 			for _, blk := range res.Content {
-				text += blk.Text
+				text.WriteString(blk.Text)
 			}
 			// 与内置/自定义工具一致：超长输出走 Capture——按会话 MaxOutputChars（默认
 			// 30000）截断，配了 ToolOutputDir 时全量溢写到磁盘只留 head + 指针，避免大
 			// MCP 结果整段灌爆上下文。
-			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(actool.Capture(tc, text))}, IsError: res.IsError}, nil
+			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(actool.Capture(tc, text.String()))}, IsError: res.IsError}, nil
 		},
 	})
 }
@@ -403,25 +412,33 @@ func (c *Client) Call(ctx context.Context, tool string, args any) (string, error
 	return text.String(), nil
 }
 
-// Close terminates the MCP session best-effort (DELETE with the session id, per the
-// Streamable HTTP spec). Servers that don't track sessions simply ignore it.
+// Close releases the local connection. A best-effort session DELETE is not
+// confirmation that a remote task stopped.
 func (c *Client) Close() error {
+	c.closeOnce.Do(func() { c.closeErr = c.close() })
+	return c.closeErr
+}
+
+func (c *Client) close() error {
+	c.mu.Lock()
+	c.closed = true
+	sid := c.sessionID
+	c.mu.Unlock()
+	if c.streamCancel != nil {
+		c.streamCancel()
+	}
+	defer c.http.CloseIdleConnections()
 	if c.legacySSE {
-		if c.streamCancel != nil {
-			c.streamCancel()
-		}
 		if c.streamBody != nil {
 			_ = c.streamBody.Close()
 		}
 		select {
 		case <-c.streamDone:
 		case <-time.After(time.Second):
+			return errors.New("mcp: local stream close not confirmed")
 		}
 		return nil
 	}
-	c.mu.Lock()
-	sid := c.sessionID
-	c.mu.Unlock()
 	if sid == "" {
 		return nil
 	}
@@ -470,8 +487,21 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 // server replies 202 Accepted with no body. Otherwise the reply is parsed from JSON
 // or from an SSE stream, whichever the server chose.
 func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return nil, errClientClosed
+	}
 	if c.legacySSE {
 		return c.legacyRoundTrip(ctx, body, expectResp)
+	}
+	if c.streamContext != nil {
+		requestCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(c.streamContext, cancel)
+		defer stop()
+		defer cancel()
+		ctx = requestCtx
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -533,8 +563,13 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("mcp: decode json response: %w", err)
 	}
+	if out.ID != body.ID {
+		return nil, fmt.Errorf("mcp: response ID %d does not match request ID %d", out.ID, body.ID)
+	}
 	return &out, nil
 }
+
+var errClientClosed = errors.New("mcp: local client closed")
 
 // legacyRoundTrip posts to the endpoint announced by GET /sse. The HTTP POST
 // only acknowledges receipt; the JSON-RPC response arrives on the SSE stream.

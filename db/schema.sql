@@ -967,6 +967,7 @@ CREATE TABLE IF NOT EXISTS skill_usage (
     -- 的缺口，是补 skill 的依据。
     found          BOOLEAN NOT NULL DEFAULT true
 );
+ALTER TABLE skill_usage ADD COLUMN IF NOT EXISTS package_digest TEXT;
 CREATE INDEX IF NOT EXISTS idx_skill_usage_skill ON skill_usage(skill, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_task  ON skill_usage(task_id);
 

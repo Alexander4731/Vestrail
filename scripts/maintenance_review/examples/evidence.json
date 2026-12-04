@@ -1,0 +1,5 @@
+{
+  "kind": "evidence", "report_task": "demo-task", "index_task": "demo-task", "complete": true,
+  "sections": {"S1": {"E1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "S2": {"E1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "E2": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "E3": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}},
+  "index": {"E1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "E2": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+}

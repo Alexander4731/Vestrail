@@ -69,6 +69,19 @@ func newSkillZipReader(buf []byte) (*zip.Reader, error) {
 	zdec := zstd.ZipDecompressor(zstd.WithDecoderConcurrency(1))
 	zr.RegisterDecompressor(zipMethodZstd, zdec)
 	zr.RegisterDecompressor(zipMethodZstdPKW, zdec)
+	names := packageNames{}
+	if len(zr.File) > 2*maxSkillEntries {
+		return nil, fmt.Errorf("压缩包成员过多")
+	}
+	for _, f := range zr.File {
+		dir := f.Mode().IsDir()
+		if !dir && !f.Mode().IsRegular() {
+			return nil, fmt.Errorf("unsupported package member %q", zipEntryName(f))
+		}
+		if _, err := names.add(strings.TrimSuffix(zipEntryName(f), "/"), dir); err != nil {
+			return nil, err
+		}
+	}
 	return zr, nil
 }
 

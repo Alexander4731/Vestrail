@@ -200,6 +200,16 @@ func ValidateScopeBatches(scope string, batches []kernel.EvidenceBatch) error {
 }
 
 func CompleteScopeCovered(scope string, batches []kernel.EvidenceBatch) bool {
+	hasCoverage := false
+	for _, batch := range batches {
+		if kernel.ValidateBatch(batch) == nil && batch.Valid && batch.PreconditionOK && batch.UniqueCovered > 0 {
+			hasCoverage = true
+			break
+		}
+	}
+	if !hasCoverage {
+		return false
+	}
 	tracker := kernel.NewCoverageTracker(scope)
 	tracker.Seed(batches)
 	for _, bounds := range kernel.PortScopeRanges(scope) {
@@ -438,6 +448,17 @@ func (t *ToolSet) finishWork() actool.CoreTool {
 				if why != "" {
 					result.Reason += "；" + why
 				}
+			}
+		}
+		if req.Status == kernel.DeliveryComplete {
+			missing := []int64{}
+			for _, id := range t.contract.CoverageCheckIDs {
+				if !seenChecks[id] {
+					missing = append(missing, id)
+				}
+			}
+			if len(missing) > 0 {
+				return actool.Errorf(fmt.Sprintf("complete 尚缺 %d 项绑定检查结果（检查 ID: %v）；请逐项记录观察或阻塞，未完成时提交 partial_checkpoint / handed_back", len(missing), missing[:min(len(missing), 20)])), nil
 			}
 		}
 		written := t.Writes()

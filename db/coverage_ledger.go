@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -297,8 +298,10 @@ LEFT JOIN LATERAL(SELECT * FROM coverage_attempts x WHERE (x.check_id=c.id OR x.
  ORDER BY (x.authority='human_reported' AND x.state='not_applicable') DESC,x.id DESC LIMIT 1) accepted ON true
 LEFT JOIN coverage_attempts a ON a.id=COALESCE(accepted.id,l.id)
 LEFT JOIN exploration_nodes e ON e.id=a.evidence_node_id WHERE c.plan_id=$1`
-const coverageFreshSQL = `((a.evidence_node_id IS NULL OR COALESCE(e.state='confirmed' AND e.content_version=a.evidence_revision AND e.payload=a.evidence_snapshot,false))
+
+var coverageFreshSQL = `((a.evidence_node_id IS NULL OR COALESCE(e.state='confirmed' AND e.content_version=a.evidence_revision AND e.payload=a.evidence_snapshot,false))
  AND (a.authority<>'machine_observed' OR NOT EXISTS(SELECT 1 FROM coverage_attempts contrary WHERE (contrary.check_id=c.id OR contrary.check_id=a.check_id) AND contrary.id>a.id AND contrary.reported_outcome IN ('reported_no_issue','finding','blocked') AND contrary.reported_outcome<>a.reported_outcome))
+ AND (a.authority<>'machine_observed' OR a.observation_ref->>'verifier' IS DISTINCT FROM 'https-hsts' OR COALESCE(a.observation_ref->'version'='` + strconv.Itoa(CurrentHSTSVerifierVersion) + `'::jsonb,false))
  AND (a.observation_ref IS NULL OR EXISTS(SELECT 1 FROM tool_execution_receipts er WHERE er.approval_id=(a.observation_ref->>'receipt_id')::bigint AND er.version=(a.observation_ref->>'receipt_version')::bigint)))`
 
 func (d *DB) CoverageLedger(ctx context.Context, taskID, planID, after int64) (*CoverageLedger, error) {

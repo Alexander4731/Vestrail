@@ -103,14 +103,67 @@ func TestCoverageMachineObservationThroughTrafficToolAndSettlement(t *testing.T)
 	if err != nil || observation == nil {
 		t.Fatal(reason, err)
 	}
+	if observation.Version != db.CurrentHSTSVerifierVersion {
+		t.Fatal("host generated a non-current HSTS observation")
+	}
 	result.Observation = observation
 	r := kernel.RunReceipt{TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intent, SettledState: "done", DeliveryStatus: kernel.DeliveryComplete, CoverageCheckIDs: []int64{checkID}, CoverageResults: []kernel.CoverageResult{result}}
+	observation.Version = 1
+	if err = store.SettleIntent(t.Context(), intent, "done", "", r); err == nil {
+		t.Fatal("obsolete HSTS verifier accepted a new authoritative observation")
+	}
+	observation.Version = db.CurrentHSTSVerifierVersion
 	if err = store.SettleIntent(t.Context(), intent, "done", "", r); err != nil {
 		t.Fatal(err)
 	}
 	ledger, err = pg.CoverageLedger(t.Context(), task.ID, plan.ID, 0)
 	if err != nil || ledger.Completed != 1 || !strings.Contains(ledger.Items[0].Reason, "本次 HTTPS") {
 		t.Fatalf("no machine result %+v %v", ledger, err)
+	}
+	t.Run("old HSTS verifier version is preserved but no longer trusted", func(t *testing.T) {
+		attempt := *ledger.Items[0].AttemptID
+		defer pg.Exec(`UPDATE coverage_attempts SET observation_ref=jsonb_set(observation_ref,'{version}',to_jsonb($2::int)) WHERE id=$1`, attempt, observation.Version)
+		if _, err := pg.Exec(`UPDATE coverage_attempts SET observation_ref=jsonb_set(observation_ref,'{version}','1'::jsonb) WHERE id=$1`, attempt); err != nil {
+			t.Fatal(err)
+		}
+		old, err := pg.CoverageLedger(t.Context(), task.ID, plan.ID, 0)
+		if err != nil || old.Completed != 0 || !old.Items[0].EvidenceStale || old.Items[0].State != "needs_review" {
+			t.Fatalf("old verifier still counted as current machine proof: %+v err=%v", old, err)
+		}
+		if old.Items[0].AttemptID == nil || *old.Items[0].AttemptID != attempt {
+			t.Fatal("obsolete observation was discarded rather than retained for audit")
+		}
+		history, err := pg.CoverageAttempts(t.Context(), task.ID, checkID, 0)
+		if err != nil || len(history.Items) != 1 || history.Items[0].ID != attempt || len(history.Items[0].Observation) == 0 {
+			t.Fatalf("old observation history was lost: %+v err=%v", history, err)
+		}
+		summary, err := pg.CoverageSummary(t.Context(), task.ID)
+		if err != nil || summary.Completed != 0 {
+			t.Fatalf("summary trusts obsolete observation: %+v err=%v", summary, err)
+		}
+	})
+	for _, oldVersion := range []string{`null`, `3`, `"2"`, `missing`} {
+		t.Run("unsupported HSTS version "+oldVersion, func(t *testing.T) {
+			attempt := *ledger.Items[0].AttemptID
+			defer pg.Exec(`UPDATE coverage_attempts SET observation_ref=jsonb_set(observation_ref,'{version}',to_jsonb($2::int)) WHERE id=$1`, attempt, observation.Version)
+			var updateErr error
+			if oldVersion == "missing" {
+				_, updateErr = pg.Exec(`UPDATE coverage_attempts SET observation_ref=observation_ref-'version' WHERE id=$1`, attempt)
+			} else {
+				_, updateErr = pg.Exec(`UPDATE coverage_attempts SET observation_ref=jsonb_set(observation_ref,'{version}',$2::jsonb) WHERE id=$1`, attempt, oldVersion)
+			}
+			if updateErr != nil {
+				t.Fatal(updateErr)
+			}
+			old, err := pg.CoverageLedger(t.Context(), task.ID, plan.ID, 0)
+			if err != nil || old.Completed != 0 || !old.Items[0].EvidenceStale || old.Items[0].State != "needs_review" {
+				t.Fatalf("unsupported version counted as current: %+v err=%v", old, err)
+			}
+		})
+	}
+	ledger, err = pg.CoverageLedger(t.Context(), task.ID, plan.ID, 0)
+	if err != nil || ledger.Completed != 1 || ledger.Items[0].EvidenceStale {
+		t.Fatal("current verifier did not remain fresh after restoring fixture", err)
 	}
 	if err = pg.StoreExecutionEvent(t.Context(), rid, "returned", "succeeded", "changed", false, json.RawMessage(`{"output_complete":true}`)); err != nil {
 		t.Fatal(err)

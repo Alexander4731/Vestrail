@@ -23,10 +23,11 @@ type BrowserNotifyHub struct {
 	mu     sync.RWMutex
 	seq    int64
 	events []notify.BrowserEvent
+	head   int // index of the oldest event once the ring is full
 }
 
 func newBrowserNotifyHub() *BrowserNotifyHub {
-	return &BrowserNotifyHub{events: make([]notify.BrowserEvent, 0, 32)}
+	return &BrowserNotifyHub{events: make([]notify.BrowserEvent, 0, browserNotifyRingSize)}
 }
 
 // Publish appends ev to the ring buffer and assigns the next sequence ID.
@@ -38,27 +39,40 @@ func (h *BrowserNotifyHub) Publish(ev notify.BrowserEvent) notify.BrowserEvent {
 	if ev.CreatedAt.IsZero() {
 		ev.CreatedAt = time.Now()
 	}
-	h.events = append(h.events, ev)
-	if len(h.events) > browserNotifyRingSize {
-		h.events = append([]notify.BrowserEvent(nil), h.events[len(h.events)-browserNotifyRingSize:]...)
+	if len(h.events) < browserNotifyRingSize {
+		h.events = append(h.events, ev)
+	} else {
+		h.events[h.head] = ev
+		h.head = (h.head + 1) % browserNotifyRingSize
 	}
 	return ev
 }
 
 // Since returns the latest sequence ID and all events strictly after `after`.
 func (h *BrowserNotifyHub) Since(after int64) (int64, []notify.BrowserEvent) {
+	_, latest, items := h.window(&after)
+	return latest, items
+}
+
+// Read bounds and events under the same lock; a handshake never replays history.
+func (h *BrowserNotifyHub) window(after *int64) (int64, int64, []notify.BrowserEvent) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if len(h.events) == 0 {
-		return h.seq, []notify.BrowserEvent{}
+		return 0, h.seq, []notify.BrowserEvent{}
 	}
+	oldest := h.events[h.head].Seq
 	out := make([]notify.BrowserEvent, 0)
-	for _, ev := range h.events {
-		if ev.Seq > after {
+	if after == nil {
+		return oldest, h.seq, out
+	}
+	for index := range h.events {
+		ev := h.events[(h.head+index)%len(h.events)]
+		if ev.Seq > *after {
 			out = append(out, ev)
 		}
 	}
-	return h.seq, out
+	return oldest, h.seq, out
 }
 
 func (s *Server) browserNotifyHub() *BrowserNotifyHub {
@@ -163,18 +177,15 @@ func (s *Server) wireApprovalNotifications() {
 func (s *Server) notifyBrowserEvents(w http.ResponseWriter, r *http.Request) {
 	rawAfter := strings.TrimSpace(r.URL.Query().Get("after"))
 	enabled, _, _, _ := s.browserChannelPolicy(r.Context())
-	if rawAfter == "" {
-		latest, _ := s.browserNotifyHub().Since(0)
-		writeJSON(w, 200, map[string]any{
-			"latest_seq": latest,
-			"enabled":    enabled,
-			"items":      []notify.BrowserEvent{},
-		})
-		return
+	var cursor *int64
+	if rawAfter != "" {
+		after, _ := strconv.ParseInt(rawAfter, 10, 64)
+		cursor = &after
 	}
-	after, _ := strconv.ParseInt(rawAfter, 10, 64)
-	latest, items := s.browserNotifyHub().Since(after)
+	oldest, latest, items := s.browserNotifyHub().window(cursor)
 	writeJSON(w, 200, map[string]any{
+		"boot_id":    logSink.bootID,
+		"oldest_seq": oldest,
 		"latest_seq": latest,
 		"enabled":    enabled,
 		"items":      items,
