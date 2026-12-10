@@ -83,6 +83,9 @@ func verifyFile(ctx context.Context, path, hash string, length int64) error {
 // A new body becomes visible only after a durable write. Failed SQL commits may
 // leave unreferenced files; GC reaps those after a full day's grace period.
 func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string) (hash string, err error) {
+	if expectedLength < 0 || expectedLength == math.MaxInt64 {
+		return "", fmt.Errorf("invalid evidence body length: %d", expectedLength)
+	}
 	stage := filepath.Join(s.Dir, ".staging")
 	if err = os.MkdirAll(stage, 0o700); err != nil {
 		return
@@ -93,7 +96,7 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 	}
 	defer func() { f.Close(); os.Remove(f.Name()) }()
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), r)
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, expectedLength+1))
 	if err != nil {
 		return "", err
 	}
@@ -152,7 +155,7 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 			}
 		}
 		if copyBodies {
-			return s.copySnapshots(snapshots, dest)
+			return s.copySnapshots(ctx, snapshots, dest)
 		}
 		return nil
 	})
@@ -290,46 +293,109 @@ func (s *Store) VerifyBody(ctx context.Context, hash string, length int64) error
 // CopySnapshots is used by both report downloads and portable task archives.
 // The destination owns real copies, never links into either disposable store.
 func (s *Store) CopySnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, dest string) error {
-	return s.DB.WithEvidenceTx(ctx, func(*sql.Tx) error { return s.copySnapshots(snapshots, dest) })
+	return s.DB.WithEvidenceTx(ctx, func(*sql.Tx) error { return s.copySnapshots(ctx, snapshots, dest) })
 }
 
-func (s *Store) copySnapshots(snapshots []db.TrafficEvidenceSnapshot, dest string) error {
-	for _, v := range snapshots {
+func (s *Store) copySnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, dest string) error {
+	copied := make(map[string]int64)
+	for _, snapshot := range snapshots {
 		for _, side := range []string{"request", "response"} {
-			if err := func() error {
-				f, length, err := s.OpenBody(v, side)
-				if err != nil {
-					return err
-				}
-				defer f.Close()
-				hash := v.ReqHash
-				if side == "response" {
-					hash = v.RespHash
-				}
-				target, err := hashPath(dest, hash)
-				if err != nil {
-					return err
-				}
-				if err = os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-					return err
-				}
-				out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-				if os.IsExist(err) {
-					return verifyFile(context.Background(), target, hash, length)
-				}
-				if err != nil {
-					return err
-				}
-				_, copyErr := io.Copy(out, f)
-				syncErr := out.Sync()
-				closeErr := out.Close()
-				return errors.Join(copyErr, syncErr, closeErr)
-			}(); err != nil {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
+			hash, length := snapshot.ReqHash, snapshot.ReqLen
+			if side == "response" {
+				hash, length = snapshot.RespHash, snapshot.RespLen
+			}
+			if previous, ok := copied[hash]; ok {
+				if previous != length {
+					return fmt.Errorf("conflicting evidence body lengths: %s", hash)
+				}
+				continue
+			}
+			if err := s.copySnapshotBody(ctx, snapshot, side, dest); err != nil {
+				return err
+			}
+			copied[hash] = length
 		}
 	}
-	return nil
+	return ctx.Err()
+}
+
+// copySnapshotBody hashes the exact source handle being copied and publishes only
+// a complete, verified private staging file. Failed copies never expose a blob.
+func (s *Store) copySnapshotBody(ctx context.Context, snapshot db.TrafficEvidenceSnapshot, side, dest string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	hash, length := snapshot.ReqHash, snapshot.ReqLen
+	if side == "response" {
+		hash, length = snapshot.RespHash, snapshot.RespLen
+	}
+	if length < 0 || length == math.MaxInt64 {
+		return fmt.Errorf("invalid evidence body length: %d", length)
+	}
+	source, err := hashPath(s.Dir, hash)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != length {
+		return fmt.Errorf("evidence body length or file type mismatch: %s", hash)
+	}
+	target, err := hashPath(dest, hash)
+	if err != nil {
+		return err
+	}
+	stage := filepath.Join(dest, ".staging")
+	if err = os.MkdirAll(stage, 0o700); err != nil {
+		return err
+	}
+	out, err := os.CreateTemp(stage, "body-")
+	if err != nil {
+		return err
+	}
+	defer func() { out.Close(); os.Remove(out.Name()) }()
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(contextReader{ctx: ctx, r: f}, length+1))
+	if err != nil {
+		return err
+	}
+	if n != length || hex.EncodeToString(h.Sum(nil)) != hash {
+		return fmt.Errorf("evidence body checksum mismatch: %s", hash)
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = out.Sync(); err != nil {
+		return err
+	}
+	if err = out.Close(); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if _, err = os.Stat(target); err == nil {
+		return verifyFile(ctx, target, hash, length)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err = os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	return publishBody(out.Name(), target)
 }
 
 func (s *Store) InstallSnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, source string) error {

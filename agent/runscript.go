@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/Alexander4731/Vestrail/internal/rootio"
-	"github.com/Alexander4731/Vestrail/kernel"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -183,22 +182,13 @@ func runScript(ctx context.Context, raw json.RawMessage, tc *actool.ToolContext)
 		}
 	}
 	info, _ := tc.Tasks.Get(task.ID)
-	// RunForeground returns only a tail. Read the closed output file before
-	// Forget removes it so batch coverage and the archive include every record.
-	fullOutput, err := os.ReadFile(info.OutputPath)
+	// Archive the closed output file before Forget removes it. Compaction and
+	// preview generation stream from disk rather than loading the entire output.
+	output, err = captureRunScriptOutput(tc, info.OutputPath, runErr == nil && info.Status != actool.TaskFailed)
 	if err != nil {
-		return actool.Errorf("脚本已退出，但完整输出读取失败：" + err.Error()), nil
+		return actool.Errorf("脚本已退出，但完整输出读取或保存失败：" + err.Error()), nil
 	}
-	output = string(fullOutput)
-	if runErr == nil && info.Status != actool.TaskFailed {
-		if preview, merged := kernel.CompactBatchOutput(output); len(output) > 4096 && merged {
-			output = actool.CapturePreview(tc, output, preview)
-		} else {
-			output = actool.Capture(tc, output)
-		}
-	} else {
-		output = actool.Capture(tc, output)
-	}
+
 	if runErr != nil {
 		return actool.Errorf(output + "\n" + runErr.Error()), nil
 	}

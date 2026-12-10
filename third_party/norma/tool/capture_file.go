@@ -8,9 +8,33 @@ import (
 	"path/filepath"
 )
 
+// CaptureFile captures a bounded preview and streams the complete raw archive.
+func CaptureFile(tc *ToolContext, source string) (string, error) {
+	return captureFile(tc, source)
+}
+
+// CaptureFilePreview displays a bounded preview file but archives source, not
+// the compacted display. Both files are read with bounded memory.
+func CaptureFilePreview(tc *ToolContext, source, previewFile string) (string, error) {
+	var displayContext ToolContext
+	if tc != nil {
+		displayContext = *tc
+	}
+	displayContext.OutputDir = ""
+	preview, err := captureFile(&displayContext, previewFile)
+	if err != nil {
+		return "", err
+	}
+	return captureFilePreview(tc, source, &preview)
+}
+
+func captureFile(tc *ToolContext, source string) (string, error) {
+	return captureFilePreview(tc, source, nil)
+}
+
 // captureFile keeps a bounded preview while archiving the complete raw file.
 // The caller owns source and may remove it only after this function returns.
-func captureFile(tc *ToolContext, source string) (string, error) {
+func captureFilePreview(tc *ToolContext, source string, display *string) (string, error) {
 	file, err := os.Open(source)
 	if err != nil {
 		return "", err
@@ -21,7 +45,7 @@ func captureFile(tc *ToolContext, source string) (string, error) {
 		return "", err
 	}
 	limit := maxOut(tc)
-	if info.Size() <= int64(limit) {
+	if info.Size() <= int64(limit) && display == nil {
 		data, err := io.ReadAll(file)
 		if err != nil {
 			return "", err
@@ -47,6 +71,9 @@ func captureFile(tc *ToolContext, source string) (string, error) {
 	headText, tailText := cutHead(string(head), headLimit), cutTail(string(tail), tailLimit)
 	omitted := info.Size() - int64(len(headText)+len(tailText))
 	preview := headText + fmt.Sprintf("\n\n... [%d bytes truncated] ...\n\n", omitted) + tailText
+	if display != nil {
+		preview = *display
+	}
 	if tc == nil || tc.OutputDir == "" {
 		return preview, nil
 	}
@@ -72,7 +99,9 @@ func captureFile(tc *ToolContext, source string) (string, error) {
 		_ = os.Remove(path)
 		return preview, fmt.Errorf("full raw output was not saved (copied %d of %d bytes): copy=%v close=%v", written, info.Size(), copyErr, closeErr)
 	}
-	preview = cleanDisplayNoise(headText) + fmt.Sprintf("\n\n... [%d bytes omitted from middle] ...\n\n", omitted) + cleanDisplayNoise(tailText)
+	if display == nil {
+		preview = cleanDisplayNoise(headText) + fmt.Sprintf("\n\n... [%d bytes omitted from middle] ...\n\n", omitted) + cleanDisplayNoise(tailText)
+	}
 	return preview + fmt.Sprintf("\n\n... <persisted-output>[Full raw output: %d bytes / %d lines. Full output saved to %s </persisted-output>", written, lines.newlines+1, path), nil
 }
 
