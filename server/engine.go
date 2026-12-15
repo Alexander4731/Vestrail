@@ -98,6 +98,7 @@ type Engine struct {
 	channelPool      *channelPoolTracker
 	resources        *intentResourceTracker
 	recoverExecution func(context.Context, *Task)
+	modelRetryNotice func(taskID, agentKey, stage string, failures int, delay time.Duration)
 	phases           sync.Map
 	stopping         bool // guarded by deleteMu
 	m                *Manager
@@ -1081,6 +1082,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	failures, emptyRounds := 0, 0
 	var retryAt time.Time
 	var lastPlanAt time.Time
+	var lastRetryNotice time.Time
 	var lastGraphState string
 	seenRecoveryGen := e.llmRecoveryGen.Load()
 	configurationBlocked := false
@@ -1286,6 +1288,28 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			failures = 0
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
+			if policy := e.automaticRetryPolicy(ectx, t.ID); policy != nil {
+				failures++
+				if !policy.Enabled || automaticRetryFinished(err) || (policy.Attempts > 0 && failures > policy.Attempts) {
+					configurationBlocked = true
+					nextTimerSrc = "needs_config"
+					e.SetPlannerHealth(t.ID, PlannerHealthNeedsConfig, "模型调用未恢复，请检查模型或重试配置", time.Time{}, failures)
+					if policy.Notify && !automaticRetryFinished(err) {
+						e.emitModelRetryNotice(t.ID, "planner", "exhausted", failures, 0)
+					}
+					return
+				}
+				nextRound = time.Duration(policy.IntervalMS) * time.Millisecond
+				nextTimerSrc = "backoff"
+				retryAt = time.Now().Add(nextRound)
+				e.SetPlannerHealth(t.ID, PlannerHealthWaitingModel, "模型调用失败，等待自动重试", retryAt, failures)
+				endBackoff = intercept.BeginPhase(ectx, "backoff")
+				if policy.Notify && (lastRetryNotice.IsZero() || time.Since(lastRetryNotice) >= time.Duration(policy.NotifyIntervalMS)*time.Millisecond) {
+					e.emitModelRetryNotice(t.ID, "planner", "retrying", failures, nextRound)
+					lastRetryNotice = time.Now()
+				}
+				return
+			}
 			failures = min(failures+1, 6)
 			if retryablePlannerModelError(err) {
 				nextRound = plannerModelBackoff(failures)
@@ -1731,17 +1755,43 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 	// model_error 收场 → 额外重跑几次（退避后再试）。仅在意图仍属本 work、任务
 	// 未暂停/未终止/未取消【且未进入收尾】时重试；本地预算耗尽绝不重试 (F01)。
 	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
-	for attempt := 1; attempt <= maxRetries &&
-		retryableWorkerModelError(reason, err) &&
+	automatic := e.automaticRetryPolicy(workCtx, t.ID)
+	if automatic != nil {
+		maxRetries, retryBackoff = automatic.Attempts, time.Duration(automatic.IntervalMS)*time.Millisecond
+	}
+	canRetry := func(attempt int) bool {
+		automatic = e.automaticRetryPolicy(workCtx, t.ID)
+		if automatic != nil {
+			maxRetries, retryBackoff = automatic.Attempts, time.Duration(automatic.IntervalMS)*time.Millisecond
+			return automatic.Enabled && (maxRetries == 0 || attempt <= maxRetries) &&
+				reason == harness.ReasonModelError && !isNoWorkerReplayError(err) && !automaticRetryFinished(err)
+		}
+		return attempt <= maxRetries && retryableWorkerModelError(reason, err)
+	}
+	var lastWorkerRetryNotice time.Time
+	workerRetryAttempts := 0
+	for attempt := 1; canRetry(attempt) &&
 		!errors.Is(err, agent.ErrLocalRunBudgetExceeded) &&
 		!totalWrites.DeliveryFinalized &&
 		workCtx.Err() == nil && ectx.Err() == nil && (adHoc || !e.IsPaused(t.ID)) && !e.isSettling(t.ID); attempt++ {
 		log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
 			name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
+		if automatic != nil && automatic.Notify && (lastWorkerRetryNotice.IsZero() || time.Since(lastWorkerRetryNotice) >= time.Duration(automatic.NotifyIntervalMS)*time.Millisecond) {
+			e.emitModelRetryNotice(t.ID, "worker", "retrying", attempt, retryBackoff)
+			lastWorkerRetryNotice = time.Now()
+		}
 		if sleepCtx(workCtx, retryBackoff) {
 			break // 退避期间被取消（终止/暂停）→ 交给下方分支处理
 		}
+		workerRetryAttempts++
 		execute()
+		if automatic != nil && automatic.Notify && err == nil {
+			e.emitModelRetryNotice(t.ID, "worker", "recovered", attempt, 0)
+		}
+	}
+	if automatic != nil && automatic.Notify && err != nil && reason == harness.ReasonModelError &&
+		!automaticRetryFinished(err) && workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID) {
+		e.emitModelRetryNotice(t.ID, "worker", "exhausted", workerRetryAttempts+1, 0)
 	}
 	// Capture workCause BEFORE detachWork cancels workCtx.
 	wrote = totalWrites

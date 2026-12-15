@@ -30,6 +30,7 @@ function playChime() {
 
 function showBrowserNotification(ev: BrowserNotifyEvent) {
   const isApproval = ev.kind === "approval_pending";
+  const isModelFailure = ev.kind === "model_retry_retrying" || ev.kind === "model_retry_exhausted";
   const navigate = () => {
     if (!ev.url) return;
     window.focus();
@@ -67,7 +68,7 @@ function showBrowserNotification(ev: BrowserNotifyEvent) {
         }
       : undefined,
   };
-  if (isApproval) {
+  if (isApproval || isModelFailure) {
     toast.warning(ev.title, toastOpts);
   } else {
     toast.info(ev.title, toastOpts);

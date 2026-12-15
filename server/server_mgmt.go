@@ -2028,6 +2028,9 @@ func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	s.applyRetryPolicy()
 	s.invalidateProfileAgents()
 	s.reapplyActiveProfile()
+	if s.engine != nil {
+		s.engine.NotifyLLMRecovered()
+	}
 	writeJSON(w, 200, pg.LLMRetryPolicy())
 }
 

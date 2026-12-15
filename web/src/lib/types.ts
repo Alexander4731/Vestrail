@@ -1401,8 +1401,24 @@ export interface LLMRetryOverride {
 //   breaker 轮询熔断（attempts=连续几次瞬时失败熔断，interval_ms=固定冷却时长）
 //   intent  意图重跑（worker 以 model_error 收场后整条意图重跑）
 export interface LLMRetryPolicy extends LLMRetryOverride {
+  automatic?: AutomaticRetryPolicy;
   breaker: LLMRetryRule;
   intent: LLMRetryRule;
+}
+
+export interface AutomaticRetryPolicy {
+  enabled: boolean;
+  attempts: number;
+  interval_ms: number;
+  request_timeout_ms: number;
+  notify: boolean;
+  notify_interval_ms: number;
+}
+
+export interface TaskRetryPolicy {
+  task_id: string;
+  policy: AutomaticRetryPolicy | null;
+  effective: AutomaticRetryPolicy | null;
 }
 
 // ---- LLM 轮询（故障转移）----

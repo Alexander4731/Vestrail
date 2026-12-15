@@ -80,6 +80,7 @@ func (o RetryOverride) Clamped() RetryOverride {
 // per-request layers (a profile may override them, see LLMProfile.Retry);
 // Breaker and Intent are process-wide by nature and live only here.
 type LLMRetryPolicy struct {
+	Automatic *AutomaticRetryPolicy `json:"automatic,omitempty"`
 	// Connect：SDK 建连重试(连接重置/超时/429/5xx，流开始前)。默认 3 次、指数退避。
 	Connect RetryRule `json:"connect"`
 	// Empty：SDK 空响应重试(完成但无 content block，仅 openai 格式)。默认 2 次、指数退避。
@@ -95,6 +96,10 @@ type LLMRetryPolicy struct {
 
 // Clamped returns the policy with every rule clamped.
 func (p LLMRetryPolicy) Clamped() LLMRetryPolicy {
+	if p.Automatic != nil {
+		automatic := p.Automatic.Clamped()
+		p.Automatic = &automatic
+	}
 	p.Connect, p.Empty, p.Stream = p.Connect.Clamped(), p.Empty.Clamped(), p.Stream.Clamped()
 	p.Breaker, p.Intent = p.Breaker.Clamped(), p.Intent.Clamped()
 	return p

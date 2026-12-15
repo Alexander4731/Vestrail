@@ -14,6 +14,8 @@ import * as React from "react";
 import { Loader2Icon, SaveIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { DEFAULT_MODEL_RETRY, ModelRetrySettings } from "@/components/model-retry-settings";
+
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -310,6 +312,18 @@ export function RetryPolicyPanel() {
 
   return (
     <div className="grid gap-4">
+      <div className="grid gap-3 rounded-lg border p-4">
+        <Label className="text-sm">全局模型失败自动续跑</Label>
+        <p className="text-muted-foreground text-xs">
+          任务默认继承此配置，也可在任务详情的「重试」中单独设置。下面的分层配置继续控制单次请求内部重试。
+        </p>
+        <ModelRetrySettings
+          value={policy.automatic ?? DEFAULT_MODEL_RETRY}
+          onChange={(automatic) => setPolicy((current) => ({ ...current, automatic }))}
+          idPrefix="global-model-retry"
+          disabled={saving}
+        />
+      </div>
       <div className="rounded-lg border bg-muted/30 p-3 text-muted-foreground text-xs leading-relaxed">
         一次模型调用的失败会依次经过五层重试，由内到外：
         <span className="text-foreground"> 建连 → 空响应 → 同 provider 安全窗口 → 轮询熔断 → 意图重跑</span>

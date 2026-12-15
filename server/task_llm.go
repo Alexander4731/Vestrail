@@ -137,7 +137,21 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	}
 	if len(pt.LLMProfileIDs) > 0 {
 		if pt.ActiveLLMProfileID == nil {
-			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, noWorkerReplay: true, cause: errors.New("all selected profiles are quota exhausted")}
+			policy := r.s.automaticRetryPolicy(context.Background(), r.taskID)
+			if policy != nil && policy.Enabled {
+				profileID := pt.LLMProfileIDs[0]
+				if changed, probeErr := r.s.m.pg.ReprobeTaskLLMProfile(taskNum, profileID, pt.LLMChainRevision); probeErr != nil {
+					return sel, probeErr
+				} else if changed {
+					pt.ActiveLLMProfileID = &profileID
+					pt.LLMChainRevision++
+					sel.revision = pt.LLMChainRevision
+					r.s.syncTaskLLMState(pt)
+				}
+			}
+			if pt.ActiveLLMProfileID == nil {
+				return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, noWorkerReplay: true, cause: errors.New("all selected profiles are quota exhausted")}
+			}
 		}
 		sel.profileID = *pt.ActiveLLMProfileID
 		prov, cfg, ok := r.s.taskChainProvider(pt, r.agentKey)
@@ -232,12 +246,26 @@ func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) 
 	req = r.boundOutputForBudget(req)
 	ctx = r.activityContext(ctx)
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
-	seq := streamTaskLLM(ctx, r.taskID, req, r.streamHooks())
 	return func(yield func(llm.StreamEvent, error) bool) {
-		for ev, err := range seq {
-			if !yield(ev, err) {
-				return
+		stopped := false
+		err := runAutomaticModelRetry(ctx, func() *db.AutomaticRetryPolicy {
+			return r.s.automaticRetryPolicy(ctx, r.taskID)
+		}, func(attemptCtx context.Context) (bool, error) {
+			committed := false
+			for ev, err := range streamTaskLLM(attemptCtx, r.taskID, req, r.streamHooks()) {
+				if err != nil {
+					return committed, err
+				}
+				committed = committed || streamEventCommitsOutput(ev)
+				if !yield(ev, nil) {
+					stopped = true
+					return true, nil
+				}
 			}
+			return committed, nil
+		}, r.retryNotice)
+		if err != nil && !stopped {
+			yield(llm.StreamEvent{}, err)
 		}
 	}
 }
@@ -251,7 +279,17 @@ func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest
 	req = r.boundOutputForBudget(req)
 	ctx = r.activityContext(ctx)
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
-	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks())
+	var message llm.Message
+	var reason string
+	var usage llm.Usage
+	err := runAutomaticModelRetry(ctx, func() *db.AutomaticRetryPolicy {
+		return r.s.automaticRetryPolicy(ctx, r.taskID)
+	}, func(attemptCtx context.Context) (bool, error) {
+		var callErr error
+		message, reason, usage, callErr = completeTaskLLM(attemptCtx, r.taskID, req, r.streamHooks())
+		return false, callErr
+	}, r.retryNotice)
+	return message, reason, usage, err
 }
 
 // A bounded task needs a finite output allowance to reserve before the wire.
@@ -655,6 +693,8 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 	if len(state.ProfileIDs) > 0 {
 		if state.ActiveID != nil {
 			_, _, unboundReady = s.providerForProfile(*state.ActiveID)
+		} else if policy := s.automaticRetryPolicy(context.Background(), t.ID); policy != nil && policy.Enabled {
+			_, _, unboundReady = s.providerForProfile(state.ProfileIDs[0])
 		}
 	} else {
 		_, _, unboundReady = s.globalProvider()

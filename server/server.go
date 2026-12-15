@@ -197,6 +197,9 @@ func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, lock
 	// Task runtimes inherit the publisher installed by initSideQuestions. Using
 	// the earlier root here leaves every Worker without checkpoint capture.
 	s.engine = newEngine(m, s.ctx)
+	s.engine.modelRetryNotice = func(taskID, agentKey, stage string, failures int, delay time.Duration) {
+		(&taskLLMRuntime{s: s, taskID: taskID, agentKey: agentKey}).retryNotice(stage, failures, delay)
+	}
 	s.engine.recoverExecution = s.recoverTaskExecutions
 	llmrec.SetUsageObserver(func(u db.LLMUsage) {
 		s.engine.OnLLMUsageRecorded(u)
@@ -979,6 +982,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
+	mux.HandleFunc("GET /api/tasks/{id}/retry-policy", s.taskRetryPolicy)
+	mux.HandleFunc("PUT /api/tasks/{id}/retry-policy", s.taskRetryPolicy)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/steer", s.steerIntent)

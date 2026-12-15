@@ -280,6 +280,9 @@ export const api = {
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string, signal?: AbortSignal) => http<Task>(`/tasks/${encodeURIComponent(id)}`, { signal }),
   taskBudget: (id: string) => get<EffectiveTaskBudget>(`/tasks/${encodeURIComponent(id)}/budget`),
+  taskRetryPolicy: (id: string) => get<import("@/lib/types").TaskRetryPolicy>(`/tasks/${encodeURIComponent(id)}/retry-policy`),
+  saveTaskRetryPolicy: (id: string, policy: import("@/lib/types").AutomaticRetryPolicy | null) =>
+    put<import("@/lib/types").TaskRetryPolicy>(`/tasks/${encodeURIComponent(id)}/retry-policy`, { policy }),
   patchTaskBudget: (id: string, patchPayload: TaskBudgetOverrides) =>
     patch<EffectiveTaskBudget>(`/tasks/${encodeURIComponent(id)}/budget`, patchPayload),
   createTask: (input: {

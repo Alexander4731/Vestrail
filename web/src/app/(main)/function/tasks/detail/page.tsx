@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { OperatorRequests } from "@/components/operator-requests";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskBudgetControl } from "@/components/task-budget-control";
+import { TaskRetryControl } from "@/components/task-retry-control";
 import { TaskEditButton } from "@/components/task-edit-button";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { TaskRestartButton } from "@/components/task-restart-button";
@@ -394,6 +395,7 @@ function TaskDetailInner() {
           <TaskEditButton task={task} onUpdated={reloadTask} />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={reloadTask} />
           <TaskBudgetControl task={task} onUpdated={reloadTask} />
+          <TaskRetryControl taskId={task.id} />
           {!terminal && task.worker_pool && (
             <Tooltip>
               <TooltipTrigger asChild>
