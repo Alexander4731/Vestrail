@@ -10,9 +10,14 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const runtimeLockKey int64 = 7337741003
+const (
+	runtimeLockKey      int64 = 7337741003
+	runtimeLockInterval       = 5 * time.Second
+	runtimeLockTimeout        = 30 * time.Second
+)
 
 var ErrRuntimeLockHeld = errors.New("已有实例正在运行此数据库的任务")
+var ErrRuntimeLockLost = errors.New("运行实例锁连接丢失")
 
 type RuntimeLock struct {
 	conn   *pgx.Conn
@@ -45,19 +50,19 @@ func (d *DB) AcquireRuntimeLock(ctx context.Context, lost func(error)) (*Runtime
 	lock := &RuntimeLock{conn: conn, cancel: cancel, done: make(chan struct{})}
 	go func() {
 		defer close(lock.done)
-		ticker := time.NewTicker(time.Second)
+		ticker := time.NewTicker(runtimeLockInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-monitor.Done():
 				return
 			case <-ticker.C:
-				ping, stop := context.WithTimeout(monitor, 2*time.Second)
+				ping, stop := context.WithTimeout(monitor, runtimeLockTimeout)
 				err := conn.Ping(ping)
 				stop()
 				if err != nil {
 					if monitor.Err() == nil && lost != nil {
-						lost(fmt.Errorf("运行实例锁连接丢失: %w", err))
+						lost(fmt.Errorf("%w: %w", ErrRuntimeLockLost, err))
 					}
 					return
 				}

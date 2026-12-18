@@ -1834,6 +1834,9 @@ func (e *Engine) runIntentWithMode(ctx context.Context, t *Task, name string, wo
 	case ectx.Err() != nil && taskExecutionPaused(context.Cause(ectx)):
 		state = "open"
 		termCode = kernel.TermPausedByUser
+		if errors.Is(context.Cause(ectx), agent.AbortShutdown) {
+			termCode = kernel.TermShutdown
+		}
 	case ectx.Err() != nil && e.isSettling(t.ID):
 		state = "exhausted"
 		termCode = kernel.TermBudgetTask

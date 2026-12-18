@@ -56,7 +56,7 @@ func main() {
 	os.Exit(run())
 }
 
-func run() int {
+func run() (code int) {
 	var (
 		addr     = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir  = flag.String("data", filepath.Join(config.BaseDir(), "data"), "local data directory for traffic index, bodies and private keys; main records are in PostgreSQL (default: data/ next to the executable)")
@@ -143,12 +143,13 @@ func run() int {
 	if upState.Pending {
 		retryUntil = time.Now().Add(15 * time.Second)
 	}
-	mgr, runtimeLock, err := server.OpenRuntimeManager(ctx, *dataDir, *proxy, shutdown)
+	runtimeLost := func(err error) { shutdown(runtimeShutdownCause(err)) }
+	mgr, runtimeLock, err := server.OpenRuntimeManager(ctx, *dataDir, *proxy, runtimeLost)
 	for retryableDatabaseStartup(err) && time.Now().Before(retryUntil) && ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 		case <-time.After(500 * time.Millisecond):
-			mgr, runtimeLock, err = server.OpenRuntimeManager(ctx, *dataDir, *proxy, shutdown)
+			mgr, runtimeLock, err = server.OpenRuntimeManager(ctx, *dataDir, *proxy, runtimeLost)
 		}
 	}
 	if err != nil {
@@ -158,7 +159,7 @@ func run() int {
 		}
 		return 1
 	}
-	defer mgr.Close()
+	defer func() { code = shutdownFailureExitCode(code, mgr.Close()) }()
 	defer runtimeLock.Close()
 	defer mgr.CloseProxy()
 	if err := os.Unsetenv(db.ConfigMasterKeyEnv); err != nil {
@@ -200,13 +201,15 @@ func run() int {
 		defer settle.Stop()
 	}
 
-	// Two ways out: a signal (normal stop → exit 0, the start script stops looping)
-	// or a staged update / rollback (→ exit 75, the script relaunches us and the
-	// bootstrap above installs the new build).
-	code := 0
+	// Signals stop normally; runtime failures must restart rather than silently
+	// stopping the supervisor. Updates keep their dedicated restart exit code.
 	select {
 	case <-ctx.Done():
-		if settle != nil && settle.Stop() && sigCtx.Err() != nil {
+		code = shutdownExitCode(ctx)
+		if code != 0 {
+			log.Printf("后台异常停止: %v", context.Cause(ctx))
+		}
+		if settle != nil && settle.Stop() && code == 0 && sigCtx.Err() != nil {
 			selfupdate.ConfirmBoot(srv.UpdateDegradation())
 		}
 	case <-server.RestartRequested():
@@ -225,12 +228,33 @@ func run() int {
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("HTTP 服务关闭超时: %v", err)
+		code = shutdownFailureExitCode(code, err)
 		_ = httpSrv.Close()
 	}
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer drainCancel()
 	if err := srv.Shutdown(drainCtx); err != nil {
 		log.Printf("后台执行尚未完成关闭: %v", err)
+		code = shutdownFailureExitCode(code, err)
+	}
+	return code
+}
+
+func shutdownExitCode(ctx context.Context) int {
+	cause := context.Cause(ctx)
+	if cause == nil || (errors.Is(cause, agent.AbortShutdown) && !errors.Is(cause, db.ErrRuntimeLockLost)) {
+		return 0
+	}
+	return 1
+}
+
+func runtimeShutdownCause(err error) error {
+	return fmt.Errorf("%w: %w", agent.AbortShutdown, err)
+}
+
+func shutdownFailureExitCode(code int, err error) int {
+	if code == 0 && err != nil {
+		return 1
 	}
 	return code
 }

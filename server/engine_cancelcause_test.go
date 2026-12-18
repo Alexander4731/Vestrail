@@ -3,11 +3,24 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/Alexander4731/Vestrail/agent"
+	"github.com/Alexander4731/Vestrail/db"
 )
+
+func TestRuntimeLockLossPreservesTaskRecovery(t *testing.T) {
+	cause := fmt.Errorf("%w: %w", agent.AbortShutdown, db.ErrRuntimeLockLost)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(cause)
+	e := newEngine(nil, ctx)
+	execCtx := e.execContextFor(ctx, "runtime-loss-fixture")
+	if execCtx.Err() == nil || !taskExecutionPaused(context.Cause(execCtx)) {
+		t.Fatalf("runtime failure would be settled as a task failure: %v", context.Cause(execCtx))
+	}
+}
 
 func TestPauseCancelsWithNamedCause(t *testing.T) {
 	e := NewEngine(nil)
